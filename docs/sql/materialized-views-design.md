@@ -46,7 +46,7 @@ DROP MATERIALIZED VIEW frames_captioned;
 | `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [WITH (...)] AS query` | Parses | Plan and execute |
 | `DROP MATERIALIZED VIEW [IF EXISTS] name` | Parses | Plan and execute. Daft SQL has no `DROP` yet |
 | `SHOW MATERIALIZED VIEWS` | Parses | Plan and execute |
-| `REFRESH MATERIALIZED VIEW name` | Does not parse | Recognize in our statement splitter |
+| `REFRESH MATERIALIZED VIEW name [FULL]` | Does not parse | Recognize in our statement splitter |
 | `ALTER MATERIALIZED VIEW name SET option = value` | Does not parse | Recognize in our statement splitter |
 
 `SQLPlanner::parse_statements` already tokenizes a script and splits it before
