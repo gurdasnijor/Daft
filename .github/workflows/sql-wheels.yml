@@ -1,0 +1,64 @@
+name: Build SQL and Lance wheels
+on:
+  push:
+    branches: [build-sql-wheels]
+    paths: [.github/workflows/sql-wheels.yml]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            manylinux: '2_24'
+          - os: macos-15
+            arch: aarch64
+            manylinux: 'auto'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      DAFT_ANALYTICS_ENABLED: '0'
+      RUST_DAFT_PKG_BUILD_TYPE: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: aaa120bf7e190fa73ab637038e78a66df1a11ba5
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m venv .venv
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Build embedded dashboard
+        working-directory: src/daft-dashboard/frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: PyO3/maturin-action@423a6347767a8b16e65c2a7a7042e4a921528da8 # v1
+        with:
+          target: ${{ matrix.arch }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --locked -i python3.12 --release --out dist
+        env:
+          GITHUB_ACTIONS: 'true'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daft-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+      - name: Verify installed SQL and Lance wheel
+        env:
+          DAFT_RUNNER: native
+        run: |
+          python -m pip install dist/*.whl 'daft-lance==0.6.0' 'pylance==15.0.0' 'pyarrow==25.0.1' 'lance-namespace==0.13.0' pytest
+          cp tests/sql/test_sql_scripts.py tests/checkpoint/test_checkpoint_config.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -c 'import daft; assert daft.__version__ == "0.7.26+sql.1"; assert daft.daft.CheckpointFileFormat.Lance is not None'
+          python -I -m pytest -q test_sql_scripts.py test_checkpoint_config.py
