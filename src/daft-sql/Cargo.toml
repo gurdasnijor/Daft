@@ -1,4 +1,5 @@
 [dependencies]
+chrono = {workspace = true}
 common-daft-config = {path = "../common/daft-config"}
 common-error = {path = "../common/error"}
 common-hashable-float-wrapper = {path = "../common/hashable-float-wrapper"}
@@ -16,11 +17,15 @@ daft-logical-plan = {path = "../daft-logical-plan"}
 daft-micropartition = {path = "../daft-micropartition", default-features = false}
 daft-recordbatch = {path = "../daft-recordbatch"}
 daft-session = {path = "../daft-session"}
+indexmap = {workspace = true}
 itertools = {workspace = true}
 pyo3 = {workspace = true, optional = true}
 sqlparser = {workspace = true}
 regex.workspace = true
+serde = {workspace = true}
+serde_json = {workspace = true}
 snafu.workspace = true
+uuid = {workspace = true}
 
 [dev-dependencies]
 rstest = {workspace = true}

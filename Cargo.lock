@@ -3565,6 +3565,7 @@ dependencies = [
 name = "daft-sql"
 version = "0.7.26+sql.1"
 dependencies = [
+ "chrono",
  "common-daft-config",
  "common-error",
  "common-hashable-float-wrapper",
@@ -3582,12 +3583,16 @@ dependencies = [
  "daft-micropartition",
  "daft-recordbatch",
  "daft-session",
+ "indexmap",
  "itertools 0.14.0",
  "pyo3",
  "regex",
  "rstest",
+ "serde",
+ "serde_json",
  "snafu",
  "sqlparser",
+ "uuid",
 ]
 
 [[package]]

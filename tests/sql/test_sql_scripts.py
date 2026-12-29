@@ -61,7 +61,7 @@ def test_script_failure_boundaries(session):
         "INSERT INTO t (a, other) SELECT 2 AS x, 3 AS y",
         "INSERT OVERWRITE TABLE t SELECT 2 AS a, 3 AS b",
         "INSERT INTO t SELECT 2 AS a, 3 AS b RETURNING *",
-        "CREATE MATERIALIZED VIEW v AS SELECT * FROM t",
+        "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT * FROM t",
         "CREATE VIEW mem.v AS SELECT * FROM t",
         "CREATE TABLE extra (a BIGINT) AS SELECT 1 AS a",
     ],

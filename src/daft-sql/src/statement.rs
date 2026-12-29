@@ -5,7 +5,10 @@ use daft_core::prelude::Schema;
 use daft_logical_plan::{LogicalPlanBuilder, LogicalPlanRef};
 use sqlparser::ast;
 
-use crate::{SQLPlanner, error::SQLPlannerResult, schema::sql_dtype_to_dtype, unsupported_sql_err};
+use crate::{
+    ParsedStatement, ResolvedSources, SQLPlanner, error::SQLPlannerResult, invalid_operation_err,
+    schema::sql_dtype_to_dtype, unsupported_sql_err,
+};
 
 /// Top-level planning structure
 #[derive(Clone)]
@@ -31,6 +34,15 @@ pub enum Statement {
         query: LogicalPlanBuilder,
         columns: Vec<String>,
     },
+    /// create a materialized view
+    CreateMaterializedView(CreateMaterializedView),
+    /// REFRESH MATERIALIZED VIEW <name> [FULL]
+    RefreshMaterializedView { name: Identifier, full: bool },
+    /// DROP MATERIALIZED VIEW [IF EXISTS] <name>, ...
+    DropMaterializedView {
+        names: Vec<Identifier>,
+        if_exists: bool,
+    },
 }
 
 /// SELECT ...
@@ -45,12 +57,35 @@ pub struct Set {
 }
 
 /// SHOW TABLES [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
+/// SHOW MATERIALIZED VIEWS [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
 #[derive(Clone)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub struct ShowTables {
     pub catalog: Option<String>,
     pub pattern: Option<String>,
     pub use_current_namespace: bool,
+    /// List only the materialized views, with their definitions.
+    pub materialized_views: bool,
+}
+
+/// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(Debug))]
+pub struct CreateMaterializedView {
+    pub name: Identifier,
+    pub if_not_exists: bool,
+    pub query: MaterializedViewQuery,
+}
+
+/// A materialized view's query, planned for one run.
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(Debug))]
+pub struct MaterializedViewQuery {
+    /// The query as sqlparser prints it. This text is what the view stores.
+    pub text: String,
+    pub plan: Select,
+    /// Catalog tables the query read, by alias-qualified name, with their versions.
+    pub sources: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// USE <catalog> [. <namespace>]
@@ -109,7 +144,31 @@ impl SQLPlanner<'_> {
                 terse: _,
                 history: _,
                 external: _,
-            } => self.plan_show_tables(*extended, *full, show_options),
+            } => self.plan_show_tables(*extended, *full, show_options, false),
+            ast::Statement::ShowViews {
+                terse,
+                materialized: true,
+                show_options,
+            } => self.plan_show_tables(false, *terse, show_options, true),
+            ast::Statement::CreateView {
+                materialized: true, ..
+            } => self.plan_create_materialized_view(statement),
+            ast::Statement::Drop {
+                object_type: ast::ObjectType::MaterializedView,
+                if_exists,
+                names,
+                cascade: false,
+                restrict: false,
+                purge: false,
+                temporary: false,
+                table: None,
+            } => Ok(Statement::DropMaterializedView {
+                names: names
+                    .iter()
+                    .map(|name| self.normalize(name))
+                    .collect::<SQLPlannerResult<_>>()?,
+                if_exists: *if_exists,
+            }),
             ast::Statement::Use(use_) => self.plan_use(use_),
             ast::Statement::CreateTable(create_table) => self.plan_create_table(create_table),
             ast::Statement::CreateView {
@@ -218,6 +277,7 @@ impl SQLPlanner<'_> {
         extended: bool,
         full: bool,
         show_options: &ast::ShowStatementOptions,
+        materialized_views: bool,
     ) -> SQLPlannerResult<Statement> {
         if extended {
             unsupported_sql_err!("SHOW EXTENDED is not supported.")
@@ -236,6 +296,7 @@ impl SQLPlanner<'_> {
             catalog,
             pattern: qualified_pattern,
             use_current_namespace: show_options.show_in.is_none(),
+            materialized_views,
         }))
     }
 
@@ -344,6 +405,79 @@ impl SQLPlanner<'_> {
             }
             ast::ObjectNamePart::Function(func) => Ok(func.name.value.clone()),
         }
+    }
+
+    /// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>
+    fn plan_create_materialized_view(
+        &mut self,
+        statement: &ast::Statement,
+    ) -> SQLPlannerResult<Statement> {
+        let ast::Statement::CreateView {
+            name,
+            query,
+            if_not_exists,
+            columns,
+            cluster_by,
+            or_alter: false,
+            or_replace: false,
+            materialized: true,
+            secure: false,
+            options: ast::CreateTableOptions::None,
+            comment: None,
+            with_no_schema_binding: false,
+            temporary: false,
+            to: None,
+            params: None,
+            ..
+        } = statement
+        else {
+            unsupported_sql_err!(
+                "Expected CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>. OR REPLACE, TEMPORARY, WITH options and other clauses are not supported"
+            );
+        };
+        if !columns.is_empty() || !cluster_by.is_empty() {
+            unsupported_sql_err!("CREATE MATERIALIZED VIEW does not support a column list");
+        }
+        Ok(Statement::CreateMaterializedView(CreateMaterializedView {
+            name: self.normalize(name)?,
+            if_not_exists: *if_not_exists,
+            query: self.plan_materialized_view_query(&query.to_string())?,
+        }))
+    }
+
+    /// Plans a materialized view's query from its stored text, recording what it reads.
+    ///
+    /// CREATE plans the text it is about to store, so a refresh plans the same thing.
+    pub(crate) fn plan_materialized_view_query(
+        &mut self,
+        text: &str,
+    ) -> SQLPlannerResult<MaterializedViewQuery> {
+        let mut statements = Self::parse_statements(text)?;
+        let query = match (statements.pop(), statements.is_empty()) {
+            (Some(ParsedStatement::Sql(statement)), true) => match *statement {
+                ast::Statement::Query(query) => query,
+                _ => invalid_operation_err!("A materialized view's definition must be a query"),
+            },
+            _ => invalid_operation_err!("A materialized view's definition must be one query"),
+        };
+        self.record_sources();
+        let plan = self.plan_select(&query);
+        let ResolvedSources {
+            tables,
+            session_only,
+        } = self.take_sources();
+        let plan = plan?;
+        if !session_only.is_empty() {
+            invalid_operation_err!(
+                "A materialized view can read only catalog tables, because a refresh in another session must find them. Not in a catalog: {}",
+                session_only.join(", ")
+            );
+        }
+        Ok(MaterializedViewQuery {
+            text: text.to_string(),
+            plan,
+            sources: tables,
+        })
     }
 
     /// CREATE TABLE [IF NOT EXISTS] <name> (<columns>) | AS <query>
@@ -634,6 +768,96 @@ mod test {
             assert_eq!(show_tables.pattern, None);
         } else {
             panic!("Expected ShowTables statement");
+        }
+    }
+
+    // ---- MATERIALIZED VIEWS ----
+
+    fn plan_script(sql: &str) -> SQLPlannerResult<Vec<Statement>> {
+        let session = Session::default();
+        SQLPlanner::parse_statements(sql)?
+            .iter()
+            .map(|statement| SQLPlanner::new(&session).plan_parsed(statement))
+            .collect()
+    }
+
+    #[test]
+    fn test_refresh_materialized_view_in_a_script() -> SQLPlannerResult<()> {
+        let planned = plan_script(
+            "USE cat; refresh materialized view cat.ns.v; REFRESH MATERIALIZED VIEW \"V\" FULL;",
+        )?;
+        assert!(matches!(planned[0], Statement::Use(_)));
+        let Statement::RefreshMaterializedView { name, full } = &planned[1] else {
+            panic!("Expected RefreshMaterializedView statement");
+        };
+        assert_eq!((name.to_string().as_str(), *full), ("cat.ns.v", false));
+        let Statement::RefreshMaterializedView { name, full } = &planned[2] else {
+            panic!("Expected RefreshMaterializedView statement");
+        };
+        assert_eq!((name.to_string().as_str(), *full), ("V", true));
+        Ok(())
+    }
+
+    #[test]
+    fn test_refresh_stays_an_ordinary_name() -> SQLPlannerResult<()> {
+        let parsed = SQLPlanner::parse_statements(
+            "SELECT refresh FROM t; SELECT materialized AS refresh FROM refresh; USE refresh",
+        )?;
+        assert_eq!(parsed.len(), 3);
+        assert!(
+            parsed
+                .iter()
+                .all(|statement| matches!(statement, ParsedStatement::Sql(_)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_refresh_materialized_view_syntax_errors() {
+        for sql in [
+            "REFRESH MATERIALIZED VIEW",
+            "REFRESH MATERIALIZED VIEW v FULL FULL",
+            "REFRESH MATERIALIZED VIEW v SELECT 1",
+            "REFRESH MATERIALIZED v",
+        ] {
+            let error = plan_script(sql).err().map(|e| e.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("SQL error at Line")),
+                "{sql}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_drop_materialized_view() -> SQLPlannerResult<()> {
+        let planned = plan_script("DROP MATERIALIZED VIEW IF EXISTS a, ns.b")?;
+        let Statement::DropMaterializedView { names, if_exists } = &planned[0] else {
+            panic!("Expected DropMaterializedView statement");
+        };
+        assert!(*if_exists);
+        let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+        assert_eq!(names, vec!["a", "ns.b"]);
+        assert!(plan_script("DROP MATERIALIZED VIEW a CASCADE").is_err());
+        assert!(plan_script("DROP TABLE a").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_materialized_view_rejects_unsupported_clauses() {
+        for sql in [
+            "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1 AS x",
+            "CREATE MATERIALIZED VIEW v WITH (incremental_key = 'x') AS SELECT 1 AS x",
+            "CREATE MATERIALIZED VIEW v (a) AS SELECT 1 AS x",
+        ] {
+            let error = plan_script(sql).err().map(|e| e.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("MATERIALIZED VIEW")),
+                "{sql}: {error:?}"
+            );
         }
     }
 

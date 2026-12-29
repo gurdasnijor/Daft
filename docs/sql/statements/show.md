@@ -2,6 +2,8 @@
 
 The `SHOW` statement lists catalog tables and supports filtering by namespace and SQL `LIKE` patterns.
 
+`SHOW MATERIALIZED VIEWS` takes the same clauses and lists only [materialized views](materialized_view.md), with each view's query and the time of its last refresh.
+
 ## Syntax
 
 ```sql

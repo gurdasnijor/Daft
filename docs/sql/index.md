@@ -84,6 +84,9 @@ with daft.Session() as session:
 - `INSERT INTO ... SELECT` appends by position. An optional target list must
   name every target column once. Use explicit casts to match the target types.
   VALUES, overwrite, RETURNING and persistent catalog views are unsupported.
+- `CREATE MATERIALIZED VIEW ... AS SELECT` stores a query's result as a
+  read-only catalog table, and `REFRESH MATERIALIZED VIEW` runs the query again
+  and replaces the rows. See [Materialized Views](statements/materialized_view.md).
 
 A table name refers to the same table in SELECT, INSERT and CREATE TABLE.
 [`USE`](statements/use.md) sets the current catalog and namespace. An

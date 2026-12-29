@@ -6,6 +6,9 @@ use indexmap::IndexMap;
 
 use crate::error::{CatalogError, CatalogResult};
 
+/// Property that marks a table as a materialized view and holds its definition.
+pub const MATERIALIZED_VIEW_DEFINITION: &str = "daft.mv.definition";
+
 /// Table implementation reference.
 pub type TableRef = Arc<dyn Table>;
 
@@ -54,6 +57,28 @@ pub trait Table: Sync + Send + std::fmt::Debug {
         false
     }
 
+    /// Properties stored with the table, such as a materialized view's definition.
+    fn properties(&self) -> CatalogResult<IndexMap<String, String>> {
+        Ok(IndexMap::new())
+    }
+
+    /// The version of the table's contents, for tables that have one.
+    fn version(&self) -> CatalogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// Replace the rows and the properties in one commit.
+    fn replace(
+        &self,
+        _plan: LogicalPlanBuilder,
+        _properties: IndexMap<String, String>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::unsupported(format!(
+            "table {} cannot store properties",
+            self.name()
+        )))
+    }
+
     /// Append data to the table. Equivalent to `INSERT INTO` in SQL
     fn append(
         &self,
@@ -86,6 +111,28 @@ pub trait Table: Sync + Send {
     /// True for a lazy view over a query, which holds no rows of its own.
     fn is_view(&self) -> bool {
         false
+    }
+
+    /// Properties stored with the table, such as a materialized view's definition.
+    fn properties(&self) -> CatalogResult<IndexMap<String, String>> {
+        Ok(IndexMap::new())
+    }
+
+    /// The version of the table's contents, for tables that have one.
+    fn version(&self) -> CatalogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// Replace the rows and the properties in one commit.
+    fn replace(
+        &self,
+        _plan: LogicalPlanBuilder,
+        _properties: IndexMap<String, String>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::unsupported(format!(
+            "table {} cannot store properties",
+            self.name()
+        )))
     }
 
     /// Append data to the table. Equivalent to `INSERT INTO` in SQL

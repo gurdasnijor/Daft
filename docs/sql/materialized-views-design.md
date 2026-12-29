@@ -1,6 +1,9 @@
 # Design: materialized views in Daft SQL
 
-Status: proposal. Nothing here is implemented.
+Status: step 1, manual views, is implemented and documented for users in
+[Materialized Views](statements/materialized_view.md). Incremental refresh and
+auto refresh are proposals. [Step 1 as built](#step-1-as-built) lists where the
+code differs from the text below.
 
 ## Goal
 
@@ -87,7 +90,9 @@ One JSON value, kept with the table under the key `daft.mv.definition`:
 - `refreshed_at` and `sources` are written in the same commit as the rows on
   a rebuild. An incremental refresh appends first and writes them after; see
   [Baseline and commit identity](#baseline-and-commit-identity).
-- `generation` is a random id that changes on every create and `FULL` rebuild.
+- `generation` is a random id that changes on create and on every rebuild. A
+  rebuild replaces every row, so a reader that follows the view's changes must
+  start over. Only an incremental append keeps the generation.
 
 A reader refuses a `format` newer than it knows.
 
@@ -100,12 +105,12 @@ catalogs keep working:
 | --- | --- | --- | --- | --- |
 | `properties() -> dict[str, str]` | `{}` | Schema metadata | Field on the table | Table properties |
 | `version() -> str \| None` | `None` | Dataset version | `None` | Snapshot id |
-| `properties=` on create and overwrite; `set_properties()` | Raises | Schema metadata | Field on the table | Table properties |
+| `_replace(df, properties)`: rows and properties in one commit | Raises | Overwrite with schema metadata | Field on the table | Table properties |
 
 `CREATE MATERIALIZED VIEW` fails in a catalog that cannot store properties.
 The existing `Catalog._create_table_as` hook gains the `properties` argument.
-The Lance adapter also gains `overwrite` and `_drop_table`, which it refuses
-today.
+The Lance adapter also gains `_drop_table`. A plain `overwrite` of a Lance
+table stays refused; it would drop the metadata.
 
 Probes against daft-lance 0.6.0 and pylance 15.0.0, on a directory namespace
 on local disk, show the Lance column is workable:
@@ -137,10 +142,10 @@ reserved name.
 3. Read each source's version, then run the query and create the table through
    `create_table_as` with the definition attached.
 
-A source that can be read at a version is read at the recorded one, as LanceDB
-does. `read_lance` takes `version=`. For other sources the version is read
-before the scan, so a write that lands during the scan causes one extra refresh
-later, never a missed one.
+The version of every source is read before its scan is planned, so a write
+that lands in between causes one extra refresh later, never a missed one.
+Reading a Lance source at exactly the recorded version, as LanceDB does and
+`read_lance(version=)` allows, is left to step 2.
 
 ## Refresh
 
@@ -272,7 +277,10 @@ It is a candidate for step 2, next to the keyed path, with these limits from
 the review:
 
 - The source must have stable row ids at both versions. A table made by SQL
-  `CREATE TABLE AS` has them disabled today, and the reader rejects it.
+  `CREATE TABLE AS` has them disabled, and the reader rejects it. The Lance
+  adapter asks for them on view tables, but daft-lance 0.6.0 does not pass the
+  flag to the commit that creates the dataset, so views have them disabled
+  too. See [Step 1 as built](#step-1-as-built).
 - It plans one source task, so it is shown for small deltas only.
 - It reports net changes. An update or delete in the range is rule 4's error.
 - It does not make a retry safe. Rule 3 still applies.
@@ -450,6 +458,32 @@ needs model outputs kept current builds its own partial version of it.
 Each step is one pull request that applies to `sql-lance`, the branch the
 published release is built from. Its SQL, session and catalog code is the same
 as `ray-udf-dispatch` today.
+
+## Step 1 as built
+
+[gurdasnijor/Daft#6](https://github.com/gurdasnijor/Daft/pull/6) implements
+manual views. Differences from the sections above:
+
+- Every refresh is a rebuild and starts a new generation. `FULL` parses and
+  means the same.
+- `WITH (...)` options are rejected, so `auto_refresh_enabled`,
+  `auto_refresh_interval_seconds` and `incremental_key` cannot be set yet. The
+  two auto refresh fields are stored with their defaults.
+- The definition is written with the result's own Arrow schema plus metadata
+  on create as well as on refresh.
+- A Lance source is not pinned to the recorded version during the scan.
+- `SHOW MATERIALIZED VIEWS` reports the catalog's session alias, the name that
+  resolves in SQL. `SHOW TABLES` reports the catalog's own name.
+
+Local checks on the native runner, memory catalog and a Lance directory
+namespace on local disk. Nothing hosted, remote or on a GPU was run.
+
+| Check | Result |
+| --- | --- |
+| `tests/sql/test_sql_materialized_views.py`, with the daft-lance fork branch and with PyPI 0.6.0 | 52 passed with each |
+| Failed refresh (UDF raises) | Rows, definition and Lance version unchanged; a later refresh succeeds |
+| Two overlapping `REFRESH` statements on one Lance view, through SQL | 4 of 4 rounds: one committed, one failed with `CommitConflictError`; the view held one complete result |
+| Stable row ids on a Lance view | Disabled after create and after refresh, although the adapter passes `enable_stable_row_ids`. With a local copy of daft-lance changed to pass the flag to `LanceDataset.commit`, enabled after create and still enabled after a refresh; plain tables stayed disabled |
 
 ## Verification
 

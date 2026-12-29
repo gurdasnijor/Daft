@@ -43,13 +43,17 @@ impl PyCatalog {
         self.0.create_table(&ident.0, schema.schema)?.to_py(py)
     }
 
+    #[pyo3(signature = (ident, plan, properties=None))]
     fn create_table_as(
         &self,
         ident: PyIdentifier,
         plan: PyLogicalPlanBuilder,
+        properties: Option<IndexMap<String, String>>,
         py: Python,
     ) -> PyResult<Py<PyAny>> {
-        self.0.create_table_as(&ident.0, plan.builder)?.to_py(py)
+        self.0
+            .create_table_as(&ident.0, plan.builder, properties.unwrap_or_default())?
+            .to_py(py)
     }
 
     fn drop_namespace(&self, ident: PyIdentifier) -> PyResult<()> {
@@ -142,6 +146,22 @@ impl PyTable {
 
     fn to_logical_plan(&self) -> PyResult<PyLogicalPlanBuilder> {
         Ok(self.0.to_logical_plan()?.into())
+    }
+
+    fn properties(&self) -> PyResult<IndexMap<String, String>> {
+        Ok(self.0.properties()?)
+    }
+
+    fn version(&self) -> PyResult<Option<String>> {
+        Ok(self.0.version()?)
+    }
+
+    fn replace(
+        &self,
+        plan: PyLogicalPlanBuilder,
+        properties: IndexMap<String, String>,
+    ) -> PyResult<()> {
+        Ok(self.0.replace(plan.builder, properties)?)
     }
 
     #[pyo3(signature = (plan, **options))]

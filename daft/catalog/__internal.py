@@ -40,8 +40,8 @@ class _RustCatalog(Catalog):
     ) -> Table:
         return self.inner.create_table(ident._ident, schema._schema)
 
-    def _create_table_as(self, ident: Identifier, df: DataFrame) -> Table:
-        return self.inner.create_table_as(ident._ident, df._builder._builder)
+    def _create_table_as(self, ident: Identifier, df: DataFrame, properties: dict[str, str] | None = None) -> Table:
+        return self.inner.create_table_as(ident._ident, df._builder._builder, properties)
 
     def _create_function(self, ident: Identifier, function: Function | Callable[..., Any]) -> None:
         self.inner.create_function(ident._ident, function)
@@ -95,6 +95,15 @@ class _RustTable(Table):
 
     def overwrite(self, df: DataFrame, **options: Any) -> None:
         self.inner.overwrite(df._builder._builder, **options)
+
+    def properties(self) -> dict[str, str]:
+        return self.inner.properties()
+
+    def version(self) -> str | None:
+        return self.inner.version()
+
+    def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
+        self.inner.replace(df._builder._builder, properties)
 
 
 class View(_RustTable):
