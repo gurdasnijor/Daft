@@ -49,6 +49,11 @@ pub trait Table: Sync + Send + std::fmt::Debug {
     /// Returns a logical plan for this table.
     fn to_logical_plan(&self) -> CatalogResult<LogicalPlanBuilder>;
 
+    /// True for a lazy view over a query, which holds no rows of its own.
+    fn is_view(&self) -> bool {
+        false
+    }
+
     /// Append data to the table. Equivalent to `INSERT INTO` in SQL
     fn append(
         &self,
@@ -77,6 +82,11 @@ pub trait Table: Sync + Send {
 
     /// Returns a logical plan for this table.
     fn to_logical_plan(&self) -> CatalogResult<LogicalPlanBuilder>;
+
+    /// True for a lazy view over a query, which holds no rows of its own.
+    fn is_view(&self) -> bool {
+        false
+    }
 
     /// Append data to the table. Equivalent to `INSERT INTO` in SQL
     fn append(
@@ -135,6 +145,10 @@ impl Table for View {
     /// Returns a reference to the inner plan
     fn to_logical_plan(&self) -> CatalogResult<LogicalPlanBuilder> {
         Ok(self.plan())
+    }
+
+    fn is_view(&self) -> bool {
+        true
     }
 
     fn append(

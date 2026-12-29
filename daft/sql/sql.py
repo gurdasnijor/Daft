@@ -79,7 +79,11 @@ def sql(
     register_globals: bool = True,
     **bindings: DataFrame,
 ) -> DataFrame:
-    """Run a SQL query, returning the results as a DataFrame.
+    """Run SQL in the current session, returning the final result as a DataFrame.
+
+    Semicolon-separated statements run in order. Writes execute immediately.
+    Only the last query is returned. A final statement without a result returns
+    an empty DataFrame. See Session.sql for script and view semantics.
 
     Args:
         sql (str): SQL query to execute

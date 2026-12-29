@@ -43,6 +43,15 @@ impl PyCatalog {
         self.0.create_table(&ident.0, schema.schema)?.to_py(py)
     }
 
+    fn create_table_as(
+        &self,
+        ident: PyIdentifier,
+        plan: PyLogicalPlanBuilder,
+        py: Python,
+    ) -> PyResult<Py<PyAny>> {
+        self.0.create_table_as(&ident.0, plan.builder)?.to_py(py)
+    }
+
     fn drop_namespace(&self, ident: PyIdentifier) -> PyResult<()> {
         Ok(self.0.drop_namespace(&ident.0)?)
     }
@@ -51,7 +60,14 @@ impl PyCatalog {
     }
 
     fn get_function(&self, ident: PyIdentifier, py: Python) -> PyResult<Py<PyAny>> {
-        self.0.get_function(&ident.0)?.to_py(py)
+        // Preserve a catalog miss across Python so SQL can try built-in functions.
+        pyo3::import_exception!(daft.catalog, NotFoundError);
+        match self.0.get_function(&ident.0) {
+            Err(e @ crate::error::CatalogError::ObjectNotFound { .. }) => {
+                Err(NotFoundError::new_err(e.to_string()))
+            }
+            result => result?.to_py(py),
+        }
     }
 
     fn get_table(&self, ident: PyIdentifier, py: Python) -> PyResult<Py<PyAny>> {

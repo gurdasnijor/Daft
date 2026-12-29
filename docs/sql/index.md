@@ -45,6 +45,87 @@ sess.sql("SELECT * FROM T, S").show()
 
 ## Usage
 
+### Scripts, views and writes
+
+Use a session to run several statements in order. This example computes the
+filtered rows once, writes a new table and appends another batch.
+
+```python
+import daft
+
+with daft.Session() as session:
+    session.attach_catalog(daft.Catalog.from_pydict({}, name="demo"))
+    session.attach_view(daft.from_pydict({"id": [1, 2, 3]}), "events")
+    result = session.sql("""
+        USE demo;
+        CREATE TEMP VIEW eligible AS SELECT id FROM events WHERE id > 1;
+        CREATE TEMP TABLE batch AS SELECT id, id * 10 AS value FROM eligible;
+        CREATE TABLE totals AS SELECT * FROM batch WHERE id = 2;
+        INSERT INTO totals (value, id) SELECT value, id FROM batch WHERE id = 3;
+        SELECT * FROM totals ORDER BY id;
+    """)
+    assert result.to_pydict() == {"id": [2, 3], "value": [20, 30]}
+```
+
+- `CREATE VIEW` and `CREATE TEMP VIEW` bind a lazy plan under an unqualified
+  name for this session. `OR REPLACE` rebinds another view. It fails if the
+  name belongs to a temporary or attached table. A view keeps its original
+  plan, including any versioned scans. Reading it twice may repeat computation.
+- `CREATE TEMP TABLE AS SELECT` evaluates the query into memory before
+  publishing the session table. It works without a catalog. Materialize a small
+  intermediate here if evaluating it again would repeat expensive work.
+- `CREATE TABLE [IF NOT EXISTS] ... AS SELECT` infers the schema and uses
+  the attached catalog. The query runs to completion before the table is
+  created. A query that fails creates nothing, so a retry starts clean. The
+  result is held in memory until it is written. For a result too large to hold,
+  create the table with a column list and load it with `INSERT INTO ... SELECT`.
+  A storage failure while writing the finished rows can still leave an empty
+  table, or in Lance a reserved name that cannot be read.
+- `INSERT INTO ... SELECT` appends by position. An optional target list must
+  name every target column once. Use explicit casts to match the target types.
+  VALUES, overwrite, RETURNING and persistent catalog views are unsupported.
+
+A table name refers to the same table in SELECT, INSERT and CREATE TABLE.
+[`USE`](statements/use.md) sets the current catalog and namespace. An
+unqualified name matches a temporary table first, then the current catalog and
+namespace. A qualified name is searched in the current catalog, then in the
+catalog that its first part names. With catalogs `home` and `sink` attached and
+`home` current, `sink.results` is the table `results` in `home`'s namespace
+`sink` when that table exists, and otherwise the table `results` in the catalog
+`sink`. `home.sink.results` and `USE sink` select one of them explicitly.
+CREATE TABLE fails if the name already resolves to a table, and IF NOT EXISTS
+skips it.
+
+The parser checks the whole script for syntax errors before executing it.
+Planning and execution then proceed one statement at a time. An error stops
+the script. Completed writes remain committed, so replaying a script may
+duplicate rows. Session.sql returns the last query's lazy DataFrame or
+`None` for a final write. Earlier standalone SELECTs are planned and discarded.
+Only run trusted scripts on connections that can write data.
+
+#### Lance namespace
+
+With `daft-lance==0.6.0`, attach an existing Lance namespace as one catalog.
+The following example uses the local directory implementation. The namespace
+must exist before the session starts.
+
+```python
+with daft.Session() as session:
+    catalog = daft.Catalog.from_lance("dir", {"root": "./warehouse"}, ["analytics"])
+    session.attach_catalog(catalog, alias="store")
+    session.sql("""
+        CREATE TABLE store.events AS SELECT 1 AS id;
+        INSERT INTO store.events SELECT 2 AS id;
+    """)
+    print(session.sql("SELECT * FROM store.events ORDER BY id").to_pylist())
+```
+
+The catalog delegates scans and appends to daft-lance. It supports plain
+table listing, schema creation, reads and appends within the selected namespace.
+Use the Lance SDK to manage namespaces, table deletion and storage settings.
+For versioned inputs, attach a separate view over a pinned `read_lance` scan
+and write to the catalog-qualified destination.
+
 ### SQL with DataFrames
 
 Daft's [`daft.sql`][daft.sql.sql.sql] function automatically detects any [`daft.DataFrame`][daft.DataFrame] objects in your current Python environment to let you query them easily by name.

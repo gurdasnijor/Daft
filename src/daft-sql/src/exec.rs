@@ -1,7 +1,9 @@
 use std::{collections::HashMap, sync::Arc};
 
+use daft_catalog::{Identifier, TableSource, error::CatalogError};
 use daft_context::partition_cache::logical_plan_from_micropartitions;
 use daft_core::{prelude::Utf8Array, series::IntoSeries};
+use daft_dsl::resolved_col;
 use daft_logical_plan::{LogicalPlan, LogicalPlanBuilder};
 use daft_micropartition::MicroPartition;
 use daft_recordbatch::RecordBatch;
@@ -23,9 +25,35 @@ pub(crate) fn execute_statement(
     statement: &str,
     ctes: HashMap<String, LogicalPlanBuilder>,
 ) -> SQLPlannerResult<Option<DataFrame>> {
-    let stmt = SQLPlanner::new(sess).with_ctes(ctes).plan(statement)?;
+    // Parse the whole script before performing any writes. Resolve names one
+    // statement at a time so views and committed tables are visible immediately.
+    let statements = SQLPlanner::parse_statements(statement)?;
+    let mut result = None;
+    for statement in &statements {
+        let stmt = SQLPlanner::new(sess)
+            .with_ctes(&ctes)
+            .plan_statement(statement)?;
+        result = execute(sess, stmt)?;
+    }
+    Ok(result)
+}
+
+fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame>> {
     match stmt {
-        Statement::Select(select) => execute_select(sess, select),
+        Statement::Select(select) => Ok(Some(select)),
+        Statement::CreateView {
+            name,
+            query,
+            replace,
+        } => {
+            sess.create_view(name, query, replace)?;
+            Ok(None)
+        }
+        Statement::Insert {
+            name,
+            query,
+            columns,
+        } => execute_insert(sess, &name, query, columns),
         Statement::Set(set) => execute_set(sess, set),
         Statement::Use(use_) => execute_use(sess, use_),
         Statement::ShowTables(show_tables) => execute_show_tables(sess, show_tables),
@@ -33,8 +61,41 @@ pub(crate) fn execute_statement(
     }
 }
 
-fn execute_select(_: &Session, select: DataFrame) -> SQLPlannerResult<Option<DataFrame>> {
-    Ok(Some(select))
+fn execute_insert(
+    sess: &Session,
+    name: &Identifier,
+    query: LogicalPlanBuilder,
+    columns: Vec<String>,
+) -> SQLPlannerResult<Option<DataFrame>> {
+    let table = sess.get_table(name)?;
+    let target = table.schema()?;
+    let source = query.schema();
+    if source.len() != target.len() || (!columns.is_empty() && columns.len() != target.len()) {
+        return Err(PlannerError::invalid_operation(format!(
+            "INSERT INTO {name} requires all {} columns exactly once",
+            target.len()
+        )));
+    }
+    // SQL maps the SELECT list by position, even when its aliases differ.
+    let columns = if columns.is_empty() {
+        target.field_names().map(str::to_string).collect()
+    } else {
+        columns
+    };
+    let mut mapping: HashMap<_, _> = columns.into_iter().zip(source.field_names()).collect();
+    let projection = target
+        .field_names()
+        .map(|col| {
+            let input = mapping.remove(col).ok_or_else(|| {
+                PlannerError::invalid_operation(format!(
+                    "Missing or duplicate INSERT target column for {name}: {col}"
+                ))
+            })?;
+            Ok(resolved_col(input).alias(col))
+        })
+        .collect::<SQLPlannerResult<_>>()?;
+    table.append(query.select(projection)?, Default::default())?;
+    Ok(None)
 }
 
 fn execute_set(_: &Session, _: statement::Set) -> SQLPlannerResult<Option<DataFrame>> {
@@ -52,60 +113,34 @@ fn execute_create_table(
     create_table: statement::CreateTable,
 ) -> SQLPlannerResult<Option<DataFrame>> {
     let name = &create_table.name;
-    let schema = create_table.schema;
 
-    // Resolve the catalog and identifier.
-    let (catalog, ident) = if name.has_qualifier() {
-        if sess.has_catalog(name.get(0)) {
-            // Catalog-qualified: dispatch to the named catalog.
-            let catalog = sess.get_catalog(name.get(0))?;
-            let ident = name.drop(1);
-            (catalog, ident)
-        } else if name.len() >= 3 {
-            // 3+ parts where the first is not a known catalog: error.
-            return Err(PlannerError::invalid_operation(format!(
-                "Catalog '{}' not found",
-                name.get(0)
-            )));
-        } else {
-            // 2-part name where the first is not a catalog: schema-qualified.
-            let catalog = sess.current_catalog()?.ok_or_else(|| {
-                PlannerError::invalid_operation(
-                    "Cannot create a table without a current catalog. Use 'USE <catalog>' or provide a catalog-qualified name.".to_string(),
-                )
-            })?;
-            // Keep the full name as ident (schema.table).
-            (catalog, name.clone())
+    if create_table.temporary {
+        #[cfg(feature = "python")]
+        if let TableSource::View(query) = create_table.source {
+            sess.materialize_temp_table(name.name(), query, create_table.if_not_exists)?;
+            return Ok(None);
         }
-    } else {
-        // Unqualified: prepend the current namespace.
-        let catalog = sess.current_catalog()?.ok_or_else(|| {
-            PlannerError::invalid_operation(
-                "Cannot create a table without a current catalog. Use 'USE <catalog>' or provide a catalog-qualified name.".to_string(),
-            )
-        })?;
-        let ident = {
-            let namespace = sess.current_namespace()?;
-            if let Some(ref namespace) = namespace {
-                if !namespace.is_empty() {
-                    name.qualify(namespace.clone())
-                } else {
-                    name.clone()
-                }
-            } else {
-                name.clone()
-            }
-        };
-        (catalog, ident)
-    };
-
-    // Handle IF NOT EXISTS.
-    if create_table.if_not_exists && catalog.has_table(&ident)? {
-        return Ok(None);
+        unsupported_sql_err!("Temporary tables require AS SELECT and the Python runner");
     }
 
-    // Create the table.
-    catalog.create_table(&ident, Arc::new(schema))?;
+    // Resolve the name by the rules SELECT and INSERT use for it.
+    let (catalog, ident, exists) = sess.create_table_target(name)?;
+    if exists {
+        if create_table.if_not_exists {
+            return Ok(None);
+        }
+        return Err(CatalogError::obj_already_exists("Table", name).into());
+    }
+
+    match create_table.source {
+        TableSource::Schema(schema) => {
+            catalog.create_table(&ident, schema)?;
+        }
+        TableSource::View(plan) => {
+            // The catalog evaluates the query before it publishes the table.
+            catalog.create_table_as(&ident, plan.into())?;
+        }
+    }
 
     Ok(None)
 }

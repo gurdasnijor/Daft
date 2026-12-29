@@ -3,7 +3,11 @@ use std::sync::Arc;
 use daft_core::{prelude::*, python::PySchema};
 use daft_logical_plan::{LogicalPlanBuilder, PyLogicalPlanBuilder};
 use indexmap::IndexMap;
-use pyo3::{intern, prelude::*, types::PyList};
+use pyo3::{
+    intern,
+    prelude::*,
+    types::{IntoPyDict, PyList},
+};
 
 use super::PyIdentifier;
 use crate::{
@@ -11,6 +15,17 @@ use crate::{
     error::{CatalogError, CatalogResult},
     function::PyFunctionWrapper,
 };
+
+/// Wraps the plan in a Python DataFrame.
+fn dataframe(py: Python<'_>, plan: LogicalPlanBuilder) -> PyResult<Bound<'_, PyAny>> {
+    let builder = py
+        .import(intern!(py, "daft.logical.builder"))?
+        .getattr(intern!(py, "LogicalPlanBuilder"))?
+        .call1((PyLogicalPlanBuilder::new(plan),))?;
+    py.import(intern!(py, "daft.dataframe"))?
+        .getattr(intern!(py, "DataFrame"))?
+        .call1((builder,))
+}
 
 /// Newtype to implement the Catalog trait for a Python catalog
 #[cfg_attr(debug_assertions, derive(Debug))]
@@ -118,6 +133,20 @@ impl Catalog for PyCatalogWrapper {
         })
     }
 
+    fn create_table_as(
+        &self,
+        ident: &Identifier,
+        plan: LogicalPlanBuilder,
+    ) -> CatalogResult<TableRef> {
+        Python::attach(|py| {
+            let catalog = self.0.bind(py);
+            let ident = PyIdentifier(ident.clone()).to_pyobj(py)?;
+            let df = dataframe(py, plan)?;
+            let table = catalog.call_method1(intern!(py, "_create_table_as"), (ident, df))?;
+            Ok(Arc::new(PyTableWrapper(table.unbind())) as Arc<dyn Table>)
+        })
+    }
+
     fn has_table(&self, ident: &Identifier) -> CatalogResult<bool> {
         Python::attach(|py| {
             let catalog = self.0.bind(py);
@@ -202,6 +231,20 @@ impl PyTableWrapper {
     pub fn arced(self) -> Arc<Self> {
         Arc::new(self)
     }
+    fn write(
+        &self,
+        method: &str,
+        plan: LogicalPlanBuilder,
+        options: IndexMap<String, Literal>,
+    ) -> CatalogResult<()> {
+        Python::attach(|py| {
+            let df = dataframe(py, plan)?;
+            self.0
+                .bind(py)
+                .call_method(method, (df,), Some(&options.into_py_dict(py)?))?;
+            Ok(())
+        })
+    }
 }
 
 impl Table for PyTableWrapper {
@@ -253,16 +296,7 @@ impl Table for PyTableWrapper {
         plan: LogicalPlanBuilder,
         options: IndexMap<String, Literal>,
     ) -> CatalogResult<()> {
-        Python::attach(|py| {
-            let table = self.0.bind(py);
-            let plan_py = PyLogicalPlanBuilder { builder: plan };
-            let df = py
-                .import(intern!(py, "daft.dataframe"))?
-                .getattr(intern!(py, "DataFrame"))?
-                .call1((plan_py,))?;
-            table.call_method1(intern!(py, "append"), (df, options))?;
-            Ok(())
-        })
+        self.write("append", plan, options)
     }
 
     fn overwrite(
@@ -270,16 +304,7 @@ impl Table for PyTableWrapper {
         plan: LogicalPlanBuilder,
         options: IndexMap<String, Literal>,
     ) -> CatalogResult<()> {
-        Python::attach(|py| {
-            let table = self.0.bind(py);
-            let plan_py = PyLogicalPlanBuilder { builder: plan };
-            let df = py
-                .import(intern!(py, "daft.dataframe"))?
-                .getattr(intern!(py, "DataFrame"))?
-                .call1((plan_py,))?;
-            table.call_method1(intern!(py, "overwrite"), (df, options))?;
-            Ok(())
-        })
+        self.write("overwrite", plan, options)
     }
 
     fn to_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

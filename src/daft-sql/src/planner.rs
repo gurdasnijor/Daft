@@ -227,7 +227,7 @@ impl SQLPlanner<'_> {
     }
 
     /// Binds each CTE and returning self for use in a builder pattern.
-    pub fn with_ctes(&mut self, ctes: HashMap<String, LogicalPlanBuilder>) -> &mut Self {
+    pub fn with_ctes(&mut self, ctes: &HashMap<String, LogicalPlanBuilder>) -> &mut Self {
         // !! IMPORTANT: name resolution requires adding an alias to each CTE !!
         let ctes_with_alias = ctes
             .iter()
@@ -314,7 +314,7 @@ impl SQLPlanner<'_> {
         Ok(())
     }
 
-    pub fn plan(&mut self, input: &str) -> SQLPlannerResult<Statement> {
+    pub(crate) fn parse_statements(input: &str) -> SQLPlannerResult<Vec<ast::Statement>> {
         let tokens: Vec<TokenWithSpan> = Tokenizer::new(&GenericDialect {}, input)
             .tokenize_with_location()
             .map_err(|e| {
@@ -366,21 +366,24 @@ impl SQLPlanner<'_> {
             })
             .with_tokens_with_locations(tokens);
 
-        // currently only allow one statement
         let statements = parser
             .parse_statements()
             .map_err(|e| map_parser_error(input, e))?;
+        if statements.is_empty() {
+            invalid_operation_err!("Empty SQL statement")
+        }
+        Ok(statements)
+    }
+
+    // Planning alone cannot apply the effects of earlier statements in a script.
+    pub fn plan(&mut self, input: &str) -> SQLPlannerResult<Statement> {
+        let statements = Self::parse_statements(input)?;
         if statements.len() > 1 {
             unsupported_sql_err!(
                 "Only exactly one SQL statement allowed, found {}",
                 statements.len()
             )
         }
-        if statements.is_empty() {
-            invalid_operation_err!("Empty SQL statement")
-        }
-
-        // plan single statement
         let stmt = &statements[0];
         let stmt = self.plan_statement(stmt)?;
         self.clear_context();
