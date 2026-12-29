@@ -225,7 +225,7 @@ Four rules follow.
    range. The store must survive with the view.
 4. **History.** An update, delete, rebuild or changed source identity stops
    the refresh. The caller must choose whether to rebuild with `FULL`.
-   A source scheduling change can pass through without re-evaluating its rows.
+   A scheduling change, index creation or compaction can pass through without re-evaluating existing rows. Lance [defines a rewrite as preserving row data](https://github.com/lance-format/lance/blob/v15.0.0/protos/transaction/transaction.proto#L96-L110). PyLance 15 [can return a generic operation for a fragment reservation](https://github.com/lance-format/lance/blob/v15.0.0/python/src/transaction.rs#L1220-L1226). Accept a reservation only if the following operation is a rewrite and both the schema and ordered fragment metadata remain identical across the reservation. A concurrent append can advance the table after the compaction plan reads its input.
 
 ### Version-range reads
 

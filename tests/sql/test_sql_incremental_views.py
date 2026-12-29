@@ -314,3 +314,90 @@ def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
         assert view.definition["sources"] == {"store.src": "3"}
         assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
         assert list(tmp_path.rglob(".daft-checkpoints")) == [root / ".daft-checkpoints"]
+
+
+@pytest.mark.parametrize("stable_ids", [False, True])
+@pytest.mark.parametrize("operation", ["compact", "index"])
+def test_maintenance_between_refreshes_preserves_processed_keys(session, stable_ids, operation):
+    s = session
+    if stable_ids:
+        s.sql("CREATE MATERIALIZED VIEW events WITH (incremental_key='id') AS SELECT id FROM src")
+    source = "events" if stable_ids else "src"
+    s.sql(f"""
+        CREATE MATERIALIZED VIEW a WITH (incremental_key='id', auto_refresh_enabled=true)
+        AS SELECT track_id(id) AS id FROM {source}
+    """)
+    generation = definition(s)["generation"]
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    if stable_ids:
+        s.sql("REFRESH MATERIALIZED VIEW events")
+    dataset = s.get_table(source)._dataset()
+    assert dataset.has_stable_row_ids == stable_ids
+    if operation == "compact":
+        dataset.optimize.compact_files()
+    else:
+        dataset.create_scalar_index("id", "BTREE")
+    result = {r.name: r for r in s.refresh_materialized_views()}["home.a"]
+    assert result.status == "refreshed", result.detail
+    assert CALLS == [3]
+    assert definition(s)["generation"] == generation
+    assert definition(s)["sources"] == {f"home.{source}": str(dataset.version)}
+    assert all(r.status == "skipped" for r in s.refresh_materialized_views())
+    s.sql("INSERT INTO src SELECT 4 AS id")
+    if stable_ids:
+        s.sql("REFRESH MATERIALIZED VIEW events")
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3, 4]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
+
+
+def test_compaction_cannot_hide_a_delete(session):
+    s = session
+    create(s)
+    before = definition(s)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    dataset = s.get_table("src")._dataset()
+    dataset.delete("id = 1")
+    dataset.optimize.compact_files()
+    with pytest.raises(Exception, match="FULL"):
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    assert definition(s) == before
+    assert CALLS == []
+
+
+def test_expired_source_history_needs_an_explicit_rebuild(session):
+    from datetime import timedelta
+
+    s = session
+    create(s)
+    before = definition(s)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    s.get_table("src")._dataset().cleanup_old_versions(older_than=timedelta(0))
+    with pytest.raises(Exception, match=r"version 1.*FULL"):
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    assert definition(s) == before
+    assert CALLS == []
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert sorted(CALLS) == [1, 2, 3]
+
+
+def test_append_during_compaction_is_processed_once(session):
+    from lance.optimize import Compaction
+
+    s = session
+    create(s)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    source = s.get_table("src")
+    snapshot = source._dataset()
+    planned = Compaction.plan(snapshot, options={})
+    rewrites = [task.execute(snapshot) for task in planned.tasks]
+    assert rewrites
+    s.sql("INSERT INTO src SELECT 4 AS id")
+    Compaction.commit(source._dataset(), rewrites)
+    s.sql("REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW a")
+    assert sorted(CALLS) == [3, 4]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3, 4]}
