@@ -14,7 +14,7 @@ from daft.ai.provider import PROVIDERS, Provider, load_provider
 from daft.catalog import Catalog, Identifier, Table
 from daft.context import get_context
 from daft.daft import LogicalPlanBuilder as PyBuilder
-from daft.daft import PySession, PyTableSource, sql_exec
+from daft.daft import PySession, PyTableSource, sql_exec, sql_refresh_materialized_views
 from daft.dataframe import DataFrame
 from daft.expressions import Expression
 from daft.logical.builder import LogicalPlanBuilder
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MaterializedView",
+    "MaterializedViewRefresh",
     "Session",
     "attach",
     "attach_catalog",
@@ -108,15 +109,52 @@ class MaterializedView:
         """Returns the view's rows as of its last refresh."""
         return self.table.read()
 
-    def refresh(self) -> None:
-        """Runs the query again and replaces the view's rows with its result.
+    def refresh(self, *, full: bool = False) -> None:
+        """Refresh the view in its configured mode. Use full=True to rebuild all rows."""
+        suffix = " FULL" if full else ""
+        self._session.sql(f"REFRESH MATERIALIZED VIEW {self._name}{suffix}")
 
-        If the query fails, the view keeps the rows it had.
+    def alter(
+        self,
+        *,
+        auto_refresh_enabled: bool | None = None,
+        auto_refresh_interval_seconds: int | None = None,
+    ) -> None:
+        """Changes the view's refresh settings. It does not refresh the view.
+
+        This runs `ALTER MATERIALIZED VIEW <name> SET ...`. A setting left as
+        None keeps its value.
         """
-        self._session.sql(f"REFRESH MATERIALIZED VIEW {self._name}")
+        settings = _settings_sql(auto_refresh_enabled, auto_refresh_interval_seconds)
+        if not settings:
+            raise ValueError("alter needs at least one setting")
+        self._session.sql(f"ALTER MATERIALIZED VIEW {self._name} SET {settings}")
 
     def __repr__(self) -> str:
         return f"MaterializedView('{self._name}')"
+
+
+def _settings_sql(auto_refresh_enabled: bool | None, auto_refresh_interval_seconds: int | None) -> str:
+    """Writes the given settings as SQL options, for WITH (...) and SET."""
+    settings = []
+    if auto_refresh_enabled is not None:
+        settings.append(f"auto_refresh_enabled = {'true' if auto_refresh_enabled else 'false'}")
+    if auto_refresh_interval_seconds is not None:
+        settings.append(f"auto_refresh_interval_seconds = {int(auto_refresh_interval_seconds)}")
+    return ", ".join(settings)
+
+
+@dataclass(frozen=True)
+class MaterializedViewRefresh:
+    """What `Session.refresh_materialized_views` did with one view."""
+
+    name: str
+    """The view's name, qualified with its catalog."""
+    status: Literal["refreshed", "skipped", "failed"]
+    detail: str | None
+    """Why the view was skipped, or the error that failed it. A failed view keeps its rows."""
+    seconds: float
+    """How long the check and the refresh took."""
 
 
 @dataclass(frozen=True)
@@ -556,17 +594,27 @@ class Session:
     ###
 
     def create_materialized_view(
-        self, name: Identifier | str, query: str, *, if_not_exists: bool = False
+        self,
+        name: Identifier | str,
+        query: str,
+        *,
+        if_not_exists: bool = False,
+        incremental_key: str | None = None,
+        auto_refresh_enabled: bool | None = None,
+        auto_refresh_interval_seconds: int | None = None,
     ) -> MaterializedView:
         """Creates a materialized view: a catalog table that stores the result of `query`.
 
         The query runs now. Its result changes only when the view is refreshed.
-        This runs `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>`.
+        This runs `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (...)] AS <query>`.
 
         Args:
             name (Identifier | str): the view's name, as written in SQL
             query (str): a SQL query over catalog tables
             if_not_exists (bool): keep an existing view of this name instead of raising
+            incremental_key (str | None): unique source column for an append-only Lance view
+            auto_refresh_enabled (bool | None): let `refresh_materialized_views` refresh the view when it is due
+            auto_refresh_interval_seconds (int | None): the shortest time between two such refreshes
 
         Returns:
             MaterializedView: a handle on the view
@@ -576,7 +624,12 @@ class Session:
             >>> view.refresh()
         """
         clause = "IF NOT EXISTS " if if_not_exists else ""
-        self.sql(f"CREATE MATERIALIZED VIEW {clause}{name} AS {query}")
+        settings = _settings_sql(auto_refresh_enabled, auto_refresh_interval_seconds)
+        if incremental_key is not None:
+            key = incremental_key.replace("'", "''")
+            settings = ", ".join(filter(None, [f"incremental_key = '{key}'", settings]))
+        options = f" WITH ({settings})" if settings else ""
+        self.sql(f"CREATE MATERIALIZED VIEW {clause}{name}{options} AS {query}")
         return self.open_materialized_view(name)
 
     def open_materialized_view(self, name: Identifier | str) -> MaterializedView:
@@ -611,6 +664,37 @@ class Session:
         """
         clause = "IF EXISTS " if if_exists else ""
         self.sql(f"DROP MATERIALIZED VIEW {clause}{name}")
+
+    def refresh_materialized_views(self, *, due_only: bool = True) -> list[MaterializedViewRefresh]:
+        """Refreshes the materialized views in the current catalog, a view after the views it reads.
+
+        Daft runs no scheduler. Call this from one you already have, such as
+        cron or an orchestrator's schedule, in a session that has the catalog
+        and the views' functions attached.
+
+        With `due_only`, a view is refreshed only when all of these hold:
+        auto refresh is enabled for it, its interval has passed since its last
+        refresh, and a source has changed version since then. A source that
+        has no versions, such as a memory table, always counts as changed. A
+        view that is skipped is not written to.
+
+        If a refresh fails, its dependents are skipped and independent views
+        continue. Check the status and detail on each result.
+
+        Args:
+            due_only (bool): refresh only the views that are due. False refreshes every view.
+
+        Returns:
+            list[MaterializedViewRefresh]: one result per view, in the order they were handled
+
+        Examples:
+            >>> for result in sess.refresh_materialized_views():
+            ...     print(result.name, result.status, result.detail)
+        """
+        return [
+            MaterializedViewRefresh(name, status, detail, seconds)  # type: ignore[arg-type]
+            for name, status, detail, seconds in sql_refresh_materialized_views(self._session, due_only)
+        ]
 
     ###
     # session state

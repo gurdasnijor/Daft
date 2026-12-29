@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -18,11 +19,46 @@ from daft.catalog import Catalog, Function, Identifier, NotFoundError, Propertie
 MATERIALIZED_VIEW_DEFINITION = "daft.mv.definition"
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from daft.checkpoint import CheckpointStore
     from daft.dataframe import DataFrame
     from daft.io.partitioning import PartitionField
+
+
+def _local_path(path: str) -> Path:
+    # Namespace lookups can return file URIs. Decode only URIs so literal
+    # percent sequences in regular filesystem paths survive unchanged.
+    if path.startswith("file://"):
+        from pyarrow.fs import FileSystem
+
+        _, path = FileSystem.from_uri(path)
+    elif "://" in path:
+        raise ValueError("Incremental refresh requires a local Lance directory")
+    return Path(path)
+
+
+def _view_settings_change(tx: lance.Transaction) -> bool:
+    """A view definition written by ALTER leaves source rows and row IDs intact."""
+    op = tx.operation
+    return (
+        isinstance(op, lance.LanceOperation.UpdateConfig)
+        and op.schema_metadata_updates is not None
+        and MATERIALIZED_VIEW_DEFINITION in op.schema_metadata_updates.updates
+        and not op.field_metadata_updates
+    )
+
+
+def _view_data_transaction(ds: lance.LanceDataset) -> lance.Transaction:
+    # ALTER stores settings in the schema. The preceding data transaction
+    # still owns the refresh progress and the checkpoint IDs to reconcile.
+    for version in range(ds.version, 0, -1):
+        tx = ds.read_transaction(version)
+        if tx is None:
+            break
+        if not _view_settings_change(tx):
+            return tx
+    raise ValueError("Missing view transaction, cannot determine refresh progress")
 
 
 class LanceCatalog(Catalog):
@@ -139,14 +175,15 @@ class LanceTable(Table):
         stored = result.get(MATERIALIZED_VIEW_DEFINITION)
         header = json.loads(stored) if stored is not None else {}
         if header.get("incremental_key") is not None:
-            tx = ds.read_transaction(ds.version)
-            if tx is None:
-                raise ValueError("Missing view transaction, cannot determine refresh progress")
+            tx = _view_data_transaction(ds)
             if not isinstance(tx.operation, lance.LanceOperation.Overwrite):
-                definition = (tx.transaction_properties or {}).get(MATERIALIZED_VIEW_DEFINITION)
-                if not definition or json.loads(definition)["generation"] != header["generation"]:
+                raw = (tx.transaction_properties or {}).get(MATERIALIZED_VIEW_DEFINITION)
+                progress = json.loads(raw) if raw else {}
+                if progress.get("generation") != header["generation"]:
                     raise ValueError("View changed outside incremental refresh, cannot determine progress")
-                result[MATERIALIZED_VIEW_DEFINITION] = definition
+                for field in ("sources", "source_snapshot", "refreshed_at"):
+                    header[field] = progress[field]
+                result[MATERIALIZED_VIEW_DEFINITION] = json.dumps(header)
         return result
 
     def _checkpoint_store(self, generation: str) -> CheckpointStore:
@@ -159,11 +196,12 @@ class LanceTable(Table):
         if runners.get_or_infer_runner_type() != "native":
             raise ValueError("Incremental materialized views require the native runner")
         root = self.catalog.properties.get("root", "")
-        if self.catalog.impl != "dir" or not root or "://" in root or os.name != "posix":
+        if self.catalog.impl != "dir" or not root or os.name != "posix":
             raise ValueError("Incremental refresh currently requires a local Lance directory catalog on POSIX")
         # Use only the UUID from the definition, never a user-supplied filesystem path.
-        directory = Path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
-        return CheckpointStore(directory.as_uri())
+        directory = _local_path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
+        # Daft strips file:// verbatim when it opens local checkpoint files.
+        return CheckpointStore(f"file://{directory}")
 
     def _incremental_scan(
         self, key: str, generation: str, version: str, previous: tuple[str, str] | None
@@ -191,7 +229,9 @@ class LanceTable(Table):
             # Net changes can hide a delete or report a rebuild as inserts.
             for v in range(start + 1, end + 1):
                 tx = current if v == end else ds.read_transaction(v)
-                if tx is None or not isinstance(tx.operation, lance.LanceOperation.Append):
+                if tx is None or not (
+                    isinstance(tx.operation, lance.LanceOperation.Append) or _view_settings_change(tx)
+                ):
                     raise ValueError(error)
             if not store.list_checkpoints():
                 # A source with no fragments never reaches the staging operator.
@@ -215,6 +255,23 @@ class LanceTable(Table):
                 return frame.select(*ds.schema.names), current.uuid
         return self.read(version=end, checkpoint=checkpoint), current.uuid
 
+    @contextmanager
+    def _view_lock(self) -> Iterator[None]:
+        """Serialize changes to a local incremental view, including ALTER."""
+        import fcntl
+
+        # Two Lance appends can rebase even with max_retries=0. Keep writers to
+        # this local view out of the same checkpoint store until publication.
+        directory = os.open(_local_path(self._dataset().uri), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("Concurrent refresh in progress. Replan the refresh") from exc
+            yield
+        finally:
+            os.close(directory)
+
     def _publish_incremental(self, df: DataFrame, previous: str, next_definition: str, full: bool) -> None:
         """Serialize native writers before evaluating the shared generation's plan."""
         from daft import IdempotentCommit
@@ -222,17 +279,7 @@ class LanceTable(Table):
         definition = json.loads(next_definition)
         generation = definition["generation"]
         store = self._checkpoint_store(generation)
-        import fcntl
-
-        # Two Lance appends can rebase even with max_retries=0. Keep writers to
-        # this local view out of the same checkpoint store until publication.
-        ds = self._dataset()
-        directory = os.open(ds.uri, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ValueError("Concurrent refresh in progress. Replan the refresh") from exc
+        with self._view_lock():
             properties = self.properties()
             if json.loads(properties[MATERIALIZED_VIEW_DEFINITION]) != json.loads(previous):
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh")
@@ -245,10 +292,7 @@ class LanceTable(Table):
 
             from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS
 
-            ds = self._dataset()
-            tx = ds.read_transaction(ds.version)
-            if tx is None:
-                raise ValueError("Missing view transaction, cannot reconcile committed checkpoints")
+            tx = _view_data_transaction(self._dataset())
             # A previous driver may have exited after publication but before
             # marking its files committed. Never adopt them into a later range.
             ids = (tx.transaction_properties or {}).get(DAFT_CHECKPOINT_IDS)
@@ -264,8 +308,6 @@ class LanceTable(Table):
                 checkpoint=IdempotentCommit(store, commit_key),
                 transaction_properties={MATERIALIZED_VIEW_DEFINITION: next_definition},
             )
-        finally:
-            os.close(directory)
 
     def version(self) -> str | None:
         return str(self._dataset().version)
@@ -292,6 +334,20 @@ class LanceTable(Table):
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
         self._write(df, "overwrite", properties)
+
+    def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
+        definition = json.loads(properties.get(MATERIALIZED_VIEW_DEFINITION, "{}"))
+        # A Lance metadata write can rebase over an append. Hold the same lock
+        # as refresh from the version check through the settings commit.
+        lock = self._view_lock() if definition.get("incremental_key") else nullcontext()
+        with lock:
+            dataset = self._dataset()
+            if expected_version is not None and str(dataset.version) != expected_version:
+                raise ValueError(
+                    f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
+                    "while its properties were being updated. No settings were written."
+                )
+            dataset.update_schema_metadata(dict(properties), replace=True)
 
     def read(self, **options: Any) -> DataFrame:
         return read_lance(
