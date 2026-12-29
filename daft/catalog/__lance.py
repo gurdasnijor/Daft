@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     from daft.checkpoint import CheckpointStore
     from daft.dataframe import DataFrame
+    from daft.io import IOConfig
     from daft.io.partitioning import PartitionField
 
 
@@ -69,6 +70,41 @@ class LanceCatalog(Catalog):
         self.client = ln.connect(impl, self.properties)
 
     @property
+    def _s3_root(self) -> str | None:
+        root = self.properties.get("root", "")
+        return root.rstrip("/") if self.impl == "dir" and root.startswith("s3://") else None
+
+    def _io_config(self) -> IOConfig:
+        """Use the catalog endpoint for the checkpoint store and Lance data files."""
+        from daft.context import get_context
+
+        default = get_context().daft_planning_config.default_io_config
+        if self._s3_root is None:
+            return default
+        props = self.properties
+        endpoint = (
+            props.get("storage.aws_endpoint")
+            or props.get("storage.endpoint_url")
+            or default.s3.endpoint_url
+            or os.getenv("AWS_ENDPOINT_URL_S3")
+            or os.getenv("AWS_ENDPOINT_URL")
+        )
+        s3 = default.s3.replace(
+            endpoint_url=endpoint,
+            region_name=props.get("storage.aws_region") or props.get("storage.region"),
+            key_id=props.get("storage.aws_access_key_id") or props.get("storage.access_key_id"),
+            access_key=props.get("storage.aws_secret_access_key") or props.get("storage.secret_access_key"),
+            session_token=props.get("storage.aws_session_token") or props.get("storage.session_token"),
+            use_ssl=False if props.get("storage.aws_allow_http", "").lower() == "true" else None,
+        )
+        return default.replace(s3=s3)
+
+    def _storage_options(self) -> dict[str, str] | None:
+        from daft.io.object_store_options import io_config_to_storage_options
+
+        return io_config_to_storage_options(self._io_config(), self._s3_root) if self._s3_root else None
+
+    @property
     def name(self) -> str:
         return self.namespace[-1] if self.namespace else "lance"
 
@@ -85,6 +121,7 @@ class LanceCatalog(Catalog):
         lance.write_dataset(
             schema.to_pyarrow_schema().empty_table(),
             namespace_client=self.client,
+            storage_options=self._storage_options(),
             table_id=table.table_id,
             mode="create",
         )
@@ -162,8 +199,13 @@ class LanceTable(Table):
     def name(self) -> str:
         return self.table_id[-1]
 
-    def _dataset(self) -> lance.LanceDataset:
-        return lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id)
+    def _dataset(self, version: int | None = None) -> lance.LanceDataset:
+        return lance.dataset(
+            namespace_client=self.catalog.client,
+            table_id=self.table_id,
+            storage_options=self.catalog._storage_options(),
+            version=version,
+        )
 
     def schema(self) -> Schema:
         return Schema.from_pyarrow_schema(self._dataset().schema)
@@ -195,9 +237,12 @@ class LanceTable(Table):
             raise ValueError("Incremental views require daft-lance with checkpoint transaction properties")
         if runners.get_or_infer_runner_type() != "native":
             raise ValueError("Incremental materialized views require the native runner")
+        if self.catalog._s3_root:
+            prefix = f"{self.catalog._s3_root}/.daft-checkpoints/{UUID(generation).hex}"
+            return CheckpointStore(prefix, io_config=self.catalog._io_config())
         root = self.catalog.properties.get("root", "")
         if self.catalog.impl != "dir" or not root or os.name != "posix":
-            raise ValueError("Incremental refresh currently requires a local Lance directory catalog on POSIX")
+            raise ValueError("Incremental refresh requires an S3 or local POSIX Lance directory")
         # Use only the UUID from the definition, never a user-supplied filesystem path.
         directory = _local_path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
         # Daft strips file:// verbatim when it opens local checkpoint files.
@@ -211,7 +256,7 @@ class LanceTable(Table):
 
         store = self._checkpoint_store(generation)
         end = int(version)
-        ds = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id, version=end)
+        ds = self._dataset(version=end)
         if key not in ds.schema.names:
             raise ValueError(f"Unknown incremental_key {key!r} on {self.name}")
         current = ds.read_transaction(end)
@@ -235,7 +280,7 @@ class LanceTable(Table):
                     raise ValueError(error)
             if not store.list_checkpoints():
                 # A source with no fragments never reaches the staging operator.
-                baseline = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id, version=start)
+                baseline = self._dataset(version=start)
                 if baseline.count_rows():
                     raise ValueError("Missing view checkpoints. Use REFRESH MATERIALIZED VIEW ... FULL")
             if start < end and ds.has_stable_row_ids:
@@ -248,6 +293,7 @@ class LanceTable(Table):
                     table_id=self.table_id,
                     namespace_impl=self.catalog.impl,
                     namespace_properties=self.catalog.properties,
+                    io_config=self.catalog._io_config(),
                     begin_version=start,
                     end_version=end,
                 )
@@ -257,7 +303,10 @@ class LanceTable(Table):
 
     @contextmanager
     def _view_lock(self) -> Iterator[None]:
-        """Serialize changes to a local incremental view, including ALTER."""
+        """Local writers share a lock. Object stores require one external writer per view."""
+        if self.catalog._s3_root:
+            yield
+            return
         import fcntl
 
         # Two Lance appends can rebase even with max_retries=0. Keep writers to
@@ -305,6 +354,7 @@ class LanceTable(Table):
                 table_id=self.table_id,
                 namespace_impl=self.catalog.impl,
                 namespace_properties=self.catalog.properties,
+                io_config=self.catalog._io_config(),
                 checkpoint=IdempotentCommit(store, commit_key),
                 transaction_properties={MATERIALIZED_VIEW_DEFINITION: next_definition},
             )
@@ -328,6 +378,7 @@ class LanceTable(Table):
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,
             namespace_properties=self.catalog.properties,
+            io_config=options.pop("io_config", self.catalog._io_config()),
             **options,
         )
 
@@ -354,6 +405,7 @@ class LanceTable(Table):
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,
             namespace_properties=self.catalog.properties,
+            io_config=options.pop("io_config", self.catalog._io_config()),
             **options,
         )
 
@@ -370,6 +422,7 @@ class LanceTable(Table):
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,
             namespace_properties=self.catalog.properties,
+            io_config=options.pop("io_config", self.catalog._io_config()),
             **options,
         )
 
