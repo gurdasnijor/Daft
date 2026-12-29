@@ -182,13 +182,35 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
 
 /// REFRESH MATERIALIZED VIEW <name> [FULL]
 pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlannerResult<()> {
+    refresh_one(sess, name, find(sess, name)?, full, false)?;
+    Ok(())
+}
+
+/// Resolve the inputs after upstream views have finished and use the same
+/// query plan for the due check and execution.
+fn refresh_one(
+    sess: &Session,
+    name: &Identifier,
+    found: Found,
+    full: bool,
+    due_only: bool,
+) -> SQLPlannerResult<RefreshOutcome> {
     let Found {
         table,
         definition,
         location,
-    } = find(sess, name)?;
+    } = found;
+    if due_only && let Some(reason) = not_due(name, &definition)? {
+        return Ok(RefreshOutcome::Skipped(reason));
+    }
     let mut query = plan_query(sess, name, &definition)?;
-
+    let unchanged =
+        query.sources == definition.sources && query.sources.values().all(Option::is_some);
+    if due_only && unchanged && definition.incremental_key.is_none() {
+        return Ok(RefreshOutcome::Skipped(
+            "no source has changed since the last refresh".into(),
+        ));
+    }
     check_schema(name, table.schema()?.as_ref(), query.plan.schema().as_ref())?;
 
     if definition.incremental_key.is_some() {
@@ -202,8 +224,11 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlann
             &mut next,
             (!full).then_some(&definition),
         )?;
-        if !full && next.sources == definition.sources {
-            return Ok(());
+        // Validate the source transaction UUID even when the version is unchanged.
+        if !full && unchanged {
+            return Ok(RefreshOutcome::Skipped(
+                "no source has changed since the last refresh".into(),
+            ));
         }
         table.publish_incremental(
             query.plan.into(),
@@ -211,7 +236,7 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlann
             &next.to_json(),
             full,
         )?;
-        return Ok(());
+        return Ok(RefreshOutcome::Refreshed);
     }
     // Keep whatever else the table stores, and replace the definition with the rows.
     let mut properties = table.properties()?;
@@ -220,7 +245,7 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlann
         definition.rebuilt(&query).to_json(),
     );
     table.replace(query.plan.into(), properties)?;
-    Ok(())
+    Ok(RefreshOutcome::Refreshed)
 }
 
 /// Plans a view's stored query as a refresh runs it, reading each source's current version.
@@ -393,10 +418,20 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
         let definition = catalog
             .get_table(&ident)
             .map_err(PlannerError::from)
-            .and_then(|table| Definition::load(&name, &table));
+            .and_then(|table| {
+                Ok(Definition::load(&name, &table)?.map(|definition| Found {
+                    table,
+                    definition,
+                    location: TableLocation {
+                        alias: alias.clone(),
+                        catalog: catalog.clone(),
+                        ident,
+                    },
+                }))
+            });
         match definition {
-            Ok(Some(definition)) => {
-                pending.insert(name.to_string(), (name, definition.sources));
+            Ok(Some(found)) => {
+                pending.insert(name.to_string(), (name, found));
             }
             Ok(None) => {}
             Err(e) => {
@@ -413,11 +448,14 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
     // Sources are qualified with the catalog alias used at creation.
     // Keep independent views moving even if one dependency cannot be read.
     while !pending.is_empty() {
-        let ready = pending
-            .values()
-            .position(|(_, sources)| !sources.keys().any(|source| pending.contains_key(source)));
-        let Some((name, (ident, sources))) = ready.and_then(|i| pending.shift_remove_index(i))
-        else {
+        let ready = pending.values().position(|(_, found)| {
+            !found
+                .definition
+                .sources
+                .keys()
+                .any(|source| pending.contains_key(source))
+        });
+        let Some((name, (ident, found))) = ready.and_then(|i| pending.shift_remove_index(i)) else {
             // Dropping and recreating a source under the same name can form a cycle.
             results.extend(pending.into_keys().map(|name| RefreshResult {
                 name,
@@ -429,11 +467,16 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
             break;
         };
         let started = std::time::Instant::now();
-        let outcome = if let Some(source) = sources.keys().find(|s| unavailable.contains(*s)) {
+        let outcome = if let Some(source) = found
+            .definition
+            .sources
+            .keys()
+            .find(|s| unavailable.contains(*s))
+        {
             unavailable.insert(name.clone());
             RefreshOutcome::Skipped(format!("Dependency {source} failed or was blocked"))
         } else {
-            match refresh_one(sess, &ident, due_only) {
+            match refresh_one(sess, &ident, found, false, due_only) {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     unavailable.insert(name.clone());
@@ -450,28 +493,7 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
     Ok(results)
 }
 
-fn refresh_one(
-    sess: &Session,
-    name: &Identifier,
-    due_only: bool,
-) -> SQLPlannerResult<RefreshOutcome> {
-    if due_only {
-        // Read the definition now, after the views this one reads were refreshed.
-        let Found { definition, .. } = find(sess, name)?;
-        if let Some(reason) = not_due(sess, name, &definition)? {
-            return Ok(RefreshOutcome::Skipped(reason));
-        }
-    }
-    refresh(sess, name, false)?;
-    Ok(RefreshOutcome::Refreshed)
-}
-
-/// Why a scheduled refresh should leave the view alone now, if it should.
-fn not_due(
-    sess: &Session,
-    name: &Identifier,
-    definition: &Definition,
-) -> SQLPlannerResult<Option<String>> {
+fn not_due(name: &Identifier, definition: &Definition) -> SQLPlannerResult<Option<String>> {
     if !definition.auto_refresh_enabled {
         return Ok(Some("auto refresh is disabled".to_string()));
     }
@@ -497,24 +519,6 @@ fn not_due(
                 .with_timezone(&chrono::Utc)
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         )));
-    }
-    // A source without a version, such as a memory table, may have changed.
-    let mut query = plan_query(sess, name, definition)?;
-    if query.sources == definition.sources && query.sources.values().all(Option::is_some) {
-        // A recreated source can have the same name and version. Incremental
-        // views also check the stored transaction UUID before skipping.
-        if definition.incremental_key.is_some() {
-            let Found { location, .. } = find(sess, name)?;
-            bind_incremental_source(
-                &location.catalog,
-                &mut query,
-                &mut definition.clone(),
-                Some(definition),
-            )?;
-        }
-        return Ok(Some(
-            "no source has changed since the last refresh".to_string(),
-        ));
     }
     Ok(None)
 }
