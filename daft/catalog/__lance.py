@@ -247,6 +247,8 @@ class LanceTable(Table):
 
             ds = self._dataset()
             tx = ds.read_transaction(ds.version)
+            if tx is None:
+                raise ValueError("Missing view transaction, cannot reconcile committed checkpoints")
             # A previous driver may have exited after publication but before
             # marking its files committed. Never adopt them into a later range.
             ids = (tx.transaction_properties or {}).get(DAFT_CHECKPOINT_IDS)
