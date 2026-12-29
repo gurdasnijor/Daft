@@ -401,9 +401,9 @@ impl Session {
     ///
     /// An unqualified name goes to the current catalog and namespace. A qualified
     /// name goes to the catalog its first part names, or else to the current
-    /// catalog. The name already denotes a table when [`Self::get_table`] would
-    /// find one at the target or at a candidate it searches earlier. Creating the
-    /// table anyway would leave later reads and inserts on that other table.
+    /// catalog. The name already denotes a table when [`Self::get_table`] finds
+    /// one, at the target or at a location it searches earlier. Creating the table
+    /// anyway would leave later reads and inserts on that other table.
     pub fn create_table_target(
         &self,
         name: &Identifier,
@@ -437,60 +437,21 @@ impl Session {
     ///   Rule 1: the current catalog, below the current namespace.
     ///   Rule 2: the current catalog, with the name as written.
     ///   Rule 3: the catalog named by the first part of a qualified name.
-    ///
-    /// SELECT, INSERT and CREATE TABLE all resolve through this list, so one name
-    /// cannot read from one table and write to another. A qualified name is
-    /// rejected when its first part is both an attached catalog and a namespace of
-    /// a different current catalog: the two readings are different tables, and
-    /// picking either one silently is how writes reach the wrong table.
     fn table_candidates(&self, name: &Identifier) -> CatalogResult<Vec<(CatalogRef, Identifier)>> {
         let mut candidates = vec![];
-        let current = self.current_catalog()?;
-        if let Some(catalog) = &current {
+        if let Some(catalog) = self.current_catalog()? {
             if let Some(namespace) = self.current_namespace()?
                 && !namespace.is_empty()
             {
                 candidates.push((catalog.clone(), name.qualify(namespace)));
             }
-            candidates.push((catalog.clone(), name.clone()));
+            candidates.push((catalog, name.clone()));
         }
-        if !name.has_qualifier() {
-            return Ok(candidates);
-        }
-        let Some(named) = self.state().get_attached_catalog(name.get(0))? else {
-            return Ok(candidates);
-        };
-        if let Some(current) = &current
-            && !Arc::ptr_eq(current, &named)
+        if name.has_qualifier()
+            && let Ok(catalog) = self.get_catalog(name.get(0))
         {
-            for (_, ident) in &candidates {
-                let Some(namespace) = ident.qualifier() else {
-                    continue;
-                };
-                // Some catalogs cannot answer for a namespace. A table found
-                // under it shows the same conflict.
-                let conflict = match current.has_namespace(&Identifier::try_new(namespace)?) {
-                    Ok(found) => found,
-                    Err(_) => current.has_table(ident)?,
-                };
-                if conflict {
-                    let alias = self
-                        .state()
-                        .options
-                        .curr_catalog
-                        .clone()
-                        .unwrap_or_default();
-                    let (catalog, rest) = (name.get(0), name.drop(1));
-                    ambiguous_identifier_err!(
-                        "Table",
-                        [format!(
-                            "{ident} in the current catalog {alias}, {rest} in the attached catalog {catalog}; write {alias}.{ident} or switch with USE {catalog}"
-                        )]
-                    )
-                }
-            }
+            candidates.push((catalog, name.drop(1)));
         }
-        candidates.push((named, name.drop(1)));
         Ok(candidates)
     }
 

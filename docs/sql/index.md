@@ -86,13 +86,15 @@ with daft.Session() as session:
   VALUES, overwrite, RETURNING and persistent catalog views are unsupported.
 
 A table name refers to the same table in SELECT, INSERT and CREATE TABLE.
-An unqualified name matches a temporary table first, then the current catalog
-and namespace. A qualified name is searched in the current catalog, then in the
-catalog that its first part names. CREATE TABLE fails if the name already
-resolves to a table, and IF NOT EXISTS skips it. A name is rejected as
-ambiguous when its first part is both an attached catalog and a namespace of a
-different current catalog. With catalogs `home` and `sink` attached and a
-namespace `sink` in `home`, write `home.sink.results`, or run `USE sink` first.
+[`USE`](statements/use.md) sets the current catalog and namespace. An
+unqualified name matches a temporary table first, then the current catalog and
+namespace. A qualified name is searched in the current catalog, then in the
+catalog that its first part names. With catalogs `home` and `sink` attached and
+`home` current, `sink.results` is the table `results` in `home`'s namespace
+`sink` when that table exists, and otherwise the table `results` in the catalog
+`sink`. `home.sink.results` and `USE sink` select one of them explicitly.
+CREATE TABLE fails if the name already resolves to a table, and IF NOT EXISTS
+skips it.
 
 The parser checks the whole script for syntax errors before executing it.
 Planning and execution then proceed one statement at a time. An error stops

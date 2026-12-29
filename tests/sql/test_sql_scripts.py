@@ -139,66 +139,46 @@ def test_temp_table_is_materialized_without_catalog():
     assert not daft.Session().has_table("cache")
 
 
-AMBIGUOUS_SINK = [
-    "CREATE TABLE sink.results AS SELECT 1 AS id",
-    "CREATE TABLE IF NOT EXISTS sink.results AS SELECT 1 AS id",
-    "CREATE TABLE sink.results (id BIGINT)",
-    "CREATE TABLE sink.other AS SELECT 1 AS id",
-    "INSERT INTO sink.results SELECT 2 AS id",
-    "SELECT * FROM sink.results",
-]
-
-
-@pytest.mark.parametrize("statement", AMBIGUOUS_SINK)
-def test_name_matching_a_catalog_and_a_namespace_is_rejected(statement):
+def test_qualified_name_prefers_the_current_catalog():
+    """A namespace of the current catalog is searched before a catalog alias."""
     home = daft.Catalog.from_pydict({"sink.results": {"id": [100]}}, name="home")
     sink = daft.Catalog.from_pydict({}, name="sink")
     with daft.Session() as s:
         s.attach_catalog(home)
         s.attach_catalog(sink)
         s.sql("USE home")
-        with pytest.raises(
-            Exception, match=r"Ambigiuous identifier for Table.*write home\.sink\.\w+ or switch with USE sink"
-        ):
-            s.sql(statement)
-        with pytest.raises(Exception, match="Ambigiuous identifier"):
-            s.get_table("sink.results")
-        assert home.get_table("sink.results").read().to_pydict() == {"id": [100]}
-        assert sink.list_tables() == home.list_tables("sink.other") == []
 
-
-def test_ambiguity_is_found_without_namespace_lookup():
-    """Some catalogs, such as the Unity adapter, raise from _has_namespace."""
-    memory = daft.Catalog.from_pydict({"sink.results": {"id": [100]}}, name="home")
-
-    class Home(type(memory)):
-        def _has_namespace(self, ident):
-            raise NotImplementedError("has_namespace not yet supported")
-
-    with daft.Session() as s:
-        s.attach_catalog(Home(memory.inner))
-        s.attach_catalog(daft.Catalog.from_pydict({"other": {"id": [1]}}, name="sink"))
-        s.sql("USE home")
-        for statement in ["SELECT * FROM sink.results", "INSERT INTO sink.results SELECT 2 AS id"]:
-            with pytest.raises(Exception, match="Ambigiuous identifier for Table"):
+        # The name already denotes home's table, so CREATE does not make a second one.
+        for statement in ["CREATE TABLE sink.results AS SELECT 1 AS id", "CREATE TABLE sink.results (id BIGINT)"]:
+            with pytest.raises(Exception, match="Table with name sink.results already exists"):
                 s.sql(statement)
-        assert s.sql("SELECT * FROM sink.other").to_pydict() == {"id": [1]}
-        assert memory.get_table("sink.results").read().to_pydict() == {"id": [100]}
-
-
-def test_statements_agree_on_a_qualified_table():
-    home = daft.Catalog.from_pydict({"sink.results": {"id": [100]}}, name="home")
-    sink = daft.Catalog.from_pydict({}, name="sink")
-    with daft.Session() as s:
-        s.attach_catalog(home)
-        s.attach_catalog(sink)
-
-        # Naming the current catalog selects its namespace.
-        s.sql("USE home; INSERT INTO home.sink.results SELECT 2 AS id")
-        assert s.sql("SELECT * FROM home.sink.results ORDER BY id").to_pydict() == {"id": [2, 100]}
+        assert s.sql("CREATE TABLE IF NOT EXISTS sink.results AS SELECT 1 AS id") is None
         assert sink.list_tables() == []
 
-        # Inside the other catalog its alias is no longer ambiguous.
+        s.sql("INSERT INTO sink.results SELECT 2 AS id")
+        assert s.sql("SELECT * FROM sink.results ORDER BY id").to_pydict() == {"id": [2, 100]}
+        assert s.get_table("sink.results").read().count_rows() == 2
+        assert home.get_table("sink.results").read().sort("id").to_pydict() == {"id": [2, 100]}
+        assert sink.list_tables() == []
+
+        # A name the current catalog does not hold falls through to the alias.
+        result = s.sql("""
+            CREATE TABLE sink.other AS SELECT 1 AS id;
+            INSERT INTO sink.other SELECT 3 AS id;
+            SELECT * FROM sink.other ORDER BY id;
+        """)
+        assert result.to_pydict() == {"id": [1, 3]}
+        assert sink.get_table("other").read().sort("id").to_pydict() == {"id": [1, 3]}
+        assert home.list_tables() == [daft.catalog.Identifier("sink", "results")]
+
+
+def test_use_selects_the_catalog_a_qualified_name_reads():
+    home = daft.Catalog.from_pydict({"sink.results": {"id": [100]}}, name="home")
+    sink = daft.Catalog.from_pydict({}, name="sink")
+    with daft.Session() as s:
+        s.attach_catalog(home)
+        s.attach_catalog(sink)
+
         result = s.sql("""
             USE sink;
             CREATE TABLE sink.results AS SELECT 1 AS id;
@@ -208,17 +188,19 @@ def test_statements_agree_on_a_qualified_table():
         assert result.to_pydict() == {"id": [1, 3]}
         assert sink.get_table("results").read().sort("id").to_pydict() == {"id": [1, 3]}
         assert s.sql("SELECT * FROM results ORDER BY id").to_pydict() == {"id": [1, 3]}
-        assert home.get_table("sink.results").read().sort("id").to_pydict() == {"id": [2, 100]}
+        assert home.get_table("sink.results").read().to_pydict() == {"id": [100]}
 
-        # With no namespace of that name in the current catalog, the alias selects the catalog.
-        s.attach_catalog(daft.Catalog.from_pydict({"results": {"id": [7]}}, name="other"))
-        s.sql("USE home; INSERT INTO other.results SELECT 4 AS id; CREATE TABLE other.added AS SELECT 5 AS id")
-        assert s.sql("SELECT * FROM other.results ORDER BY id").to_pydict() == {"id": [4, 7]}
-        assert s.sql("SELECT * FROM other.added").to_pydict() == {"id": [5]}
+        # Back in home the same name is home's namespace again. Three parts name either table.
+        s.sql("USE home; INSERT INTO sink.results SELECT 2 AS id; INSERT INTO home.sink.results SELECT 4 AS id")
+        assert s.sql("SELECT * FROM sink.results ORDER BY id").to_pydict() == {"id": [2, 4, 100]}
+        assert sink.get_table("results").read().count_rows() == 2
+
+        # USE home.sink sets the namespace, so the bare name reaches the same table.
+        s.sql("USE home.sink; INSERT INTO results SELECT 5 AS id")
+        assert s.sql("SELECT COUNT(*) AS n FROM results").to_pydict() == {"n": [4]}
+        assert s.sql("SELECT COUNT(*) AS n FROM home.sink.results").to_pydict() == {"n": [4]}
         with pytest.raises(Exception, match="Table with name other.missing not found"):
             s.sql("INSERT INTO other.missing SELECT 1 AS id")
-        assert home.list_tables() == [daft.catalog.Identifier("sink", "results")]
-        assert home.get_table("sink.results").read().count_rows() == 2
 
 
 def test_create_table_refuses_a_name_that_resolves_elsewhere(session):
@@ -238,23 +220,30 @@ def test_create_table_refuses_a_name_that_resolves_elsewhere(session):
         session.sql("CREATE TABLE missing.examples.t AS SELECT 5 AS x")
 
 
-def test_lance_alias_matching_a_namespace_is_rejected(lance_root):
+def test_lance_alias_matching_a_namespace(lance_root):
     props, client = lance_root
     home = daft.Catalog.from_pydict({"sink.results": {"id": [100]}}, name="home")
     with daft.Session() as s:
         s.attach_catalog(home)
         s.attach_catalog(daft.Catalog.from_lance("dir", props), alias="sink")
         s.sql("USE home")
-        for statement in AMBIGUOUS_SINK:
-            with pytest.raises(Exception, match="Ambigiuous identifier for Table"):
-                s.sql(statement)
+        with pytest.raises(Exception, match="Table with name sink.results already exists"):
+            s.sql("CREATE TABLE sink.results AS SELECT 1 AS id")
+        assert s.sql("CREATE TABLE IF NOT EXISTS sink.results AS SELECT 1 AS id") is None
+        s.sql("INSERT INTO sink.results SELECT 2 AS id")
+        assert s.sql("SELECT * FROM sink.results ORDER BY id").to_pydict() == {"id": [2, 100]}
         assert lance_tables(client) == []
-        assert home.get_table("sink.results").read().to_pydict() == {"id": [100]}
+
+        # A table home does not hold is created in Lance, and later statements find it there.
+        s.sql("CREATE TABLE sink.other AS SELECT 1 AS id; INSERT INTO sink.other SELECT 3 AS id")
+        assert s.sql("SELECT * FROM sink.other ORDER BY id").to_pydict() == {"id": [1, 3]}
+        assert lance_tables(client) == ["other"]
 
         s.sql("USE sink; CREATE TABLE sink.results AS SELECT 1 AS id; INSERT INTO sink.results SELECT 2 AS id")
         assert s.sql("SELECT * FROM sink.results ORDER BY id").to_pydict() == {"id": [1, 2]}
     assert sorted(lance_rows(client, "results"), key=lambda row: row["id"]) == [{"id": 1}, {"id": 2}]
-    assert home.get_table("sink.results").read().to_pydict() == {"id": [100]}
+    assert sorted(lance_rows(client, "other"), key=lambda row: row["id"]) == [{"id": 1}, {"id": 3}]
+    assert home.get_table("sink.results").read().sort("id").to_pydict() == {"id": [2, 100]}
 
 
 @daft.func

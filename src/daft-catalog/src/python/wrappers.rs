@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Wraps the plan in a Python DataFrame.
-fn dataframe<'py>(py: Python<'py>, plan: LogicalPlanBuilder) -> PyResult<Bound<'py, PyAny>> {
+fn dataframe(py: Python<'_>, plan: LogicalPlanBuilder) -> PyResult<Bound<'_, PyAny>> {
     let builder = py
         .import(intern!(py, "daft.logical.builder"))?
         .getattr(intern!(py, "LogicalPlanBuilder"))?
