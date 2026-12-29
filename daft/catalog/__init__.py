@@ -44,6 +44,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from daft.daft import PyIdentifier
+from daft.exceptions import DaftCoreException
 
 from daft.dataframe import DataFrame
 
@@ -73,7 +74,7 @@ __all__ = [
 Properties = dict[str, Any]
 
 
-class NotFoundError(Exception):
+class NotFoundError(DaftCoreException):
     """Raised when some catalog object is not able to be found."""
 
 
@@ -221,6 +222,19 @@ class Catalog(ABC):
             catalog.create_table(ident, df)
 
         return catalog
+
+    @staticmethod
+    def from_lance(
+        namespace_impl: str, namespace_properties: dict[str, str], namespace: Sequence[str] = ()
+    ) -> Catalog:
+        """Attach one existing Lance namespace as a flat catalog for reads, creation and appends.
+
+        Requires daft-lance 0.6 or later. Pass the same implementation and properties
+        used by lance_namespace.connect. The namespace defaults to the root.
+        """
+        from daft.catalog.__lance import LanceCatalog
+
+        return LanceCatalog(namespace_impl, namespace_properties, list(namespace))
 
     @staticmethod
     def from_iceberg(catalog: object) -> Catalog:

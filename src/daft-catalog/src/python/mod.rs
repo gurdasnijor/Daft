@@ -51,7 +51,14 @@ impl PyCatalog {
     }
 
     fn get_function(&self, ident: PyIdentifier, py: Python) -> PyResult<Py<PyAny>> {
-        self.0.get_function(&ident.0)?.to_py(py)
+        // Preserve a catalog miss across Python so SQL can try built-in functions.
+        pyo3::import_exception!(daft.catalog, NotFoundError);
+        match self.0.get_function(&ident.0) {
+            Err(e @ crate::error::CatalogError::ObjectNotFound { .. }) => {
+                Err(NotFoundError::new_err(e.to_string()))
+            }
+            result => result?.to_py(py),
+        }
     }
 
     fn get_table(&self, ident: PyIdentifier, py: Python) -> PyResult<Py<PyAny>> {

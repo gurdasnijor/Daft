@@ -211,9 +211,16 @@ def test_sql_function_raises_when_cant_get_frame(monkeypatch):
         daft.sql("SELECT * FROM df")
 
 
-def test_sql_multi_statement_sql_error():
-    with pytest.raises(Exception, match="one SQL statement allowed"):
-        daft.sql("SELECT * FROM df; SELECT * FROM df")
+def test_sql_multi_statement_bindings():
+    with daft.Session():
+        df = daft.from_pydict({"x": [2]})
+        result = daft.sql(
+            "CREATE TEMP VIEW v AS SELECT x FROM input_df; "
+            "SELECT v.x + input_df.x AS total FROM v, input_df",
+            register_globals=False,
+            input_df=df,
+        )
+        assert result.to_pydict() == {"total": [4]}
 
 
 def test_sql_caret_error_eof():
@@ -312,10 +319,9 @@ def test_sql_caret_error_keyword_as_identifier():
         daft.sql("SELECT * FROM LATERAL")
 
 
-def test_sql_caret_error_preserves_multi_statement_error():
-    """Ensure multi-statement error (non-parse error) is unaffected."""
-    with pytest.raises(Exception, match="one SQL statement allowed"):
-        daft.sql("SELECT 1; SELECT 2")
+def test_sql_caret_error_in_second_statement():
+    with pytest.raises(Exception, match="LINE 2:"):
+        daft.sql("SELECT 1;\nSELECT * FROM")
 
 
 def test_sql_error_location_parsing_robustness():
