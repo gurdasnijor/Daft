@@ -29,8 +29,8 @@ DROP MATERIALIZED VIEW frames_captioned;
 
 ## Out of scope
 
-- Incremental refresh. Every refresh re-runs the whole query. See
-  [Later](#later).
+- Incremental refresh for joins, aggregates, updated rows and deleted rows.
+  Those views rebuild in full. See [Incremental refresh](#incremental-refresh).
 - A scheduler process. Daft is a library; see [Auto refresh](#auto-refresh).
 - Changing a definition in place. Create a view under a new name and move
   readers, as LanceDB advises.
@@ -149,6 +149,61 @@ found" error. Functions are not stored; only their names are.
 Two refreshes of one view at the same time each commit a full result. The
 second commit wins. This is not yet probed; see [Open questions](#open-questions).
 
+## Incremental refresh
+
+A full rebuild re-runs every UDF over every source row. For a view that
+captions or embeds rows with a model, that cost is the reason to have the view
+at all. Daft's checkpoint support (`daft.CheckpointStore`, already in this
+branch) removes it for the common case: the refresh skips source rows whose key
+was processed before, and appends only the new rows' results.
+
+```sql
+CREATE MATERIALIZED VIEW frames_captioned
+WITH (incremental_key = 'frame_id')
+AS SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected;
+```
+
+`incremental_key` names a source column that identifies a row. It is a Daft
+option; LanceDB has no equivalent because its server chooses the refresh mode.
+With it set, a refresh:
+
+1. Reads the one source table with `checkpoint=CheckpointConfig(store, on=key)`.
+   The store lives under a session setting for the checkpoint root, in a path
+   derived from the view's name and its rebuild count.
+2. Appends the result to the view with an `IdempotentCommit`. The idempotence
+   key is the view name plus the source version, so a retried refresh does not
+   append twice.
+3. Updates `refreshed_at` and `sources` in the definition.
+
+`REFRESH MATERIALIZED VIEW name FULL` rebuilds by overwrite and starts a new
+store, as LanceDB's `full` option does.
+
+The checkpoint code sets the limits. They are checked at `CREATE`, and a view
+that does not qualify is rejected with the reason, not silently rebuilt:
+
+| Limit | Consequence |
+| --- | --- |
+| Ray runner only. The native runner rejects `checkpoint=`. | An incremental view refreshed on the native runner fails. |
+| Map-only plans: project, filter, explode, UDF. Aggregate, sort, distinct, join, window, limit and sample are rejected. | Views with joins or `GROUP BY` rebuild in full. |
+| One source table, with a key column. | The definition reads exactly one table. |
+| Keys are recorded before the `WHERE` clause runs. | A row filtered out once is never revisited. In the example, a frame whose `selected` later becomes true is missed until a `FULL` refresh. |
+| First write wins. It is not an upsert. | A source row that changes keeps its old result. A deleted source row stays in the view. |
+| The store needs read-after-write consistency and one path per view. | The checkpoint root is required configuration. |
+| Lance checkpoint writes support append only. | Fits: an incremental refresh is an append. |
+
+So incremental refresh suits append-only sources, which is the usual shape for
+model outputs over new rows. A source with updates or deletes needs a periodic
+`FULL` refresh, or no `incremental_key`.
+
+The table reader needs one addition: the planner must pass the checkpoint to
+the source's scan. `LanceTable.read` already forwards options to `read_lance`,
+which accepts `checkpoint=`.
+
+Existing evidence, from the earlier SQL pull request: Lance appends with a
+checkpoint store recovered staged fragments and stayed idempotent on retry, on
+local CPU Ray 2.62, through the Python API. Nothing has run it through SQL or
+a view.
+
 ## Auto refresh
 
 The settings match LanceDB's. `auto_refresh_enabled` turns scheduled refresh
@@ -229,6 +284,8 @@ session.drop_materialized_view("frames_captioned")
    and Lance. Writes to a view are refused.
 2. **Auto refresh.** Source versions, the two settings, `ALTER`, and
    `refresh_materialized_views`.
+3. **Incremental refresh.** `incremental_key`, the checkpoint root setting,
+   and `REFRESH ... FULL`. Lance on the Ray runner.
 
 Each step is one pull request against `ray-udf-dispatch`.
 
@@ -241,7 +298,9 @@ runner and on local Ray. The cases that matter most:
 - a refresh whose UDF fails leaves the rows, definition and version unchanged;
 - a refresh in a session with a different `USE` reads the same sources;
 - an unchanged Lance source is skipped, and a changed one is refreshed;
-- `INSERT`, `DROP TABLE` and `CREATE TABLE` refuse a view's name.
+- `INSERT`, `DROP TABLE` and `CREATE TABLE` refuse a view's name;
+- an incremental refresh calls the UDF only for new source rows, and a retry
+  after a failure appends nothing twice.
 
 These are local component checks. Hosted execution, remote object storage and
 GPU UDFs in a view stay unverified until they are run there.
@@ -250,9 +309,8 @@ GPU UDFs in a view stay unverified until they are run there.
 
 1. **Who triggers auto refresh.** The proposal is an external scheduler
    calling one function. Needing it to run with no scheduler changes step 2.
-2. **Cost of full rebuilds.** A view with a model UDF re-runs the model over
-   every row at each refresh. A short interval on a changing source is
-   expensive until incremental refresh exists.
+2. **Order of delivery.** Incremental refresh is what makes a model view
+   affordable. It could move ahead of auto refresh.
 3. **Concurrent refreshes.** Whether two Lance overwrites conflict or the
    last one wins needs a probe before step 1 ships.
 4. **Catalog aliases.** A definition written under alias `home` cannot be
@@ -260,7 +318,6 @@ GPU UDFs in a view stay unverified until they are run there.
 
 ## Later
 
-- Incremental refresh for queries that only map and filter rows, built on the
-  checkpoint support already in this branch.
+- Incremental refresh that handles updated and deleted source rows.
 - Iceberg, using table properties and snapshot ids.
 - `WITH NO DATA` and `OR REPLACE`.
