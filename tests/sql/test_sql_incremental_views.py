@@ -313,4 +313,4 @@ def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
         assert view.definition["generation"] == generation
         assert view.definition["sources"] == {"store.src": "3"}
         assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
-        assert list(tmp_path.iterdir()) == [root]
+        assert list(tmp_path.rglob(".daft-checkpoints")) == [root / ".daft-checkpoints"]
