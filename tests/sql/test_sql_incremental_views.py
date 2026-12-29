@@ -10,10 +10,8 @@ lance = pytest.importorskip("lance")
 pytest.importorskip("daft_lance")
 from daft_lance import lance_data_sink
 
-from tests.conftest import get_tests_daft_runner_name
-
 pytestmark = [
-    pytest.mark.skipif(get_tests_daft_runner_name() != "native", reason="Native runner only"),
+    pytest.mark.skipif(daft.runners.get_or_infer_runner_type() != "native", reason="Native runner only"),
     pytest.mark.skipif(not hasattr(lance_data_sink, "DAFT_CHECKPOINT_IDS"), reason="Requires transaction progress"),
 ]
 
