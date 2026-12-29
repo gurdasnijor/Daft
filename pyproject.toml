@@ -114,9 +114,9 @@ dev = [
   # Ray
   "ray[data, client]==2.59.0",
   # Lance
-  # Follows the fork branch: 0.6.0 plus the empty-append and overwrite-schema fixes.
+  # Development follows the connector fork. Wheel builds use the commit in uv.lock.
   # upgrade-package under [tool.uv] makes every uv sync and uv lock take the branch head.
-  "daft-lance @ git+https://github.com/gurdasnijor/daft-lance@empty-append-0.6.0 ; python_version < '3.14'",
+  "daft-lance @ git+https://github.com/gurdasnijor/daft-lance@main ; python_version < '3.14'",
   "daft-lance==0.3.2; python_version >= '3.14'",
   # Iceberg
   "pyiceberg==0.11.1",

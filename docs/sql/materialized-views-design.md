@@ -379,7 +379,7 @@ session.drop_materialized_view("frames_captioned")
 
 [Daft#7](https://github.com/gurdasnijor/Daft/pull/7) introduced manual
 materialized views for Lance and memory. [Daft#8](https://github.com/gurdasnijor/Daft/pull/8)
-added native incremental refresh. Both changes are on `sql-lance`.
+added native incremental refresh. Both changes are on the fork’s [main branch](https://github.com/gurdasnijor/Daft/tree/main).
 
 ## Scheduled refresh as built
 
