@@ -27,18 +27,13 @@ def test_s3_incremental_refresh_in_child_namespace(minio_io_config):
 
     config = minio_io_config.s3
     with minio_create_bucket(minio_io_config) as bucket:
-        props = {
-            "root": f"s3://{bucket}/catalog",
-            "storage.aws_endpoint": config.endpoint_url,
-            "storage.aws_region": "us-east-1",
-            "storage.aws_allow_http": "true",
-            "storage.aws_access_key_id": config.key_id,
-            "storage.aws_secret_access_key": config.access_key,
-        }
+        props = {"root": f"s3://{bucket}/catalog"}
         ns = ["analytics"]
-        ln.connect("dir", props).create_namespace(ln.CreateNamespaceRequest(id=ns))
+        with daft.planning_config_ctx(default_io_config=minio_io_config):
+            catalog = daft.Catalog.from_lance("dir", props, ns)
+        catalog.client.create_namespace(ln.CreateNamespaceRequest(id=ns))
         with daft.Session() as session:
-            session.attach_catalog(daft.Catalog.from_lance("dir", props, ns), alias="store")
+            session.attach_catalog(catalog, alias="store")
             session.sql("""
                 CREATE TABLE src AS SELECT 1 AS id;
                 CREATE MATERIALIZED VIEW v WITH (incremental_key = 'id', auto_refresh_enabled = true)
@@ -59,9 +54,11 @@ def test_s3_incremental_refresh_in_child_namespace(minio_io_config):
             assert before["generation"] == generation
             assert config.key_id not in json.dumps(before)
             assert config.access_key not in json.dumps(before)
+            assert config.endpoint_url not in json.dumps(before)
 
         with daft.Session() as reopened:
-            reopened.attach_catalog(daft.Catalog.from_lance("dir", props, ns), alias="store")
+            with daft.planning_config_ctx(default_io_config=minio_io_config):
+                reopened.attach_catalog(daft.Catalog.from_lance("dir", props, ns), alias="store")
             assert reopened.open_materialized_view("v").definition == before
             (unchanged,) = reopened.refresh_materialized_views()
             assert unchanged.status == "skipped", unchanged.detail

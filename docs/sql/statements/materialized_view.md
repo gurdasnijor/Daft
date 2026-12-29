@@ -89,26 +89,26 @@ Refresh dependencies in order. An upstream scheduling change preserves the rows.
 
 ### S3-compatible catalogs
 
-Use an existing bucket or prefix and a child namespace. Configure credentials through the process environment, the session IO configuration or Lance storage properties. For an S3-compatible service, use the same endpoint and region for the table files and checkpoint store.
+Set Daft's [default IO configuration](https://github.com/Eventual-Inc/Daft/blob/865feff8cc479360afa5deed1645cd1338c07e29/daft/context.py#L161-L196) when constructing the catalog. The catalog keeps that configuration for table access and checkpointing. Daft converts it to Lance storage options. Pass only the root for the directory namespace and keep connection settings out of SQL.
 
 ```python
-import os
 import daft
+from daft.io import IOConfig, S3Config
 
-catalog = daft.Catalog.from_lance(
-    "dir",
-    {
-        "root": "s3://example-bucket/warehouse",
-        "storage.aws_endpoint": os.environ["AWS_ENDPOINT_URL_S3"],
-        "storage.aws_region": os.environ["AWS_REGION"],
-    },
-    ["analytics"],
-)
+# Supply the endpoint, region and credentials at runtime.
+io = IOConfig(s3=S3Config(
+    endpoint_url=endpoint, region_name=region, key_id=key_id, access_key=secret_access_key
+))
+with daft.planning_config_ctx(default_io_config=io):
+    catalog = daft.Catalog.from_lance("dir", {"root": "s3://example-bucket/warehouse"}, ["analytics"])
+
 with daft.Session() as session:
     session.attach_catalog(catalog, alias="store")
     session.use("store")
     results = session.refresh_materialized_views()
 ```
+
+Existing Lance-only `storage.*` options can diverge from Daft's checkpoint configuration. For incremental views, configure storage through the same `IOConfig` each time the catalog is attached.
 
 **Use one writer per view on object storage.** Serialize manual refreshes, scheduled refreshes and settings changes in the caller. S3 has no file lock. Two concurrent appends can both succeed, producing duplicate output or stale progress. The version checks alone cannot exclude a competing writer. A retry after a completed write uses the stored progress. Keep permission to list, read and write the checkpoint prefix under the catalog root.
 
