@@ -1,12 +1,36 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
 # Ray is required for this module but imported locally in functions that use it
+
+
+def gpu_dispatch_limit(gpus: float, ray_options: dict[str, Any]) -> int | None:
+    """Return the operator limit for a one-GPU UDF with one configured resource."""
+    resources = ray_options.get("resources")
+    if gpus != 1 or not resources or len(resources) != 1:
+        return None
+
+    configured = os.environ.get("DAFT_GPU_SLOTS")
+    if not configured:
+        return None
+
+    name = next(iter(resources))
+    slots = json.loads(configured)
+    if not isinstance(slots, dict):
+        raise TypeError("DAFT_GPU_SLOTS must be a JSON object")
+    if name not in slots:
+        return None
+    limit = slots[name]
+    if type(limit) is not int or limit < 1:
+        raise ValueError(f"DAFT_GPU_SLOTS must specify a positive integer for {name!r}")
+    return limit
 
 
 def _supports_label_selector_option() -> bool:

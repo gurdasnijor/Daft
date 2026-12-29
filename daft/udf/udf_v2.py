@@ -336,8 +336,13 @@ class Func(Generic[P, T, C]):
                 "Cannot set 'memory' in `ray_options`. Please use the 'memory_bytes' argument in @daft.func or @daft.cls instead."
             )
 
-        # If there are any ray options (other than the banned resource ones), we must use an actor pool
-        max_concurrency = self.max_concurrency or (1 if ray_options else None)
+        # Ray options require an actor pool. An explicit UDF maximum takes
+        # precedence over the default supplied by the deployment.
+        max_concurrency = self.max_concurrency
+        if max_concurrency is None and ray_options:
+            from daft.runners.ray_compat import gpu_dispatch_limit
+
+            max_concurrency = gpu_dispatch_limit(self.gpus, ray_options) or 1
         min_concurrency = self.min_concurrency or (1 if ray_options else None)
 
         # TODO: implement generator UDFs on the engine side

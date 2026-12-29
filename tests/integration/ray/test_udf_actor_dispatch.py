@@ -17,8 +17,8 @@ pytestmark = pytest.mark.integration
 def local_slots():
     if ray.is_initialized():
         pytest.skip("Run in a fresh process with an isolated local cluster")
-    previous = os.environ.get("DAFT_EXPERIMENTAL_GPU_DISPATCH")
-    os.environ["DAFT_EXPERIMENTAL_GPU_DISPATCH"] = "1"
+    previous = os.environ.get("DAFT_GPU_SLOTS")
+    os.environ["DAFT_GPU_SLOTS"] = '{"single":4,"parallel":4,"unavailable":4}'
     ray.init(
         address="local",
         num_cpus=6,
@@ -34,9 +34,9 @@ def local_slots():
     finally:
         ray.shutdown()
         if previous is None:
-            os.environ.pop("DAFT_EXPERIMENTAL_GPU_DISPATCH", None)
+            os.environ.pop("DAFT_GPU_SLOTS", None)
         else:
-            os.environ["DAFT_EXPERIMENTAL_GPU_DISPATCH"] = previous
+            os.environ["DAFT_GPU_SLOTS"] = previous
 
 
 def check_release():
@@ -56,20 +56,20 @@ def check_release():
 
 
 @pytest.mark.parametrize(
-    "name,n,seconds,timeout,expected",
+    "name,n,seconds,timeout,expected,maximum",
     [
-        ("single", 4, 1.5, 4, 1),
-        ("single", 4, 0.1, 30, 1),
-        ("parallel", 1, 0.1, 10, 1),
-        ("parallel", 4, 1.5, 10, 4),
-        ("parallel", 8, 1.5, 10, 4),
-        ("unavailable", 1, 0, 2, 0),
+        ("single", 4, 1.5, 4, 1, None),
+        ("single", 4, 0.1, 30, 1, None),
+        ("parallel", 1, 0.1, 10, 1, None),
+        ("parallel", 4, 1.5, 10, 4, None),
+        ("parallel", 4, 0.2, 10, 1, 1),
+        ("parallel", 8, 1.5, 10, 4, None),
+        ("unavailable", 1, 0, 2, 0, None),
     ],
 )
-def test_dispatch(name, n, seconds, timeout, expected):
+def test_dispatch(name, n, seconds, timeout, expected, maximum):
     @daft.cls(
-        min_concurrency=1,
-        max_concurrency=4,
+        max_concurrency=maximum,
         cpus=1,
         gpus=1,
         max_retries=0,

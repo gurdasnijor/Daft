@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from daft.expressions.expressions import Expression, ExpressionsProjection
 from daft.recordbatch.micropartition import MicroPartition
-from daft.runners.ray_compat import validate_and_normalize_ray_options
+from daft.runners.ray_compat import gpu_dispatch_limit, validate_and_normalize_ray_options
 
 logger = logging.getLogger(__name__)
 
@@ -696,14 +696,9 @@ async def start_udf_actor_pool(
     # Read from udf_options (not the params) because ray_options can override num_cpus / num_gpus via the spread above.
     cpus_per_actor = udf_options.get("num_cpus", 1.0)
     gpus_per_actor = udf_options.get("num_gpus", 0.0)
-    if (
-        os.environ.get("DAFT_EXPERIMENTAL_GPU_DISPATCH") == "1"
-        and gpus_per_actor > 0
-        and udf_options.get("resources")
-        and min_actors == 1
-        and max_actors > 1
-    ):
-        pool = _DispatchPool(expr_projection, min_actors, max_actors, udf_options, timeout, actor_name)
+    limit = gpu_dispatch_limit(gpus_per_actor, udf_options)
+    if limit is not None and min_actors == 1:
+        pool = _DispatchPool(expr_projection, min_actors, min(max_actors, limit), udf_options, timeout, actor_name)
         await pool.start()
         return pool
     alive_nodes = [n for n in ray.nodes() if n["Alive"]]
