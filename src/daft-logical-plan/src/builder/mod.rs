@@ -1564,6 +1564,13 @@ impl PyLogicalPlanBuilder {
         // special logic to maintain DataFrame join behavior
         // TODO: remove this once we add plan IDs to DataFrame
         for (l, r) in left_on.zip(right_on) {
+            if key_filtering_config.is_some() {
+                // skip_existing uses set membership, including for null keys.
+                let l = l.to_left_cols(self.builder.schema())?;
+                let r = r.to_right_cols(right.builder.schema())?;
+                on_exprs.push(l.eq_null_safe(r));
+                continue;
+            }
             if let (
                 Expr::Column(Column::Unresolved(UnresolvedColumn { name: l_name, .. })),
                 Expr::Column(Column::Unresolved(UnresolvedColumn { name: r_name, .. })),

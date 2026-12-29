@@ -140,7 +140,7 @@ For older commits, walk `table.history()` and check each entry.
 
 ### Constraints
 
-These are constraints specific to the Delta Lake connector. Daft-wide constraints (Ray runner, map-only pipelines, single-writer concurrency, etc.) are in the [user guide's Limitations section](../use-case/checkpointing.md#limitations).
+These are constraints specific to the Delta Lake connector. Daft-wide constraints (map-only pipelines, single-writer concurrency, etc.) are in the [user guide's Limitations section](../use-case/checkpointing.md#limitations).
 
 - **`mode='append'` only.** Other modes raise `NotImplementedError` when `checkpoint=` is set.
 - **Reserved `daft.idempotence-*` property prefix.** Keys in `custom_metadata` that start with this prefix raise `ValueError` — Daft uses this namespace internally.

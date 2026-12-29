@@ -9,10 +9,6 @@ history for ``daft.idempotence-key`` matching the call's key.
 Single-snapshot invariant — every test asserts that a logical run lands
 exactly one new Iceberg snapshot tagged with the call's idempotence key.
 
-The checkpoint-aware source filter (``daft.read_parquet(checkpoint=...)``)
-runs only on the Ray runner, so these tests are skipped on the native
-runner. See ``tests/checkpoint/test_native_runner_gate.py``.
-
 Optional: set ``CHECKPOINTING_TEST_BUCKET`` (and ensure ``AWS_REGION`` /
 AWS auth are exported) to route fixtures through real S3 instead of the
 local filesystem. CI defaults to local; S3 is opt-in.
@@ -37,13 +33,8 @@ from pyiceberg.table import Transaction
 from pyiceberg.types import LongType, NestedField, StringType
 
 from daft.daft import CheckpointStatus
+from tests.conftest import get_tests_daft_runner_name
 from tests.io._s3_helpers import S3_BUCKET, S3_REGION, s3_io_config, s3_uri
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("DAFT_RUNNER") != "ray",
-    reason="checkpoint+write_iceberg requires Ray runner",
-)
-
 
 IDEMPOTENCE_KEY = "test-run-2026-05-04"
 
@@ -448,7 +439,8 @@ def test_multi_partition_aggregates_into_single_snapshot(iceberg_table, tmpdir, 
 
     summary = _assert_single_snapshot_with_key(iceberg_table, IDEMPOTENCE_KEY)
     assert int(summary["added-records"]) == 6
-    assert int(summary["added-data-files"]) > 1
+    if get_tests_daft_runner_name() == "ray":
+        assert int(summary["added-data-files"]) > 1
 
     pending = [c for c in checkpoint_store.list_checkpoints() if c.status == CheckpointStatus.Checkpointed]
     assert not pending
@@ -475,7 +467,11 @@ def test_multi_partition_recovery_after_crash_between_stage_and_commit(
     iceberg_table.refresh()
     assert iceberg_table.metadata.snapshots == []
     pending = [c for c in checkpoint_store.list_checkpoints() if c.status == CheckpointStatus.Checkpointed]
-    assert len(pending) > 1
+    # Native seals one input for the full plan. Ray seals each completed task.
+    if get_tests_daft_runner_name() == "native":
+        assert len(pending) == 1
+    else:
+        assert len(pending) > 1
 
     daft.read_parquet(
         f"{inp_dir}/**", checkpoint=daft.CheckpointConfig(store=checkpoint_store, on="file_id")
@@ -483,7 +479,8 @@ def test_multi_partition_recovery_after_crash_between_stage_and_commit(
 
     summary = _assert_single_snapshot_with_key(iceberg_table, IDEMPOTENCE_KEY)
     assert int(summary["added-records"]) == 6
-    assert int(summary["added-data-files"]) > 1
+    if get_tests_daft_runner_name() == "ray":
+        assert int(summary["added-data-files"]) > 1
 
     pending_after = [c for c in checkpoint_store.list_checkpoints() if c.status == CheckpointStatus.Checkpointed]
     assert not pending_after

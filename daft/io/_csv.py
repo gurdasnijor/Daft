@@ -57,7 +57,7 @@ def read_csv(
         hive_partitioning: Whether to infer hive_style partitions from file paths and include them as columns in the Dataframe. Defaults to False.
         checkpoint: Optional :class:`daft.CheckpointConfig` for progress tracking across runs. Bundles the
             checkpoint store, the source key column (``on=``), and optional anti-join tuning. Rows whose key
-            already exists in the store are skipped on re-run. Requires the Ray runner.
+            already exists in the store are skipped on re-run.
         ignore_corrupt_files: If True, corrupt or unreadable CSV files are silently skipped instead
             of raising an error. Skipped files are recorded in ``df.skipped_corrupt_files`` after collection.
             Defaults to False.

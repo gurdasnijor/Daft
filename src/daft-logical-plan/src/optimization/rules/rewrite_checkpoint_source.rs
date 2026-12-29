@@ -178,7 +178,8 @@ impl OptimizerRule for RewriteCheckpointSource {
             // anti-join against existing sealed key files.
             let l = unresolved_col(cfg.key_column.as_str()).to_left_cols(left_schema)?;
             let r = unresolved_col(SEALED_KEYS_COLUMN).to_right_cols(right_schema)?;
-            let on_expr = l.eq(r);
+            // A sealed null represents the same checkpoint key on a retry.
+            let on_expr = l.eq_null_safe(r);
 
             // Pull strategy-specific knobs from `cfg.settings`. Today there's
             // only one variant (`KeyFiltering`); future variants would dispatch
@@ -308,6 +309,7 @@ mod tests {
         };
         assert_eq!(join.join_type, JoinType::Anti);
         assert_eq!(join.join_strategy, Some(JoinStrategy::KeyFiltering));
+        assert_eq!(join.on.split_eq_preds().3, vec![true]);
 
         let kfc = join
             .key_filtering_config

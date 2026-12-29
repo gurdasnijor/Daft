@@ -89,7 +89,7 @@ def read_lance(
             if you have the behavior of 'merge_columns_df' or 'write_lance(mode = 'merge')', the `include_fragment_id` must be set to True
         checkpoint: Optional :class:`daft.CheckpointConfig` for progress tracking across runs. Bundles the
             checkpoint store, the source key column (``on=``), and optional anti-join tuning. Rows whose key
-            already exists in the store are skipped on re-run. Requires the Ray runner.
+            already exists in the store are skipped on re-run.
 
     Returns:
         DataFrame: a DataFrame with the schema converted from the specified LanceDB table
