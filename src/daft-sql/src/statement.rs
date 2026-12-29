@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use daft_catalog::Identifier;
+use daft_catalog::{Identifier, TableSource};
 use daft_core::prelude::Schema;
 use daft_logical_plan::{LogicalPlanBuilder, LogicalPlanRef};
 use sqlparser::ast;
@@ -21,6 +21,16 @@ pub enum Statement {
     Use(Use),
     /// create table
     CreateTable(CreateTable),
+    CreateView {
+        name: String,
+        query: Select,
+        replace: bool,
+    },
+    Insert {
+        name: Identifier,
+        query: LogicalPlanBuilder,
+        columns: Vec<String>,
+    },
 }
 
 /// SELECT ...
@@ -50,12 +60,13 @@ pub struct Use {
     pub namespace: Option<Identifier>,
 }
 
-/// CREATE TABLE [IF NOT EXISTS] <name> (<columns>)
+/// CREATE TABLE [IF NOT EXISTS] <name> (<columns>) | AS <query>
 #[derive(Clone)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub struct CreateTable {
     pub name: Identifier,
-    pub schema: Schema,
+    pub source: TableSource,
+    pub temporary: bool,
     pub if_not_exists: bool,
 }
 
@@ -89,9 +100,7 @@ impl SQLPlanner<'_> {
                 *has_table_keyword,
                 table_name,
             ),
-            ast::Statement::Set(_) => {
-                todo!("set_variable")
-            }
+            ast::Statement::Set(_) => unsupported_sql_err!("SET statement"),
             ast::Statement::ShowTables {
                 extended,
                 full,
@@ -102,6 +111,34 @@ impl SQLPlanner<'_> {
             } => self.plan_show_tables(*extended, *full, show_options),
             ast::Statement::Use(use_) => self.plan_use(use_),
             ast::Statement::CreateTable(create_table) => self.plan_create_table(create_table),
+            ast::Statement::CreateView {
+                name,
+                query,
+                or_replace,
+                columns,
+                cluster_by,
+                or_alter: false,
+                materialized: false,
+                secure: false,
+                options: ast::CreateTableOptions::None,
+                comment: None,
+                with_no_schema_binding: false,
+                if_not_exists: false,
+                to: None,
+                params: None,
+                ..
+            } if columns.is_empty() && cluster_by.is_empty() => {
+                let name = self.normalize(name)?;
+                if name.has_qualifier() {
+                    unsupported_sql_err!("Session views require an unqualified name");
+                }
+                Ok(Statement::CreateView {
+                    name: name.name().to_string(),
+                    query: self.plan_select(query)?,
+                    replace: *or_replace,
+                })
+            }
+            ast::Statement::Insert(insert) => self.plan_insert(insert),
             other => unsupported_sql_err!("unsupported statement, {}", other),
         }
     }
@@ -307,20 +344,23 @@ impl SQLPlanner<'_> {
         }
     }
 
-    /// CREATE TABLE [IF NOT EXISTS] <name> (<columns>)
-    fn plan_create_table(&self, create_table: &ast::CreateTable) -> SQLPlannerResult<Statement> {
+    /// CREATE TABLE [IF NOT EXISTS] <name> (<columns>) | AS <query>
+    fn plan_create_table(
+        &mut self,
+        create_table: &ast::CreateTable,
+    ) -> SQLPlannerResult<Statement> {
         // Reject unsupported flags and features.
         if create_table.or_replace {
             unsupported_sql_err!("CREATE OR REPLACE TABLE is not supported");
         }
-        if create_table.temporary {
-            unsupported_sql_err!("CREATE TEMPORARY TABLE is not supported");
+        if create_table.temporary && create_table.query.is_none() {
+            unsupported_sql_err!("CREATE TEMP TABLE requires AS SELECT");
         }
         if create_table.external {
             unsupported_sql_err!("CREATE EXTERNAL TABLE is not supported");
         }
-        if create_table.query.is_some() {
-            unsupported_sql_err!("CREATE TABLE AS SELECT is not supported");
+        if create_table.query.is_some() && !create_table.columns.is_empty() {
+            unsupported_sql_err!("CREATE TABLE AS SELECT cannot specify column definitions");
         }
         if !create_table.constraints.is_empty() {
             unsupported_sql_err!("Table constraints are not supported");
@@ -343,6 +383,18 @@ impl SQLPlanner<'_> {
 
         // Parse the table name into an identifier.
         let name = self.normalize(&create_table.name)?;
+
+        if let Some(query) = &create_table.query {
+            if create_table.temporary && name.has_qualifier() {
+                unsupported_sql_err!("Temporary tables require an unqualified name");
+            }
+            return Ok(Statement::CreateTable(CreateTable {
+                name,
+                source: self.plan_select(query)?.into(),
+                temporary: create_table.temporary,
+                if_not_exists: create_table.if_not_exists,
+            }));
+        }
 
         // Convert column definitions to a Daft schema.
         let fields = create_table
@@ -375,9 +427,52 @@ impl SQLPlanner<'_> {
 
         Ok(Statement::CreateTable(CreateTable {
             name,
-            schema,
+            source: TableSource::Schema(schema.into()),
+            temporary: false,
             if_not_exists: create_table.if_not_exists,
         }))
+    }
+
+    fn plan_insert(&mut self, insert: &ast::Insert) -> SQLPlannerResult<Statement> {
+        let ast::Insert {
+            into: true,
+            table: ast::TableObject::TableName(name),
+            source: Some(query),
+            columns,
+            or: None,
+            ignore: false,
+            table_alias: None,
+            overwrite: false,
+            assignments,
+            partitioned: None,
+            after_columns,
+            on: None,
+            returning: None,
+            replace_into: false,
+            priority: None,
+            insert_alias: None,
+            settings: None,
+            format_clause: None,
+            ..
+        } = insert
+        else {
+            unsupported_sql_err!("Expected INSERT INTO <table> [(columns)] SELECT ...");
+        };
+        if !assignments.is_empty() || !after_columns.is_empty() {
+            unsupported_sql_err!("INSERT assignments and partitions are not supported");
+        }
+        let columns = columns
+            .iter()
+            .map(|col| {
+                self.normalize(&ast::ObjectName::from(vec![col.clone()]))
+                    .map(|id| id.name().to_string())
+            })
+            .collect::<SQLPlannerResult<_>>()?;
+        Ok(Statement::Insert {
+            name: self.normalize(name)?,
+            query: self.plan_query(query)?,
+            columns,
+        })
     }
 
     fn plan_use(&self, use_: &ast::Use) -> SQLPlannerResult<Statement> {
@@ -553,8 +648,11 @@ mod test {
         if let Statement::CreateTable(ct) = plan {
             assert_eq!(ct.name.to_string(), "mycatalog.myschema.mytable");
             assert!(!ct.if_not_exists);
-            assert_eq!(ct.schema.len(), 2);
-            let field_names: Vec<&str> = ct.schema.field_names().collect();
+            let TableSource::Schema(schema) = ct.source else {
+                panic!("expected schema")
+            };
+            assert_eq!(schema.len(), 2);
+            let field_names: Vec<&str> = schema.field_names().collect();
             assert_eq!(field_names, vec!["a", "b"]);
         } else {
             panic!("Expected CreateTable statement");
@@ -572,8 +670,11 @@ mod test {
         if let Statement::CreateTable(ct) = plan {
             assert!(ct.if_not_exists);
             assert_eq!(ct.name.to_string(), "tbl");
-            assert_eq!(ct.schema.len(), 1);
-            let field_names: Vec<&str> = ct.schema.field_names().collect();
+            let TableSource::Schema(schema) = ct.source else {
+                panic!("expected schema")
+            };
+            assert_eq!(schema.len(), 1);
+            let field_names: Vec<&str> = schema.field_names().collect();
             assert_eq!(field_names, vec!["a"]);
         } else {
             panic!("Expected CreateTable statement");
@@ -589,7 +690,10 @@ mod test {
         let plan = planner.plan_statement(&statement).unwrap();
 
         if let Statement::CreateTable(ct) = plan {
-            assert_eq!(ct.schema.len(), 0);
+            let TableSource::Schema(schema) = ct.source else {
+                panic!("expected schema")
+            };
+            assert_eq!(schema.len(), 0);
         } else {
             panic!("Expected CreateTable statement");
         }

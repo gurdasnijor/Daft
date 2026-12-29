@@ -10,6 +10,7 @@ pub use bindings::*;
 pub use catalog::*;
 pub use function::*;
 pub use identifier::*;
+pub use impls::memory::MemoryTable;
 pub use table::*;
 
 #[cfg(feature = "python")]

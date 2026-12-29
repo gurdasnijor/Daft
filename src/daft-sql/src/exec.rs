@@ -1,7 +1,9 @@
 use std::{collections::HashMap, sync::Arc};
 
+use daft_catalog::{Identifier, TableSource};
 use daft_context::partition_cache::logical_plan_from_micropartitions;
 use daft_core::{prelude::Utf8Array, series::IntoSeries};
+use daft_dsl::resolved_col;
 use daft_logical_plan::{LogicalPlan, LogicalPlanBuilder};
 use daft_micropartition::MicroPartition;
 use daft_recordbatch::RecordBatch;
@@ -23,9 +25,35 @@ pub(crate) fn execute_statement(
     statement: &str,
     ctes: HashMap<String, LogicalPlanBuilder>,
 ) -> SQLPlannerResult<Option<DataFrame>> {
-    let stmt = SQLPlanner::new(sess).with_ctes(ctes).plan(statement)?;
+    // Parse the whole script before performing any writes. Resolve names one
+    // statement at a time so views and committed tables are visible immediately.
+    let statements = SQLPlanner::parse_statements(statement)?;
+    let mut result = None;
+    for statement in &statements {
+        let stmt = SQLPlanner::new(sess)
+            .with_ctes(&ctes)
+            .plan_statement(statement)?;
+        result = execute(sess, stmt)?;
+    }
+    Ok(result)
+}
+
+fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame>> {
     match stmt {
-        Statement::Select(select) => execute_select(sess, select),
+        Statement::Select(select) => Ok(Some(select)),
+        Statement::CreateView {
+            name,
+            query,
+            replace,
+        } => {
+            sess.create_temp_table(name, &TableSource::View(query), replace)?;
+            Ok(None)
+        }
+        Statement::Insert {
+            name,
+            query,
+            columns,
+        } => execute_insert(sess, &name, query, columns),
         Statement::Set(set) => execute_set(sess, set),
         Statement::Use(use_) => execute_use(sess, use_),
         Statement::ShowTables(show_tables) => execute_show_tables(sess, show_tables),
@@ -33,8 +61,41 @@ pub(crate) fn execute_statement(
     }
 }
 
-fn execute_select(_: &Session, select: DataFrame) -> SQLPlannerResult<Option<DataFrame>> {
-    Ok(Some(select))
+fn execute_insert(
+    sess: &Session,
+    name: &Identifier,
+    query: LogicalPlanBuilder,
+    columns: Vec<String>,
+) -> SQLPlannerResult<Option<DataFrame>> {
+    let table = sess.get_table(name)?;
+    let target = table.schema()?;
+    let source = query.schema();
+    if source.len() != target.len() || (!columns.is_empty() && columns.len() != target.len()) {
+        return Err(PlannerError::invalid_operation(format!(
+            "INSERT INTO {name} requires all {} columns exactly once",
+            target.len()
+        )));
+    }
+    // SQL maps the SELECT list by position, even when its aliases differ.
+    let columns = if columns.is_empty() {
+        target.field_names().map(str::to_string).collect()
+    } else {
+        columns
+    };
+    let mut mapping: HashMap<_, _> = columns.into_iter().zip(source.field_names()).collect();
+    let projection = target
+        .field_names()
+        .map(|col| {
+            let input = mapping.remove(col).ok_or_else(|| {
+                PlannerError::invalid_operation(format!(
+                    "Missing or duplicate INSERT target column for {name}: {col}"
+                ))
+            })?;
+            Ok(resolved_col(input).alias(col))
+        })
+        .collect::<SQLPlannerResult<_>>()?;
+    table.append(query.select(projection)?, Default::default())?;
+    Ok(None)
 }
 
 fn execute_set(_: &Session, _: statement::Set) -> SQLPlannerResult<Option<DataFrame>> {
@@ -52,7 +113,15 @@ fn execute_create_table(
     create_table: statement::CreateTable,
 ) -> SQLPlannerResult<Option<DataFrame>> {
     let name = &create_table.name;
-    let schema = create_table.schema;
+
+    if create_table.temporary {
+        #[cfg(feature = "python")]
+        if let TableSource::View(query) = create_table.source {
+            sess.materialize_temp_table(name.name(), query, create_table.if_not_exists)?;
+            return Ok(None);
+        }
+        unsupported_sql_err!("Temporary tables require AS SELECT and the Python runner");
+    }
 
     // Resolve the catalog and identifier.
     let (catalog, ident) = if name.has_qualifier() {
@@ -105,7 +174,15 @@ fn execute_create_table(
     }
 
     // Create the table.
-    catalog.create_table(&ident, Arc::new(schema))?;
+    match create_table.source {
+        TableSource::Schema(schema) => {
+            catalog.create_table(&ident, schema)?;
+        }
+        TableSource::View(plan) => {
+            let table = catalog.create_table(&ident, plan.schema())?;
+            table.append(plan.into(), Default::default())?;
+        }
+    }
 
     Ok(None)
 }
