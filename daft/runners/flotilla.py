@@ -44,6 +44,7 @@ from daft.subscribers.event_log_sink import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Generator
 
+    from daft.execution.ray_actor_pool_udf import UDFActorHandle
     from daft.runners.ray_runner import RayMaterializedResult
 
 try:
@@ -629,6 +630,17 @@ class RemoteFlotillaRunner:
         }
         self.curr_plans[plan.idx()] = plan
         self.curr_result_gens[plan.idx()] = self.plan_runner.run_plan(plan, psets)
+
+    async def acquire_udf_actor(self, pool_id: str) -> UDFActorHandle:
+        from daft.execution.ray_actor_pool_udf import _dispatch_pools
+
+        return await _dispatch_pools[pool_id].acquire()
+
+    def release_udf_actor(self, pool_id: str, actor_id: str) -> None:
+        from daft.execution.ray_actor_pool_udf import _dispatch_pools
+
+        if pool := _dispatch_pools.get(pool_id):
+            pool.release(actor_id)
 
     async def get_next_partition(self, plan_id: str) -> RayMaterializedResult | PyExecutionStats | None:
         from daft.runners.ray_runner import (

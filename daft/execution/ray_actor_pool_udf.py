@@ -64,6 +64,8 @@ class UDFActorHandle:
 def get_ready_actors_by_location(
     actor_handles: list[UDFActorHandle],
 ) -> tuple[list[UDFActorHandle], list[UDFActorHandle]]:
+    if actor_handles and isinstance(actor_handles[0], _DispatchHandle):
+        return [], actor_handles
     from ray._private.state import actors
 
     current_node_id = ray.get_runtime_context().get_node_id()
@@ -557,8 +559,111 @@ class UDFActorPool:
             **self.udf_options,
         ).remote(self.expr_projection)
         ready_future = asyncio.wrap_future(actor.__ray_ready__.remote().future())
-        await asyncio.wait_for(ready_future, timeout=self.timeout)
+        try:
+            await asyncio.wait_for(ready_future, timeout=self.timeout)
+        except BaseException:
+            ray.kill(actor)
+            raise
         return UDFActorHandle(actor)
+
+
+# One Flotilla runner per Ray job. Only that process reads this registry.
+_dispatch_pools: dict[str, _DispatchPool] = {}
+
+
+class _DispatchHandle:
+    """Stable plan input. Resolve the GPU at evaluation time, including on cache hits."""
+
+    def __init__(self, runner: RayActorHandle, pool_id: str) -> None:
+        self.runner = runner
+        self.pool_id = pool_id
+
+    async def eval_input(self, input: PyMicroPartition) -> PyMicroPartition:
+        handle = await self.runner.acquire_udf_actor.remote(self.pool_id)
+        try:
+            # Keep both the partition and the result off the plan runner.
+            return await handle.eval_input(input)
+        finally:
+            await self.runner.release_udf_actor.remote(self.pool_id, handle.actor_id())
+
+
+class _DispatchPool(UDFActorPool):
+    """Serve waiting batches from both returned actors and newly ready actors."""
+
+    async def start(self) -> None:
+        self.pool_id = uuid.uuid4().hex
+        self._owner_loop = asyncio.get_running_loop()
+        self._idle: asyncio.Queue[UDFActorHandle | Exception] = asyncio.Queue()
+        self._busy: dict[str, UDFActorHandle] = {}
+        self._starting: dict[asyncio.Task[UDFActorHandle], None] = {}
+        self._waiting = 0
+        self._closed = False
+        self._handle = _DispatchHandle(ray.get_runtime_context().current_actor, self.pool_id)
+        _dispatch_pools[self.pool_id] = self
+
+    async def get_actor_handles(self, pending_tasks: int = 1):
+        # Rust sizes local dispatch concurrency from the list length. These are
+        # lanes into one pool. Only nonempty inputs cause a Ray actor request.
+        return [self._handle] * self.max_actors if pending_tasks else []
+
+    def _started(self, task: asyncio.Task[UDFActorHandle]) -> None:
+        self._starting.pop(task, None)
+        if task.cancelled():
+            return
+        if (exc := task.exception()) is not None:
+            logger.warning("UDF actor startup failed: %s", exc)
+            if not self._active_actors and not self._starting:
+                for _ in range(self._waiting):
+                    self._idle.put_nowait(exc)
+            return
+        actor = task.result()
+        if self._closed or self._waiting <= self._idle.qsize():
+            actor.teardown()
+            return
+        self._active_actors.append(actor)
+        self._idle.put_nowait(actor)
+        self._record_event("scale", self._waiting)
+
+    async def acquire(self) -> UDFActorHandle:
+        self._waiting += 1
+        try:
+            if (
+                self._waiting > self._idle.qsize() + len(self._starting)
+                and len(self._active_actors) + len(self._starting) < self.max_actors
+            ):
+                task = asyncio.create_task(self._start_actor(self._next_actor_rank))
+                self._next_actor_rank += 1
+                self._starting[task] = None
+                task.add_done_callback(self._started)
+            handle = await self._idle.get()
+            if isinstance(handle, Exception):
+                raise handle
+            self._busy[handle.actor_id()] = handle
+            return handle
+        finally:
+            self._waiting -= 1
+            # A returning actor may have drained the backlog during startup.
+            while len(self._starting) > max(0, self._waiting - self._idle.qsize()):
+                task, _ = self._starting.popitem()
+                task.cancel()
+
+    def release(self, actor_id: str) -> None:
+        self._idle.put_nowait(self._busy.pop(actor_id))
+
+    def teardown(self) -> None:
+        # The Rust plan can drop this pool from another thread.
+        self._owner_loop.call_soon_threadsafe(self._close)
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _dispatch_pools.pop(self.pool_id, None)
+        for task in self._starting:
+            task.cancel()
+        for _ in range(self._waiting):
+            self._idle.put_nowait(RuntimeError("UDF pool closed"))
+        super().teardown()
 
 
 async def start_udf_actor_pool(
@@ -591,6 +696,16 @@ async def start_udf_actor_pool(
     # Read from udf_options (not the params) because ray_options can override num_cpus / num_gpus via the spread above.
     cpus_per_actor = udf_options.get("num_cpus", 1.0)
     gpus_per_actor = udf_options.get("num_gpus", 0.0)
+    if (
+        os.environ.get("DAFT_EXPERIMENTAL_GPU_DISPATCH") == "1"
+        and gpus_per_actor > 0
+        and udf_options.get("resources")
+        and min_actors == 1
+        and max_actors > 1
+    ):
+        pool = _DispatchPool(expr_projection, min_actors, max_actors, udf_options, timeout, actor_name)
+        await pool.start()
+        return pool
     alive_nodes = [n for n in ray.nodes() if n["Alive"]]
     can_schedule = any(
         n["Resources"].get("CPU", 0) >= cpus_per_actor and n["Resources"].get("GPU", 0) >= gpus_per_actor
