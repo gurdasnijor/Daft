@@ -118,6 +118,10 @@ class LanceTable(Table):
         )
 
     def append(self, df: DataFrame, **options: Any) -> None:
+        # Direct Lance writes bypass the LanceDB view's read-only check.
+        dataset = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id)
+        if b"mv.definition" in (dataset.schema.metadata or {}):
+            raise ValueError(f"Cannot append to LanceDB materialized view {self.name!r}")
         write_lance(
             df,
             mode="append",
