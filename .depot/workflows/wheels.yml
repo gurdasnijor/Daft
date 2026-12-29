@@ -1,0 +1,156 @@
+name: Daft wheels
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daft-wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: depot-ubuntu-24.04-64
+            arch: x86_64
+            manylinux: "2_24"
+          - os: depot-macos-26
+            arch: aarch64
+            manylinux: auto
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      DAFT_ANALYTICS_ENABLED: "0"
+      RUST_DAFT_PKG_BUILD_TYPE: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m venv .venv
+
+      # Daft moves frontend/out into the embedded dashboard during compilation.
+      - uses: actions/cache/restore@v6
+        id: dashboard
+        with:
+          path: &dashboard-path src/daft-dashboard/frontend/out
+          key: daft-ui-node22-${{ matrix.os }}-${{ hashFiles('src/daft-dashboard/frontend/**') }}
+      - uses: actions/setup-node@v6
+        if: steps.dashboard.outputs.cache-hit != 'true'
+        with:
+          node-version: "22"
+      - name: Build embedded dashboard
+        if: steps.dashboard.outputs.cache-hit != 'true'
+        working-directory: src/daft-dashboard/frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/cache/save@v6
+        if: steps.dashboard.outputs.cache-hit != 'true'
+        with:
+          path: *dashboard-path
+          key: ${{ steps.dashboard.outputs.cache-primary-key }}
+
+      # Compute the key before stamping the workspace version. Cache the
+      # Azure SDK Git database and crates inside the manylinux bind mount too.
+      - uses: actions/cache/restore@v6
+        id: cargo
+        with:
+          path: &cargo-paths |
+            target
+            .wheel-cargo/git/db
+            .wheel-cargo/registry/index
+            .wheel-cargo/registry/cache
+          key: daft-rust-v1-${{ matrix.os }}-${{ matrix.manylinux }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+      - name: Stamp the wheel and read the tested connector from uv.lock
+        run: |
+          export BUILD
+          BUILD="$(git log -1 --format=%ct.g%h --abbrev=10)"
+          python - <<'PY'
+          import os, pathlib, tomllib
+          manifest = pathlib.Path("Cargo.toml")
+          old = tomllib.loads(manifest.read_text())["workspace"]["package"]["version"]
+          version = old.split("+")[0] + "+sql." + os.environ["BUILD"]
+          for path in (manifest, pathlib.Path("Cargo.lock")):
+              path.write_text(path.read_text().replace(f'version = "{old}"', f'version = "{version}"'))
+          packages = tomllib.loads(pathlib.Path("uv.lock").read_text())["package"]
+          (url,) = (p["source"]["git"] for p in packages if p["name"] == "daft-lance" and "git" in p["source"])
+          repo, revision = url.split("#")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"CONNECTOR=git+{repo.split('?')[0]}@{revision}", file=env)
+              print(f"VERSION={version}", file=env)
+          PY
+      - uses: PyO3/maturin-action@423a6347767a8b16e65c2a7a7042e4a921528da8 # v1
+        env:
+          GITHUB_ACTIONS: "true"
+          CARGO_HOME: ${{ github.workspace }}/.wheel-cargo
+        with:
+          # The action excludes the host CARGO_HOME from Docker's environment.
+          before-script-linux: export CARGO_HOME="$PWD/.wheel-cargo"
+          target: ${{ matrix.arch }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --locked -i python3.12 --release --out dist
+      - name: Exercise the installed pair outside the source tree
+        env:
+          DAFT_RUNNER: native
+        run: |
+          python -m pip install dist/*.whl "daft-lance @ $CONNECTOR" pylance==15.0.0 pyarrow==25.0.1 lance-namespace==0.13.0 pandas pytest cloudpickle
+          cp -R tests "$RUNNER_TEMP/"
+          cp tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -c 'import daft, os; from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS; assert daft.__version__ == os.environ["VERSION"]'
+          python -I -m pytest -q -rs -o markers=integration test_checkpoint_lance.py
+          python -I -m pytest -q -rs tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py \
+            tests/sql/test_sql_incremental_views.py tests/sql/test_sql_materialized_view_refresh.py \
+            tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/udf/test_udf_column_names.py \
+            tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py
+      - name: Record the tested pair
+        working-directory: dist
+        run: |
+          printf 'Daft %s %s\ndaft-lance %s\n' "$VERSION" "$GITHUB_SHA" "$CONNECTOR" | tee SOURCES
+          shasum -a 256 ./*.whl SOURCES | tee SHA256SUMS
+          cat SOURCES SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daft-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/cache/save@v6
+        if: steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+      # A cache reservation can fail without failing the save action.
+      - name: Check whether the next build can restore Cargo
+        uses: actions/cache/restore@v6
+        id: saved
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+          lookup-only: true
+      - name: Check whether the next build can restore the dashboard
+        uses: actions/cache/restore@v6
+        id: ui
+        with:
+          path: *dashboard-path
+          key: ${{ steps.dashboard.outputs.cache-primary-key }}
+          lookup-only: true
+      - name: Report cache availability
+        env:
+          DASHBOARD: ${{ steps.dashboard.outputs.cache-hit == 'true' }}
+          CARGO: ${{ steps.cargo.outputs.cache-hit == 'true' }}
+          AVAILABLE: ${{ steps.saved.outputs.cache-hit == 'true' }}
+          UI: ${{ steps.ui.outputs.cache-hit == 'true' }}
+        run: |
+          echo "Dashboard restored $DASHBOARD, available $UI. Cargo restored $CARGO, available $AVAILABLE." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$UI" != true ]; then echo "::warning::Dashboard cache missing after save"; fi
+          if [ "$AVAILABLE" != true ]; then echo "::warning::Cargo cache missing after save"; fi

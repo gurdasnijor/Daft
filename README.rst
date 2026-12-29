@@ -18,6 +18,22 @@ Daft: High-Performance Data Engine for AI and Multimodal Workloads
 * **Universal connectivity:** Access data anywhere (S3, GCS, Iceberg, Delta Lake, Hugging Face, Unity Catalog)
 * **Out-of-box reliability:** Intelligent memory management and sensible defaults eliminate configuration headaches
 
+Fork builds
+-----------
+
+Pushes to this fork's ``main`` run
+`Daft wheels <.depot/workflows/wheels.yml>`_ in Depot CI. The Linux x86-64
+and Apple Silicon jobs upload independently. Each artifact contains the wheel,
+``SHA256SUMS`` and ``SOURCES`` with the exact engine and connector revisions.
+The version comes from the commit time and abbreviated Git SHA. These jobs do
+not publish releases.
+
+`daft-lance <https://github.com/gurdasnijor/daft-lance>`_ builds its Python
+wheel on its own ``main``. Development follows that branch. The two Daft CI jobs
+install the same connector commit from `uv.lock <uv.lock>`_. To adopt a connector
+change, run ``uv lock --upgrade-package daft-lance`` and include the lock change
+in the next Daft PR. A connector commit alone never recompiles Rust.
+
 Getting Started
 ---------------
 
