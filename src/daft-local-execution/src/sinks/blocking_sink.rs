@@ -145,17 +145,21 @@ impl<Op: BlockingSink + 'static> PerInputState<Op> {
     }
 }
 
+#[derive(Clone)]
+struct SinkCheckpoint {
+    store: CheckpointStoreRef,
+    id_map: CheckpointIdMap,
+    file_format: daft_checkpoint::FileFormat,
+    seal_on_success: bool,
+}
+
 pub struct BlockingSinkNode<Op: BlockingSink> {
     op: Arc<Op>,
     child: Box<dyn PipelineNode>,
     meter: Meter,
     plan_stats: StatsState,
     node_info: Arc<NodeInfo>,
-    checkpoint: Option<(
-        CheckpointStoreRef,
-        CheckpointIdMap,
-        daft_checkpoint::FileFormat,
-    )>,
+    checkpoint: Option<SinkCheckpoint>,
 }
 
 impl<Op: BlockingSink + 'static> BlockingSinkNode<Op> {
@@ -178,16 +182,21 @@ impl<Op: BlockingSink + 'static> BlockingSinkNode<Op> {
         }
     }
 
-    /// Set the checkpoint context for this sink node. When present, the store's
-    /// `checkpoint()` method is called after each input finalizes, using a
-    /// per-input `CheckpointId` derived from the shared `CheckpointIdMap`.
+    /// Stage file references with the input's keys. Ray seals each completed
+    /// input here. The native executor waits for the whole pipeline to finish.
     pub(crate) fn with_checkpoint(
         mut self,
         store: CheckpointStoreRef,
         id_map: CheckpointIdMap,
         file_format: daft_checkpoint::FileFormat,
+        seal_on_success: bool,
     ) -> Self {
-        self.checkpoint = Some((store, id_map, file_format));
+        self.checkpoint = Some(SinkCheckpoint {
+            store,
+            id_map,
+            file_format,
+            seal_on_success,
+        });
         self
     }
 
@@ -234,27 +243,24 @@ impl<Op: BlockingSink + 'static> BlockingSinkNode<Op> {
         finalize_spawner: ExecutionTaskSpawner,
         output_tx: Sender<PipelineMessage>,
         tasks: &mut OrderingAwareJoinSet<DaftResult<TaskResult<Op>>>,
-        checkpoint: Option<(
-            CheckpointStoreRef,
-            CheckpointIdMap,
-            daft_checkpoint::FileFormat,
-        )>,
+        checkpoint: Option<SinkCheckpoint>,
     ) {
         tasks.spawn(async move {
             let checkpoint_id = checkpoint
                 .as_ref()
-                .map(|(_, id_map, _)| id_map.get_or_generate(input_id));
+                .map(|ckpt| ckpt.id_map.get_or_generate(input_id));
 
             let output = op.finalize(per_input.states, &finalize_spawner).await??;
             per_input.runtime_stats.increment_num_tasks();
             match output {
                 BlockingSinkOutput::Partitions(partitions) => {
                     // Stage write results as file metadata before sending.
-                    if let Some((ref store, _, file_format)) = checkpoint {
-                        let file_metadata = Self::encode_file_metadata(&partitions, file_format)?;
+                    if let Some(ckpt) = &checkpoint {
+                        let file_metadata =
+                            Self::encode_file_metadata(&partitions, ckpt.file_format)?;
                         if !file_metadata.is_empty() {
                             let num_files = file_metadata.len() as u64;
-                            store
+                            ckpt.store
                                 .stage_files(checkpoint_id.as_ref().unwrap(), file_metadata)
                                 .await?;
                             per_input
@@ -287,8 +293,12 @@ impl<Op: BlockingSink + 'static> BlockingSinkNode<Op> {
                     }
                 }
             }
-            if let Some((store, _, _)) = &checkpoint {
-                store.checkpoint(checkpoint_id.as_ref().unwrap()).await?;
+            if let Some(ckpt) = &checkpoint
+                && !ckpt.seal_on_success
+            {
+                ckpt.store
+                    .checkpoint(checkpoint_id.as_ref().unwrap())
+                    .await?;
                 per_input.runtime_stats.add_checkpoints_sealed(1);
             }
             let _ = output_tx.send(PipelineMessage::Flush(input_id)).await;
@@ -305,11 +315,7 @@ impl<Op: BlockingSink + 'static> BlockingSinkNode<Op> {
         stats_manager: RuntimeStatsManagerHandle,
         meter: Meter,
         node_info: Arc<NodeInfo>,
-        checkpoint: Option<(
-            CheckpointStoreRef,
-            CheckpointIdMap,
-            daft_checkpoint::FileFormat,
-        )>,
+        checkpoint: Option<SinkCheckpoint>,
     ) -> DaftResult<()> {
         let node_id = node_info.id;
         let max_concurrency = op.max_concurrency();
