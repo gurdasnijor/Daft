@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: cb6484cf622a8ff992e7a1b1be677ada1f5ee3a9
+          ref: 3b5d48b049c608eccfaeca78222b1cdfb34977a1
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -57,10 +57,10 @@ jobs:
         env:
           DAFT_RUNNER: native
         run: |
-          python -m pip install dist/*.whl 'daft-lance @ git+https://github.com/gurdasnijor/daft-lance@83386d8f84b3dc2136ab91c779240bdd3c119ad3' 'pylance==15.0.0' 'pyarrow==25.0.1' 'lance-namespace==0.13.0' pytest cloudpickle
-          cp tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/udf/test_udf_column_names.py tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
+          python -m pip install dist/*.whl 'daft-lance @ git+https://github.com/gurdasnijor/daft-lance@3d6a9738a351c9ad25fc3012b326177c2e3421c0' 'pylance==15.0.0' 'pyarrow==25.0.1' 'lance-namespace==0.13.0' pytest cloudpickle
+          cp tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py tests/sql/test_sql_incremental_views.py tests/sql/test_sql_materialized_view_refresh.py tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/udf/test_udf_column_names.py tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          python -I -c 'import daft; assert daft.__version__ == "0.7.26+sql.4", daft.__version__; assert daft.daft.CheckpointFileFormat.Lance is not None'
+          python -I -c 'import daft; from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS; assert daft.__version__ == "0.7.26+sql.5", daft.__version__; assert daft.daft.CheckpointFileFormat.Lance is not None'
           # No pytest configuration applies here, so the integration-marked Lance checkpoint tests run too.
           python -I -m pytest -q -rs test_checkpoint_lance.py
-          python -I -m pytest -q -rs test_sql_scripts.py test_sql_materialized_views.py test_set_ops_order_by.py test_sql_show_tables.py test_udf_column_names.py test_checkpoint_config.py test_checkpoint_readers.py
+          python -I -m pytest -q -rs test_sql_scripts.py test_sql_materialized_views.py test_sql_incremental_views.py test_sql_materialized_view_refresh.py test_set_ops_order_by.py test_sql_show_tables.py test_udf_column_names.py test_checkpoint_config.py test_checkpoint_readers.py
