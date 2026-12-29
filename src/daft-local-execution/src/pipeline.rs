@@ -266,6 +266,8 @@ pub struct BuilderContext {
     pub meter: Meter,
     context: HashMap<String, String>,
     shuffle_server: Option<(Arc<ShuffleFlightServer>, String)>,
+    /// The native executor seals only after every task has returned successfully.
+    pub(crate) seal_on_success: bool,
     /// Checkpoint store + ID map, set by the PhysicalScan node when checkpoint
     /// config is present. The `CheckpointIdMap` lazily generates a unique
     /// `CheckpointId` per `InputId`, shared between SCKO and the sink.
@@ -297,6 +299,7 @@ impl BuilderContext {
             context,
             shuffle_server,
             checkpoint: std::cell::RefCell::new(None),
+            seal_on_success: false,
             skipped_corrupt_files: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -458,7 +461,10 @@ pub fn translate_physical_plan_to_pipeline(
         }
         is_write_sink
     };
-    if !root_is_write_sink && let Some((store, id_map, _key_expr)) = ctx.checkpoint() {
+    if !ctx.seal_on_success
+        && !root_is_write_sink
+        && let Some((store, id_map, _key_expr)) = ctx.checkpoint()
+    {
         pipeline_node = crate::checkpoint_terminus::CheckpointTerminusNode::new(
             pipeline_node,
             store,
@@ -1482,7 +1488,12 @@ fn physical_plan_to_pipeline(
                 context,
             );
             if let Some((store, id_map, _)) = ctx.checkpoint() {
-                node = node.with_checkpoint(store, id_map, daft_checkpoint::FileFormat::Parquet);
+                node = node.with_checkpoint(
+                    store,
+                    id_map,
+                    daft_checkpoint::FileFormat::Parquet,
+                    ctx.seal_on_success,
+                );
             }
             node.boxed()
         }
@@ -1569,7 +1580,7 @@ fn physical_plan_to_pipeline(
                 context,
             );
             if let Some((store, id_map, _)) = ctx.checkpoint() {
-                node = node.with_checkpoint(store, id_map, ckpt_format);
+                node = node.with_checkpoint(store, id_map, ckpt_format, ctx.seal_on_success);
             }
             node.boxed()
         }
@@ -1631,7 +1642,7 @@ fn physical_plan_to_pipeline(
             if let Some((store, id_map, _)) = ctx.checkpoint()
                 && let Some(file_format) = datasink_checkpoint_file_format(data_sink_info)?
             {
-                node = node.with_checkpoint(store, id_map, file_format);
+                node = node.with_checkpoint(store, id_map, file_format, ctx.seal_on_success);
             }
             node.boxed()
         }

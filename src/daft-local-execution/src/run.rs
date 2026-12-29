@@ -336,6 +336,10 @@ async fn run_execution_loop(
     input_senders: Arc<HashMap<SourceId, crate::input_sender::InputSender>>,
     pipeline: Box<dyn crate::pipeline::PipelineNode>,
     maintain_order: bool,
+    checkpoint: Option<(
+        daft_checkpoint::CheckpointStoreRef,
+        common_checkpoint_config::CheckpointId,
+    )>,
 ) -> DaftResult<()> {
     let stats_manager_handle = stats_manager.handle();
     let memory_manager = get_or_init_memory_manager();
@@ -347,6 +351,7 @@ async fn run_execution_loop(
     let mut input_senders = Some(input_senders);
     let mut input_exhausted = false;
 
+    let mut flushed = false;
     let (result, finish_status) = loop {
         tokio::select! {
             biased;
@@ -385,13 +390,32 @@ async fn run_execution_loop(
             msg = output_receiver.recv() => {
                 match msg {
                     Some(msg) => {
+                        flushed |= matches!(msg, PipelineMessage::Flush(_));
                         message_router.route_message(msg);
                     }
                     None => {
                         // Pipeline finished. Close result channels so waiters
                         // unblock, then drain runtime tasks.
                         drop(message_router);
-                        let res = runtime_handle.shutdown().await;
+                        let res = if let Some((store, id)) = checkpoint {
+                            // A worker error can close a channel before its join result
+                            // arrives. A downstream flush alone cannot prove success.
+                            input_senders.take();
+                            async {
+                                while let Some(result) = runtime_handle.join_next().await {
+                                    result?;
+                                }
+                                if !flushed {
+                                    return Err(common_error::DaftError::InternalError(
+                                        "Checkpointed input closed without completing".to_string(),
+                                    ));
+                                }
+                                store.checkpoint(&id).await?;
+                                Ok(())
+                            }.await
+                        } else {
+                            runtime_handle.shutdown().await
+                        };
                         let status = if res.is_ok() { QueryEndState::Finished } else { QueryEndState::Failed };
                         break (res, status);
                     }
@@ -491,15 +515,22 @@ impl NativeExecutor {
             let cancel = self.cancel.clone();
             let additional_context = additional_context.unwrap_or_default();
             let shuffle_address = self.shuffle_address();
-            let ctx = BuilderContext::new_with_context(
+            let mut ctx = BuilderContext::new_with_context(
                 query_id.clone(),
                 additional_context,
                 self.shuffle_server
                     .as_ref()
                     .map(|server| (server.clone(), shuffle_address.unwrap())),
             );
+            ctx.seal_on_success = !self.is_flotilla_worker;
             let (pipeline, input_senders) =
                 translate_physical_plan_to_pipeline(local_physical_plan, &exec_cfg, &ctx)?;
+            let checkpoint = if ctx.seal_on_success {
+                ctx.checkpoint()
+                    .map(|(store, ids, _)| (store, ids.get_or_generate(input_id)))
+            } else {
+                None
+            };
 
             let handle = get_global_runtime();
             let stats_manager = RuntimeStatsManager::try_new(
@@ -521,6 +552,7 @@ impl NativeExecutor {
                 input_senders,
                 pipeline,
                 maintain_order,
+                checkpoint,
             );
 
             let task_handle = RuntimeTask::new(handle, task);
