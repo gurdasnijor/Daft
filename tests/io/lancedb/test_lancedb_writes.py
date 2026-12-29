@@ -105,11 +105,11 @@ def test_lancedb_write_blob(lance_dataset_path):
     written_pa_schema = ds.schema
 
     blob_field = written_pa_schema.field("blob")
-    assert blob_field.type == pa.large_binary()
-
-    blob_field_metadata = blob_field.metadata
-    assert blob_field_metadata is not None
-    assert blob_field_metadata[b"lance-encoding:blob"] == b"true"
+    if pa.types.is_large_binary(blob_field.type):
+        assert blob_field.metadata[b"lance-encoding:blob"] == b"true"
+    else:
+        # Newer Lance versions store the blob as an Arrow extension.
+        assert blob_field.type.extension_name == "lance.blob.v2"
 
     row_ids = ds.to_table(columns=[], with_row_id=True).column("_rowid").to_pylist()
     blobs = ds.take_blobs("blob", row_ids)
