@@ -12,6 +12,7 @@ use daft_session::Session;
 use crate::{
     SQLPlanner,
     error::{PlannerError, SQLPlannerResult},
+    materialized_view::{self, Definition},
     statement::{self, Statement},
     unsupported_sql_err,
 };
@@ -32,7 +33,7 @@ pub(crate) fn execute_statement(
     for statement in &statements {
         let stmt = SQLPlanner::new(sess)
             .with_ctes(&ctes)
-            .plan_statement(statement)?;
+            .plan_parsed(statement)?;
         result = execute(sess, stmt)?;
     }
     Ok(result)
@@ -58,6 +59,18 @@ fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame
         Statement::Use(use_) => execute_use(sess, use_),
         Statement::ShowTables(show_tables) => execute_show_tables(sess, show_tables),
         Statement::CreateTable(create_table) => execute_create_table(sess, create_table),
+        Statement::CreateMaterializedView(create) => {
+            materialized_view::create(sess, create)?;
+            Ok(None)
+        }
+        Statement::RefreshMaterializedView { name, full } => {
+            materialized_view::refresh(sess, &name, full)?;
+            Ok(None)
+        }
+        Statement::DropMaterializedView { names, if_exists } => {
+            materialized_view::drop(sess, &names, if_exists)?;
+            Ok(None)
+        }
     }
 }
 
@@ -138,7 +151,7 @@ fn execute_create_table(
         }
         TableSource::View(plan) => {
             // The catalog evaluates the query before it publishes the table.
-            catalog.create_table_as(&ident, plan.into())?;
+            catalog.create_table_as(&ident, plan.into(), Default::default())?;
         }
     }
 
@@ -149,6 +162,11 @@ fn execute_show_tables(
     sess: &Session,
     show_tables: statement::ShowTables,
 ) -> SQLPlannerResult<Option<DataFrame>> {
+    // The alias is the name that resolves in SQL, whatever the catalog calls itself.
+    let alias = show_tables
+        .catalog
+        .clone()
+        .or_else(|| sess.current_catalog_alias());
     // lookup or use current schema
     let catalog = match show_tables.catalog {
         Some(catalog) => sess.get_catalog(&catalog)?,
@@ -171,40 +189,54 @@ fn execute_show_tables(
         tables.retain(|table| table.qualifier() == Some(namespace));
     }
 
-    // these are typical `show` columns which are simplififed INFORMATION_SCHEMA.TABLES columns
-    use daft_core::prelude::{DataType, Field, Schema};
-    let schema = Schema::new(vec![
-        Field::new("catalog", DataType::Utf8),
-        Field::new("namespace", DataType::Utf8),
-        Field::new("table", DataType::Utf8),
-    ]);
-
-    // build the result set
-
-    let mut cat_array = Vec::with_capacity(tables.len());
-    let mut nsp_array = Vec::with_capacity(tables.len());
-    let mut tbl_array = Vec::with_capacity(tables.len());
-
-    for ident in &tables {
-        cat_array.push(Some(catalog.name()));
-        if let Some(namespace) = ident.qualifier() {
-            nsp_array.push(Some(namespace.join(".")));
-        } else {
-            nsp_array.push(None);
+    if show_tables.materialized_views {
+        // Each row costs one read of a table's properties.
+        let mut rows = vec![];
+        for ident in &tables {
+            let table = catalog.get_table(ident)?;
+            if let Some(definition) = Definition::load(ident, &table)? {
+                rows.push(vec![
+                    alias.clone(),
+                    ident.qualifier().map(|namespace| namespace.join(".")),
+                    Some(ident.name().to_string()),
+                    Some(definition.query),
+                    Some(definition.refreshed_at),
+                ]);
+            }
         }
-        tbl_array.push(Some(ident.name().to_string()));
+        let columns = ["catalog", "namespace", "name", "query", "refreshed_at"];
+        return show_result(&columns, rows);
     }
-    let cat_array = Utf8Array::from_iter("catalog", cat_array.into_iter());
 
-    let nsp_array = Utf8Array::from_iter("namespace", nsp_array.into_iter());
+    // these are typical `show` columns which are simplififed INFORMATION_SCHEMA.TABLES columns
+    let rows = tables
+        .iter()
+        .map(|ident| {
+            vec![
+                Some(catalog.name()),
+                ident.qualifier().map(|namespace| namespace.join(".")),
+                Some(ident.name().to_string()),
+            ]
+        })
+        .collect();
+    show_result(&["catalog", "namespace", "table"], rows)
+}
 
-    let tbl_array = Utf8Array::from_iter("table", tbl_array.into_iter());
-
-    let rb = RecordBatch::from_nonempty_columns(vec![
-        cat_array.into_series(),
-        nsp_array.into_series(),
-        tbl_array.into_series(),
-    ])?;
+/// Builds the result of a SHOW statement from rows of optional strings.
+fn show_result(
+    columns: &[&str],
+    rows: Vec<Vec<Option<String>>>,
+) -> SQLPlannerResult<Option<DataFrame>> {
+    use daft_core::prelude::{DataType, Field, Schema};
+    let schema = Schema::new(columns.iter().map(|name| Field::new(*name, DataType::Utf8)));
+    let series = columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            Utf8Array::from_iter(name, rows.iter().map(|row| row[i].clone())).into_series()
+        })
+        .collect();
+    let rb = RecordBatch::from_nonempty_columns(series)?;
 
     let part = MicroPartition::new_loaded(schema.into(), Arc::new(vec![rb]), None);
 

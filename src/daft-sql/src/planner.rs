@@ -1,6 +1,6 @@
 use std::{
-    cell::{Ref, RefCell, RefMut},
-    collections::{HashMap, HashSet},
+    cell::{RefCell, RefMut},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     rc::Rc,
     sync::Arc,
@@ -141,20 +141,59 @@ struct OrderByExprs {
 pub(crate) struct PlannerContext {
     /// Bindings for common table expressions (cte).
     bound_ctes: Bindings<LogicalPlanBuilder>,
+    /// Names in `bound_ctes` that came from outside the statement, such as Python DataFrames.
+    external: HashSet<String>,
+    /// The relations resolved so far, kept only while a materialized view's query is planned.
+    sources: Option<ResolvedSources>,
 }
 
 impl PlannerContext {
     /// Creates a new context from the session
     fn new() -> Self {
-        Self {
-            bound_ctes: Bindings::default(),
-        }
+        Self::default()
     }
 
     /// Clears the entire statement context
     fn clear(&mut self) {
         self.bound_ctes.clear();
+        self.external.clear();
+        self.sources = None;
     }
+}
+
+/// The relations a materialized view's query read.
+#[derive(Clone, Default)]
+#[cfg_attr(debug_assertions, derive(Debug))]
+pub(crate) struct ResolvedSources {
+    /// Catalog tables by alias-qualified name, each with the version it had
+    /// before its scan was planned.
+    pub tables: BTreeMap<String, Option<String>>,
+    /// Temporary tables, session views and bound DataFrames, which a later
+    /// refresh in another session cannot read.
+    pub session_only: Vec<String>,
+}
+
+/// One statement of a script.
+#[cfg_attr(debug_assertions, derive(Debug))]
+pub(crate) enum ParsedStatement {
+    /// A statement sqlparser parsed.
+    Sql(Box<ast::Statement>),
+    /// `REFRESH MATERIALIZED VIEW <name> [FULL]`, which sqlparser does not parse.
+    RefreshMaterializedView { name: ObjectName, full: bool },
+}
+
+/// True when the parser is at `REFRESH MATERIALIZED VIEW`.
+fn at_refresh_materialized_view(parser: &Parser) -> bool {
+    use sqlparser::keywords::Keyword;
+    let is_refresh = matches!(
+        parser.peek_nth_token(0).token,
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("refresh")
+    );
+    let keyword = |n| match parser.peek_nth_token(n).token {
+        Token::Word(w) => w.keyword,
+        _ => Keyword::NoKeyword,
+    };
+    is_refresh && keyword(1) == Keyword::MATERIALIZED && keyword(2) == Keyword::VIEW
 }
 
 /// An SQLPlanner is created for each scope to bind names and translate to logical plans.
@@ -232,8 +271,21 @@ impl SQLPlanner<'_> {
         let ctes_with_alias = ctes
             .iter()
             .map(|(alias, plan)| (alias.clone(), plan.alias(alias.as_str())));
-        self.context.borrow_mut().bound_ctes.extend(ctes_with_alias);
+        let mut ctx = self.context.borrow_mut();
+        ctx.external.extend(ctes.keys().cloned());
+        ctx.bound_ctes.extend(ctes_with_alias);
+        drop(ctx);
         self
+    }
+
+    /// Starts recording the relations this planner resolves.
+    pub(crate) fn record_sources(&self) {
+        self.context_mut().sources = Some(ResolvedSources::default());
+    }
+
+    /// Returns the relations resolved since [`Self::record_sources`], and stops recording.
+    pub(crate) fn take_sources(&self) -> ResolvedSources {
+        self.context_mut().sources.take().unwrap_or_default()
     }
 
     /// Set `self.current_plan`. Should only be called once per query.
@@ -263,22 +315,44 @@ impl SQLPlanner<'_> {
         self.context.as_ref().borrow_mut()
     }
 
-    fn bound_ctes(&self) -> Ref<'_, Bindings<LogicalPlanBuilder>> {
-        Ref::map(self.context.borrow(), |i| &i.bound_ctes)
+    /// Looks up a CTE, or a relation bound from outside the statement.
+    fn bound_cte(&self, name: &str) -> Option<LogicalPlanBuilder> {
+        let mut ctx = self.context_mut();
+        let ctx = &mut *ctx;
+        let plan = ctx.bound_ctes.get(name).cloned()?;
+        if ctx.external.contains(name)
+            && let Some(sources) = &mut ctx.sources
+        {
+            sources.session_only.push(name.to_string());
+        }
+        Some(plan)
     }
 
     /// Get the table associated with the name from the session and wrap in a SubqueryAlias.
     fn get_table(&self, name: &Identifier) -> SQLPlannerResult<LogicalPlanBuilder> {
         let name_str = name.to_string();
-        let ctx = self.context.borrow();
-        let cte = ctx.bound_ctes.get(&name_str);
-        if let Some(plan) = cte {
-            Ok(LogicalPlanBuilder::from(plan.clone()).alias(name_str))
-        } else {
-            let table = self.session().get_table(name)?;
-            let plan = table.to_logical_plan()?;
-            Ok(LogicalPlanBuilder::from(plan).alias(name.name()))
+        if let Some(plan) = self.bound_cte(&name_str) {
+            return Ok(plan.alias(name_str));
         }
+        let (table, location) = self.session().locate_table(name)?;
+        if self.context.borrow().sources.is_some() {
+            // Read the version before the scan is planned. A write that lands in
+            // between then shows as a changed source, never as an unchanged one.
+            let version = match &location {
+                Some(_) => table.version()?,
+                None => None,
+            };
+            if let Some(sources) = &mut self.context_mut().sources {
+                match location {
+                    Some(location) => {
+                        sources.tables.insert(location.qualified_name(), version);
+                    }
+                    None => sources.session_only.push(name_str),
+                }
+            }
+        }
+        let plan = table.to_logical_plan()?;
+        Ok(plan.alias(name.name()))
     }
 
     /// Clears the current context used for planning a SQL query
@@ -314,7 +388,7 @@ impl SQLPlanner<'_> {
         Ok(())
     }
 
-    pub(crate) fn parse_statements(input: &str) -> SQLPlannerResult<Vec<ast::Statement>> {
+    pub(crate) fn parse_statements(input: &str) -> SQLPlannerResult<Vec<ParsedStatement>> {
         let tokens: Vec<TokenWithSpan> = Tokenizer::new(&GenericDialect {}, input)
             .tokenize_with_location()
             .map_err(|e| {
@@ -366,11 +440,46 @@ impl SQLPlanner<'_> {
             })
             .with_tokens_with_locations(tokens);
 
-        let statements = parser
-            .parse_statements()
-            .map_err(|e| map_parser_error(input, e))?;
+        let statements = Self::parse_script(&mut parser).map_err(|e| map_parser_error(input, e))?;
         if statements.is_empty() {
             invalid_operation_err!("Empty SQL statement")
+        }
+        Ok(statements)
+    }
+
+    /// Parses statements as `Parser::parse_statements` does, and also the
+    /// statements Daft adds to sqlparser's grammar.
+    fn parse_script(
+        parser: &mut Parser,
+    ) -> Result<Vec<ParsedStatement>, sqlparser::parser::ParserError> {
+        use sqlparser::keywords::Keyword;
+        let mut statements = vec![];
+        let mut expecting_delimiter = false;
+        loop {
+            // Ignore empty statements between successive delimiters.
+            while parser.consume_token(&Token::SemiColon) {
+                expecting_delimiter = false;
+            }
+            match parser.peek_token().token {
+                Token::EOF => break,
+                Token::Word(word) if expecting_delimiter && word.keyword == Keyword::END => break,
+                _ => {}
+            }
+            if expecting_delimiter {
+                return parser.expected("end of statement", parser.peek_token());
+            }
+            let statement = if at_refresh_materialized_view(parser) {
+                for _ in 0..3 {
+                    parser.next_token();
+                }
+                let name = parser.parse_object_name(false)?;
+                let full = parser.parse_keyword(Keyword::FULL);
+                ParsedStatement::RefreshMaterializedView { name, full }
+            } else {
+                ParsedStatement::Sql(Box::new(parser.parse_statement()?))
+            };
+            statements.push(statement);
+            expecting_delimiter = true;
         }
         Ok(statements)
     }
@@ -385,9 +494,25 @@ impl SQLPlanner<'_> {
             )
         }
         let stmt = &statements[0];
-        let stmt = self.plan_statement(stmt)?;
+        let stmt = self.plan_parsed(stmt)?;
         self.clear_context();
         Ok(stmt)
+    }
+
+    /// Plans one statement of a parsed script.
+    pub(crate) fn plan_parsed(
+        &mut self,
+        statement: &ParsedStatement,
+    ) -> SQLPlannerResult<Statement> {
+        match statement {
+            ParsedStatement::Sql(statement) => self.plan_statement(statement),
+            ParsedStatement::RefreshMaterializedView { name, full } => {
+                Ok(Statement::RefreshMaterializedView {
+                    name: self.normalize(name)?,
+                    full: *full,
+                })
+            }
+        }
     }
 
     pub fn plan_sql(&mut self, sql: &str) -> SQLPlannerResult<LogicalPlanRef> {
@@ -1437,9 +1562,7 @@ impl SQLPlanner<'_> {
             self.get_table(&ident).ok()
         } else {
             // search bindings then session metadata
-            self.bound_ctes()
-                .get(ident.name())
-                .cloned()
+            self.bound_cte(ident.name())
                 .or_else(|| self.get_table(&ident).ok())
         };
         table.ok_or_else(|| PlannerError::table_not_found(ident.to_string()))

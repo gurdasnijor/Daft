@@ -10,7 +10,7 @@ use daft_micropartition::{
 use indexmap::IndexMap;
 
 use crate::{
-    Catalog, FunctionRef, Identifier, Table, TableRef,
+    Catalog, FunctionRef, Identifier, MATERIALIZED_VIEW_DEFINITION, Table, TableRef,
     error::{CatalogError, CatalogResult},
     pattern::{match_pattern, parse_qualified_pattern},
 };
@@ -86,6 +86,8 @@ impl MemoryCatalog {
 pub struct MemoryTable {
     name: String,
     info: Arc<RwLock<InMemoryInfo>>,
+    /// Properties stored with the table. Written while `info` is locked for writing.
+    properties: Arc<RwLock<IndexMap<String, String>>>,
 }
 
 impl MemoryTable {
@@ -101,7 +103,88 @@ impl MemoryTable {
         Ok(Self {
             name,
             info: Arc::new(RwLock::new(info)),
+            properties: Arc::new(RwLock::new(IndexMap::new())),
         })
+    }
+
+    /// Writes to a materialized view go through refresh only.
+    fn refuse_view_write(&self, action: &str) -> CatalogResult<()> {
+        if self
+            .properties
+            .read()
+            .unwrap()
+            .contains_key(MATERIALIZED_VIEW_DEFINITION)
+        {
+            return Err(CatalogError::unsupported(format!(
+                "Cannot {action} materialized view {}; use REFRESH MATERIALIZED VIEW",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs the plan, then swaps in its rows and, when given, the properties.
+    #[cfg(feature = "python")]
+    fn write(
+        &self,
+        plan: LogicalPlanBuilder,
+        properties: Option<IndexMap<String, String>>,
+    ) -> CatalogResult<()> {
+        use common_error::DaftError;
+
+        let schema = { self.info.read().unwrap().source_schema.clone() };
+
+        if plan.schema() != schema {
+            return Err(DaftError::SchemaMismatch(format!("Expected overwritten table to preserve the schema, found:\nTable schema:\n{}\nNew schema:\n{}", schema, plan.schema())).into());
+        }
+
+        let pset = MicroPartitionSet::empty();
+        let runner = daft_runners::get_or_create_runner()?;
+        pyo3::Python::attach(|py| {
+            for (i, res) in runner.run_iter_tables(py, plan, None)?.enumerate() {
+                let mp = res?;
+                pset.set_partition(i, &mp)?;
+            }
+
+            Ok::<_, DaftError>(())
+        })?;
+
+        let num_partitions = pset.num_partitions();
+        let size_bytes = pset.size_bytes()?;
+        let num_rows = pset.len();
+
+        let cache_entry =
+            daft_context::partition_cache::put_partition_set_into_cache(Arc::new(pset))?;
+
+        let cache_key = cache_entry.key();
+
+        let new_info = InMemoryInfo::new(
+            schema,
+            cache_key,
+            Some(cache_entry),
+            num_partitions,
+            size_bytes,
+            num_rows,
+            None,
+            None,
+        );
+
+        let mut info = self.info.write().unwrap();
+        if let Some(properties) = properties {
+            *self.properties.write().unwrap() = properties;
+        }
+        *info = new_info;
+
+        Ok(())
+    }
+
+    #[cfg(not(feature = "python"))]
+    fn write(
+        &self,
+        _plan: LogicalPlanBuilder,
+        _properties: Option<IndexMap<String, String>>,
+    ) -> CatalogResult<()> {
+        unimplemented!("Writing a MemoryTable requires Python")
     }
 }
 
@@ -153,6 +236,7 @@ impl Catalog for MemoryCatalog {
         &self,
         ident: &Identifier,
         plan: LogicalPlanBuilder,
+        properties: IndexMap<String, String>,
     ) -> CatalogResult<TableRef> {
         // Skip the query when the table cannot be published anyway.
         if self.has_table(ident)? {
@@ -160,7 +244,7 @@ impl Catalog for MemoryCatalog {
         }
         // The table is published only after the query has produced all its rows.
         let table = Arc::new(MemoryTable::new(ident.name().to_string(), plan.schema())?);
-        table.overwrite(plan, IndexMap::new())?;
+        table.write(plan, Some(properties))?;
         self.publish_table(ident, table.clone())?;
         Ok(table)
     }
@@ -352,73 +436,36 @@ impl Table for MemoryTable {
         .into())
     }
 
+    fn properties(&self) -> CatalogResult<IndexMap<String, String>> {
+        Ok(self.properties.read().unwrap().clone())
+    }
+
+    fn replace(
+        &self,
+        plan: LogicalPlanBuilder,
+        properties: IndexMap<String, String>,
+    ) -> CatalogResult<()> {
+        self.write(plan, Some(properties))
+    }
+
     fn append(
         &self,
         plan: LogicalPlanBuilder,
-        options: IndexMap<String, Literal>,
+        _options: IndexMap<String, Literal>,
     ) -> CatalogResult<()> {
+        self.refuse_view_write("append to")?;
         let append_plan = self.to_logical_plan()?.concat(&plan)?;
 
-        self.overwrite(append_plan, options)
+        self.write(append_plan, None)
     }
 
-    #[cfg(feature = "python")]
     fn overwrite(
         &self,
         plan: LogicalPlanBuilder,
         _options: IndexMap<String, Literal>,
     ) -> CatalogResult<()> {
-        use common_error::DaftError;
-
-        let schema = { self.info.read().unwrap().source_schema.clone() };
-
-        if plan.schema() != schema {
-            return Err(DaftError::SchemaMismatch(format!("Expected overwritten table to preserve the schema, found:\nTable schema:\n{}\nNew schema:\n{}", schema, plan.schema())).into());
-        }
-
-        let pset = MicroPartitionSet::empty();
-        let runner = daft_runners::get_or_create_runner()?;
-        pyo3::Python::attach(|py| {
-            for (i, res) in runner.run_iter_tables(py, plan, None)?.enumerate() {
-                let mp = res?;
-                pset.set_partition(i, &mp)?;
-            }
-
-            Ok::<_, DaftError>(())
-        })?;
-
-        let num_partitions = pset.num_partitions();
-        let size_bytes = pset.size_bytes()?;
-        let num_rows = pset.len();
-
-        let cache_entry =
-            daft_context::partition_cache::put_partition_set_into_cache(Arc::new(pset))?;
-
-        let cache_key = cache_entry.key();
-
-        let new_info = InMemoryInfo::new(
-            schema,
-            cache_key,
-            Some(cache_entry),
-            num_partitions,
-            size_bytes,
-            num_rows,
-            None,
-            None,
-        );
-
-        *self.info.write().unwrap() = new_info;
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "python"))]
-    fn overwrite(
-        &self,
-        plan: LogicalPlanBuilder,
-        options: IndexMap<String, Literal>,
-    ) -> CatalogResult<()> {
-        unimplemented!("MemoryTable.overwrite requires Python")
+        self.refuse_view_write("overwrite")?;
+        self.write(plan, None)
     }
 
     #[cfg(feature = "python")]

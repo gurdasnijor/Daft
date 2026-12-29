@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use daft_core::prelude::SchemaRef;
 use daft_logical_plan::LogicalPlanBuilder;
+use indexmap::IndexMap;
 
 use crate::{FunctionRef, Identifier, TableRef, error::CatalogResult};
 
@@ -24,10 +25,12 @@ pub trait Catalog: Sync + Send + std::fmt::Debug {
     ///
     /// The query must be evaluated before the table is published. A query that
     /// fails then leaves no empty table for IF NOT EXISTS to accept on a retry.
+    /// A catalog that cannot store `properties` must fail when given any.
     fn create_table_as(
         &self,
         ident: &Identifier,
         plan: LogicalPlanBuilder,
+        properties: IndexMap<String, String>,
     ) -> CatalogResult<TableRef>;
     /// Remove a namespace from the catalog, erroring if the namespace did not exist.
     fn drop_namespace(&self, ident: &Identifier) -> CatalogResult<()>;
@@ -67,10 +70,12 @@ pub trait Catalog: Sync + Send {
     ///
     /// The query must be evaluated before the table is published. A query that
     /// fails then leaves no empty table for IF NOT EXISTS to accept on a retry.
+    /// A catalog that cannot store `properties` must fail when given any.
     fn create_table_as(
         &self,
         ident: &Identifier,
         plan: LogicalPlanBuilder,
+        properties: IndexMap<String, String>,
     ) -> CatalogResult<TableRef>;
     /// Remove a namespace from the catalog, erroring if the namespace did not exist.
     fn drop_namespace(&self, ident: &Identifier) -> CatalogResult<()>;

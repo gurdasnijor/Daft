@@ -2,6 +2,7 @@ pub mod error;
 pub mod functions;
 
 mod exec;
+mod materialized_view;
 mod modules;
 mod planner;
 mod schema;

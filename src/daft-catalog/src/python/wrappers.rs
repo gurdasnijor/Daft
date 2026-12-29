@@ -137,12 +137,21 @@ impl Catalog for PyCatalogWrapper {
         &self,
         ident: &Identifier,
         plan: LogicalPlanBuilder,
+        properties: IndexMap<String, String>,
     ) -> CatalogResult<TableRef> {
         Python::attach(|py| {
             let catalog = self.0.bind(py);
             let ident = PyIdentifier(ident.clone()).to_pyobj(py)?;
             let df = dataframe(py, plan)?;
-            let table = catalog.call_method1(intern!(py, "_create_table_as"), (ident, df))?;
+            // Catalogs written before table properties existed take two arguments.
+            let table = if properties.is_empty() {
+                catalog.call_method1(intern!(py, "_create_table_as"), (ident, df))?
+            } else {
+                catalog.call_method1(
+                    intern!(py, "_create_table_as"),
+                    (ident, df, properties.into_py_dict(py)?),
+                )?
+            };
             Ok(Arc::new(PyTableWrapper(table.unbind())) as Arc<dyn Table>)
         })
     }
@@ -288,6 +297,40 @@ impl Table for PyTableWrapper {
                 .expect("downcast to PyLogicalPlanBuilder failed")
                 .borrow();
             Ok(builder.builder.clone())
+        })
+    }
+
+    fn properties(&self) -> CatalogResult<IndexMap<String, String>> {
+        Python::attach(|py| {
+            Ok(self
+                .0
+                .bind(py)
+                .call_method0(intern!(py, "properties"))?
+                .extract()?)
+        })
+    }
+
+    fn version(&self) -> CatalogResult<Option<String>> {
+        Python::attach(|py| {
+            Ok(self
+                .0
+                .bind(py)
+                .call_method0(intern!(py, "version"))?
+                .extract()?)
+        })
+    }
+
+    fn replace(
+        &self,
+        plan: LogicalPlanBuilder,
+        properties: IndexMap<String, String>,
+    ) -> CatalogResult<()> {
+        Python::attach(|py| {
+            let df = dataframe(py, plan)?;
+            self.0
+                .bind(py)
+                .call_method1(intern!(py, "_replace"), (df, properties.into_py_dict(py)?))?;
+            Ok(())
         })
     }
 

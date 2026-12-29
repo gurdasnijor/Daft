@@ -47,8 +47,42 @@ struct SessionState {
     agg_functions: Bindings<AggFnHandle>,
 }
 
+/// Where a catalog table lives, as the session resolved its name.
+#[derive(Clone)]
+#[cfg_attr(debug_assertions, derive(Debug))]
+pub struct TableLocation {
+    /// The alias the catalog is attached under.
+    pub alias: String,
+    pub catalog: CatalogRef,
+    /// The table's identifier within the catalog.
+    pub ident: Identifier,
+}
+
+impl TableLocation {
+    /// The alias-qualified name, which resolves to this table in any session
+    /// that attached the catalog under the same alias.
+    pub fn qualified_name(&self) -> String {
+        self.ident.qualify([self.alias.clone()]).to_string()
+    }
+}
+
 // TODO: Session should just use a Result not CatalogResult.
 impl Session {
+    /// Creates a session with a copy of this session's state.
+    ///
+    /// Unlike [`Self::clone_ref`], changes to the copy, such as its current
+    /// catalog, are not visible to the original.
+    pub fn fork(&self) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(self.state().clone())),
+        }
+    }
+
+    /// Returns the alias of the session's current catalog.
+    pub fn current_catalog_alias(&self) -> Option<String> {
+        self.state().options.curr_catalog.clone()
+    }
+
     /// Creates a new session that shares the same underlying state with the original.
     ///
     /// This method creates a new `Session` instance that contains a clone of the `Arc`
@@ -384,14 +418,25 @@ impl Session {
     ///   Rule 0: an unqualified name first matches the session's temporary tables.
     ///   Rules 1-3: the first of [`Self::table_candidates`] that holds the table.
     pub fn get_table(&self, name: &Identifier) -> CatalogResult<TableRef> {
+        Ok(self.locate_table(name)?.0)
+    }
+
+    /// Returns the table as [`Self::get_table`] does, with its catalog location.
+    ///
+    /// The location is `None` for a temporary table or view, which no catalog holds.
+    pub fn locate_table(
+        &self,
+        name: &Identifier,
+    ) -> CatalogResult<(TableRef, Option<TableLocation>)> {
         if !name.has_qualifier()
             && let Some(view) = self.state().get_attached_table(name.name())?
         {
-            return Ok(view);
+            return Ok((view, None));
         }
-        for (catalog, ident) in self.table_candidates(name)? {
-            if catalog.has_table(&ident)? {
-                return catalog.get_table(&ident);
+        for location in self.table_candidates(name)? {
+            if location.catalog.has_table(&location.ident)? {
+                let table = location.catalog.get_table(&location.ident)?;
+                return Ok((table, Some(location)));
             }
         }
         obj_not_found_err!("Table", name)
@@ -425,11 +470,11 @@ impl Session {
             candidates.truncate(1);
         }
         let mut exists = shadowed;
-        for (catalog, ident) in &candidates {
-            exists = exists || catalog.has_table(ident)?;
+        for location in &candidates {
+            exists = exists || location.catalog.has_table(&location.ident)?;
         }
-        let (catalog, ident) = candidates.pop().expect("candidates is not empty");
-        Ok((catalog, ident, exists))
+        let location = candidates.pop().expect("candidates is not empty");
+        Ok((location.catalog, location.ident, exists))
     }
 
     /// Catalog locations that `name` can denote, in the order they are searched.
@@ -437,20 +482,33 @@ impl Session {
     ///   Rule 1: the current catalog, below the current namespace.
     ///   Rule 2: the current catalog, with the name as written.
     ///   Rule 3: the catalog named by the first part of a qualified name.
-    fn table_candidates(&self, name: &Identifier) -> CatalogResult<Vec<(CatalogRef, Identifier)>> {
+    fn table_candidates(&self, name: &Identifier) -> CatalogResult<Vec<TableLocation>> {
         let mut candidates = vec![];
-        if let Some(catalog) = self.current_catalog()? {
+        if let Some(alias) = self.current_catalog_alias() {
+            let catalog = self.get_catalog(&alias)?;
             if let Some(namespace) = self.current_namespace()?
                 && !namespace.is_empty()
             {
-                candidates.push((catalog.clone(), name.qualify(namespace)));
+                candidates.push(TableLocation {
+                    alias: alias.clone(),
+                    catalog: catalog.clone(),
+                    ident: name.qualify(namespace),
+                });
             }
-            candidates.push((catalog, name.clone()));
+            candidates.push(TableLocation {
+                alias,
+                catalog,
+                ident: name.clone(),
+            });
         }
         if name.has_qualifier()
             && let Ok(catalog) = self.get_catalog(name.get(0))
         {
-            candidates.push((catalog, name.drop(1)));
+            candidates.push(TableLocation {
+                alias: name.get(0).to_string(),
+                catalog,
+                ident: name.drop(1),
+            });
         }
         Ok(candidates)
     }

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import lance
 import lance_namespace as ln
 from daft_lance import read_lance, write_lance
 
 from daft.catalog import Catalog, Function, Identifier, NotFoundError, Properties, Schema, Table
+
+# Property that marks a table as a materialized view and holds its definition.
+MATERIALIZED_VIEW_DEFINITION = "daft.mv.definition"
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,18 +49,12 @@ class LanceCatalog(Catalog):
         )
         return table
 
-    def _create_table_as(self, ident: Identifier, df: DataFrame) -> Table:
+    def _create_table_as(self, ident: Identifier, df: DataFrame, properties: dict[str, str] | None = None) -> Table:
         table = LanceTable(self, ident)
         # daft-lance reserves the table before it writes, and the reservation
         # outlives a failed write. Finish the query first, then commit the table
         # and its rows together.
-        write_lance(
-            df.collect(),
-            mode="create",
-            table_id=table.table_id,
-            namespace_impl=self.impl,
-            namespace_properties=self.properties,
-        )
+        table._write(df.collect(), "create", properties)
         return table
 
     def _has_table(self, ident: Identifier) -> bool:
@@ -105,7 +102,12 @@ class LanceCatalog(Catalog):
         raise NotImplementedError("The catalog is scoped to a single Lance namespace")
 
     def _drop_table(self, ident: Identifier) -> None:
-        raise NotImplementedError("Dropping Lance tables is unsupported")
+        if len(ident) != 1:
+            raise NotFoundError(f"Table {ident} not found")
+        try:
+            self.client.drop_table(ln.DropTableRequest(id=[*self.namespace, ident[0]]))
+        except ln.TableNotFoundError:
+            raise NotFoundError(f"Table {ident} not found") from None
 
 
 class LanceTable(Table):
@@ -119,9 +121,42 @@ class LanceTable(Table):
     def name(self) -> str:
         return self.table_id[-1]
 
+    def _dataset(self) -> lance.LanceDataset:
+        return lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id)
+
     def schema(self) -> Schema:
-        dataset = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id)
-        return Schema.from_pyarrow_schema(dataset.schema)
+        return Schema.from_pyarrow_schema(self._dataset().schema)
+
+    def properties(self) -> dict[str, str]:
+        """Returns the table's properties, which Lance keeps as schema metadata."""
+        metadata = self._dataset().schema.metadata or {}
+        return {key.decode(): value.decode() for key, value in metadata.items()}
+
+    def version(self) -> str | None:
+        return str(self._dataset().version)
+
+    def _write(self, df: DataFrame, mode: Literal["create", "overwrite"], properties: dict[str, str] | None) -> None:
+        options: dict[str, Any] = {}
+        if properties:
+            # Lance replaces the schema with the rows, so the properties travel as
+            # its metadata. Start from the result's own Arrow schema: a schema
+            # built by hand can change a column's type.
+            options["schema"] = df.schema().to_pyarrow_schema().with_metadata(properties)
+        if properties and MATERIALIZED_VIEW_DEFINITION in properties:
+            # Stable row ids let a reader follow the view's changes between versions.
+            options["enable_stable_row_ids"] = True
+        write_lance(
+            df,
+            mode=mode,
+            table_id=self.table_id,
+            namespace_impl=self.catalog.impl,
+            namespace_properties=self.catalog.properties,
+            **options,
+        )
+
+    def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
+        # The overwrite commits once, after the query has produced all its rows.
+        self._write(df, "overwrite", properties)
 
     def read(self, **options: Any) -> DataFrame:
         return read_lance(
@@ -133,9 +168,11 @@ class LanceTable(Table):
 
     def append(self, df: DataFrame, **options: Any) -> None:
         # Direct Lance writes bypass the LanceDB view's read-only check.
-        dataset = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id)
-        if b"mv.definition" in (dataset.schema.metadata or {}):
+        metadata = self._dataset().schema.metadata or {}
+        if b"mv.definition" in metadata:
             raise ValueError(f"Cannot append to LanceDB materialized view {self.name!r}")
+        if MATERIALIZED_VIEW_DEFINITION.encode() in metadata:
+            raise ValueError(f"Cannot append to materialized view {self.name!r}; use REFRESH MATERIALIZED VIEW")
         write_lance(
             df,
             mode="append",

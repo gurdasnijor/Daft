@@ -542,13 +542,21 @@ class Catalog(ABC):
 
         return table
 
-    def _create_table_as(self, ident: Identifier, df: DataFrame) -> Table:
+    def _create_table_as(self, ident: Identifier, df: DataFrame, properties: dict[str, str] | None = None) -> Table:
         """Creates the table for a SQL CREATE TABLE AS SELECT.
 
         The query runs to completion before the table is created. A query that
         fails then leaves no empty table that a later IF NOT EXISTS would accept.
         Override this when the catalog can commit a table together with its rows.
+
+        `properties` are stored with the table and returned by `Table.properties`.
+        CREATE MATERIALIZED VIEW passes the view's definition this way. A catalog
+        that cannot store them must raise, as this default does.
         """
+        if properties:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot store table properties, which materialized views require"
+            )
         df = df.collect()
         table = self._create_table(ident, df.schema())
         table.append(df)
@@ -1125,6 +1133,31 @@ class Table(ABC):
             df (DataFrame): dataframe to overwrite this table with
             **options (Any): additional format-dependent write options
         """
+
+    ###
+    # properties
+    ###
+
+    def properties(self) -> dict[str, str]:
+        """Returns the properties stored with this table.
+
+        A materialized view keeps its definition under `daft.mv.definition`.
+        """
+        return {}
+
+    def version(self) -> str | None:
+        """Returns the version of this table's contents, or None if it has no versions."""
+        return None
+
+    def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
+        """Replaces this table's rows and its properties in one commit.
+
+        REFRESH MATERIALIZED VIEW calls this. If `df` fails, the table must keep
+        its rows and properties.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot store table properties, which materialized views require"
+        )
 
     ###
     # python methods
