@@ -282,3 +282,35 @@ def test_oversized_interval_never_panics(session):
     (result,) = session.refresh_materialized_views()
     assert result.status == "failed"
     assert "supported date range" in result.detail
+
+
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
+    import lance_namespace as ln
+
+    root = tmp_path / "data % # ü"
+    root.mkdir()
+    properties = {"root": root.as_uri() if as_uri else str(root)}
+    namespace = ["analytics"]
+    ln.connect("dir", properties).create_namespace(ln.CreateNamespaceRequest(id=namespace))
+
+    with daft.Session() as s:
+        s.attach_catalog(daft.Catalog.from_lance("dir", properties, namespace), alias="store")
+        s.use("store")
+        s.sql("""
+            CREATE TABLE src AS SELECT 1 AS id;
+            CREATE MATERIALIZED VIEW v WITH (incremental_key='id', auto_refresh_enabled=true)
+            AS SELECT id FROM store.src WHERE id > 0;
+            INSERT INTO store.src SELECT 2 AS id
+        """)
+        (result,) = s.refresh_materialized_views()
+        assert result.status == "refreshed", result.detail
+        view = s.open_materialized_view("v")
+        generation = view.definition["generation"]
+        assert (root / ".daft-checkpoints" / generation).is_dir()
+        view.alter(auto_refresh_interval_seconds=0)
+        s.sql("INSERT INTO store.src SELECT -1 AS id; REFRESH MATERIALIZED VIEW v")
+        assert view.definition["generation"] == generation
+        assert view.definition["sources"] == {"store.src": "3"}
+        assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
+        assert list(tmp_path.iterdir()) == [root]

@@ -26,6 +26,18 @@ if TYPE_CHECKING:
     from daft.io.partitioning import PartitionField
 
 
+def _local_path(path: str) -> Path:
+    # Namespace lookups can return file URIs. Decode only URIs so literal
+    # percent sequences in regular filesystem paths survive unchanged.
+    if path.startswith("file://"):
+        from pyarrow.fs import FileSystem
+
+        _, path = FileSystem.from_uri(path)
+    elif "://" in path:
+        raise ValueError("Incremental refresh requires a local Lance directory")
+    return Path(path)
+
+
 def _view_settings_change(tx: lance.Transaction) -> bool:
     """A view definition written by ALTER leaves source rows and row IDs intact."""
     op = tx.operation
@@ -184,11 +196,12 @@ class LanceTable(Table):
         if runners.get_or_infer_runner_type() != "native":
             raise ValueError("Incremental materialized views require the native runner")
         root = self.catalog.properties.get("root", "")
-        if self.catalog.impl != "dir" or not root or "://" in root or os.name != "posix":
+        if self.catalog.impl != "dir" or not root or os.name != "posix":
             raise ValueError("Incremental refresh currently requires a local Lance directory catalog on POSIX")
         # Use only the UUID from the definition, never a user-supplied filesystem path.
-        directory = Path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
-        return CheckpointStore(directory.as_uri())
+        directory = _local_path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
+        # Daft strips file:// verbatim when it opens local checkpoint files.
+        return CheckpointStore(f"file://{directory}")
 
     def _incremental_scan(
         self, key: str, generation: str, version: str, previous: tuple[str, str] | None
@@ -249,8 +262,7 @@ class LanceTable(Table):
 
         # Two Lance appends can rebase even with max_retries=0. Keep writers to
         # this local view out of the same checkpoint store until publication.
-        ds = self._dataset()
-        directory = os.open(ds.uri, os.O_RDONLY | os.O_DIRECTORY)
+        directory = os.open(_local_path(self._dataset().uri), os.O_RDONLY | os.O_DIRECTORY)
         try:
             try:
                 fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
