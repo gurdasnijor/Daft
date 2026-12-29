@@ -68,9 +68,9 @@ session.list_materialized_views()
 session.drop_materialized_view("frame_captions")
 ```
 
-## Incremental refresh on local Lance tables
+## Incremental refresh on Lance tables
 
-Use `incremental_key` to process new keys from one append-only source. Both the source and the view must belong to the same local Lance directory catalog. This option requires the native runner on a POSIX filesystem with directory locking and a [connector that supports transaction properties](https://github.com/gurdasnijor/daft-lance/pull/2).
+Use `incremental_key` to process new keys from one append-only source. Both the source and the view must belong to the same Lance directory catalog. Use a local POSIX directory or an S3-compatible root. This option requires the native runner and a [connector that supports transaction properties](https://github.com/gurdasnijor/daft-lance/pull/2).
 
 ```sql
 CREATE MATERIALIZED VIEW labelled WITH (incremental_key = 'id') AS
@@ -87,12 +87,37 @@ The first population and `FULL` collect the result before publication, using a n
 
 Refresh dependencies in order. An upstream scheduling change preserves the rows. Between refreshes, index creation and ordinary compaction preserve the processed keys. A rebuild, update or delete stops downstream incremental refresh, even when followed by compaction. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
 
+### S3-compatible catalogs
+
+Set Daft's [default IO configuration](https://github.com/Eventual-Inc/Daft/blob/865feff8cc479360afa5deed1645cd1338c07e29/daft/context.py#L161-L196) when constructing the catalog. The catalog keeps that configuration for table access and checkpointing. Daft converts it to Lance storage options. Pass only the root for the directory namespace and keep connection settings out of SQL.
+
+```python
+import daft
+from daft.io import IOConfig, S3Config
+
+# Supply the endpoint, region and credentials at runtime.
+io = IOConfig(s3=S3Config(
+    endpoint_url=endpoint, region_name=region, key_id=key_id, access_key=secret_access_key
+))
+with daft.planning_config_ctx(default_io_config=io):
+    catalog = daft.Catalog.from_lance("dir", {"root": "s3://example-bucket/warehouse"}, ["analytics"])
+
+with daft.Session() as session:
+    session.attach_catalog(catalog, alias="store")
+    session.use("store")
+    results = session.refresh_materialized_views()
+```
+
+Existing Lance-only `storage.*` options can diverge from Daft's checkpoint configuration. For incremental views, configure storage through the same `IOConfig` each time the catalog is attached.
+
+**Use one writer per view on object storage.** Serialize manual refreshes, scheduled refreshes and settings changes in the caller. S3 has no file lock. Two concurrent appends can both succeed, producing duplicate output or stale progress. The version checks alone cannot exclude a competing writer. A retry after a completed write uses the stored progress. Keep permission to list, read and write the checkpoint prefix under the catalog root.
+
 ### Recovery and storage
 
 - Keep `.daft-checkpoints/<generation>` at the catalog root with the table. Losing this state can lose the history of processed keys. Old and abandoned generations currently require manual cleanup once no live view or operation references them.
 - Keep every source version from the last recorded source position until the next refresh succeeds. Pruning a required version stops the refresh before any UDF runs. Restore access or deliberately rebuild with `FULL`, which evaluates the whole input.
 - Preserve Lance transaction history between refreshes. Stop and inspect the table if its latest transaction cannot supply progress. External writers, concurrent DDL and table maintenance during a refresh are unsupported.
-- The writer lock coordinates incremental refreshes on a local directory. Remote catalogs and distributed locks are outside this implementation.
+- On local POSIX directories an advisory lock also coordinates refresh and ALTER. All writers must respect the lock.
 - A failed UDF can run again on retry. Checkpointing cannot guarantee exactly-once execution of external services.
 ## Scheduled refresh
 
@@ -181,8 +206,8 @@ A catalog adds support by implementing `Table.properties`, `Table._replace`, `Ta
 
 - No background scheduler. Something must call `refresh_materialized_views`.
 - `OR REPLACE`, a column list, `WITH NO DATA` and unknown options are rejected. `ALTER MATERIALIZED VIEW` changes scheduling settings only. To change the query or key, create a view under a new name.
-- In a Lance catalog, `ALTER MATERIALIZED VIEW` is refused if the view was refreshed while it ran. Run it again. A memory catalog cannot detect that, and the later write wins.
+- A Lance settings update checks the version it read. Keep settings writes separate from refreshes on S3. A memory catalog has no version check.
 - A view that reads another view through a second alias of the same catalog is not recognized as depending on it, so one call may refresh them in either order.
 - The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. Regular Lance refreshes stream. A full rebuild of an incremental view collects its result.
 - `SHOW MATERIALIZED VIEWS` reads the properties of every table it lists.
-- Two refreshes of one Lance view at the same time cannot both commit. One fails with a conflict and the view holds the other's result.
+- Competing full replacements in Lance conflict. Incremental appends on S3 require the single-writer rule above.

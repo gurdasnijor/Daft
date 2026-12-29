@@ -1,7 +1,7 @@
 # Design: materialized views in Daft SQL
 
 [Materialized Views](statements/materialized_view.md) documents the SQL and Python API.
-This design covers manual rebuilds, native incremental refresh on local Lance
+This design covers manual rebuilds, native incremental refresh on local and S3-backed Lance
 directories and externally triggered scheduled refresh.
 
 ## Goal
@@ -190,7 +190,7 @@ AS SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected;
 `incremental_key` identifies inputs to a single map-only query. The planner
 binds the source to the recorded version. Create and FULL collect a baseline
 and seal the keys in a private store under `.daft-checkpoints/<generation>`
-in the local directory catalog. They publish that generation only with a
+under the Lance catalog root. They publish that generation only with a
 successful write. A failed rebuild leaves the old generation usable.
 
 Only append-only sources qualify. The key must uniquely identify an immutable
@@ -407,7 +407,7 @@ Probes on pylance 15.0.0, local disk:
 | --- | --- |
 | What does a metadata-only commit change? | One new version, same fragment, same rows. |
 | A refresh commits between `ALTER` opening the dataset and its commit | The commit fails: "UpdateConfig transaction is incompatible with concurrent transaction Overwrite". The refresh's rows and definition stay. |
-| An append commits in that window | Lance can rebase a metadata commit over an append. Incremental refresh and ALTER therefore share the same local advisory lock and check for changes after taking it. |
+| An append commits in that window | Lance can rebase a metadata commit over an append. Incremental refresh and ALTER share an advisory lock on local filesystems. S3 requires one writer per view. |
 
 The memory catalog has no versions, so `ALTER` racing a refresh in another
 thread is not detected there.
@@ -438,10 +438,10 @@ GPU UDFs in a view stay unverified until they are run there.
 
 ## Operational limits
 
-Use one local directory catalog with POSIX directory locking for incremental
-views. Keep the checkpoint root and transaction history. Clean up abandoned
+Use one Lance directory catalog. Local POSIX writers share an advisory
+lock. On S3-compatible storage, serialize every writer to a view externally. Keep the checkpoint root and transaction history. Clean up abandoned
 generations only after confirming no readers or writers reference them.
-Distributed coordination and object-store incremental targets remain unverified.
+Concurrent object-store writers are unsupported.
 The [SQL and UDF fixes](https://github.com/gurdasnijor/Daft/pull/5) and
 [connector fixes](https://github.com/gurdasnijor/daft-lance/pull/2) are
 required for the combined implementation.
