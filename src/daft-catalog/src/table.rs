@@ -67,6 +67,32 @@ pub trait Table: Sync + Send + std::fmt::Debug {
         Ok(None)
     }
 
+    /// Plan the pinned source of an incremental view and identify the snapshot.
+    fn incremental_scan(
+        &self,
+        _key: &str,
+        _generation: &str,
+        _version: &str,
+        _previous: Option<(&str, &str)>,
+    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+        Err(CatalogError::unsupported(
+            "Table does not support incremental scans",
+        ))
+    }
+
+    /// Publish a refresh against the definition that was used to plan it.
+    fn publish_incremental(
+        &self,
+        _plan: LogicalPlanBuilder,
+        _previous: &str,
+        _next: &str,
+        _full: bool,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::unsupported(
+            "Table does not support incremental refresh",
+        ))
+    }
+
     /// Replace the rows and the properties in one commit.
     fn replace(
         &self,
@@ -121,6 +147,32 @@ pub trait Table: Sync + Send {
     /// The version of the table's contents, for tables that have one.
     fn version(&self) -> CatalogResult<Option<String>> {
         Ok(None)
+    }
+
+    /// Plan the pinned source of an incremental view and identify the snapshot.
+    fn incremental_scan(
+        &self,
+        _key: &str,
+        _generation: &str,
+        _version: &str,
+        _previous: Option<(&str, &str)>,
+    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+        Err(CatalogError::unsupported(
+            "Table does not support incremental scans",
+        ))
+    }
+
+    /// Publish a refresh against the definition that was used to plan it.
+    fn publish_incremental(
+        &self,
+        _plan: LogicalPlanBuilder,
+        _previous: &str,
+        _next: &str,
+        _full: bool,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::unsupported(
+            "Table does not support incremental refresh",
+        ))
     }
 
     /// Replace the rows and the properties in one commit.

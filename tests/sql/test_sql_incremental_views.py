@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import daft
+
+lance = pytest.importorskip("lance")
+pytest.importorskip("daft_lance")
+from daft_lance import lance_data_sink
+
+from tests.conftest import get_tests_daft_runner_name
+
+pytestmark = [
+    pytest.mark.skipif(get_tests_daft_runner_name() != "native", reason="Native runner only"),
+    pytest.mark.skipif(not hasattr(lance_data_sink, "DAFT_CHECKPOINT_IDS"), reason="Requires transaction progress"),
+]
+
+CALLS: list[int] = []
+
+
+@daft.func
+def track_id(i: int) -> int:
+    CALLS.append(i)
+    if i == 999:
+        raise ValueError("failed while evaluating row")
+    return i
+
+
+@pytest.fixture
+def session(tmp_path):
+    CALLS.clear()
+    with daft.Session() as s:
+        s.attach_catalog(daft.Catalog.from_lance("dir", {"root": str(tmp_path)}), alias="home")
+        s.attach_function(track_id)
+        s.sql("CREATE TABLE src AS SELECT 1 AS id UNION ALL SELECT 2 AS id")
+        yield s
+
+
+def definition(s, name="a"):
+    return json.loads(s.get_table(name).properties()["daft.mv.definition"])
+
+
+def create(s, name="a", src="src"):
+    s.sql(
+        f"CREATE MATERIALIZED VIEW {name} WITH (incremental_key = 'id') AS SELECT track_id(id) AS id FROM {src} WHERE id > 0"
+    )
+
+
+def test_stacked_views(session):
+    s = session
+    create(s)
+    create(s, "b", "a")
+    assert sorted(CALLS) == [1, 1, 2, 2]
+    original = definition(s)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
+    assert CALLS == [3, 3]
+    assert definition(s)["generation"] == original["generation"]
+    assert definition(s)["sources"] == {"home.src": "2"}
+    assert s.sql("SELECT id FROM b ORDER BY id").to_pydict()["id"] == [1, 2, 3]
+    s.sql("REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
+    assert CALLS == [3, 3]
+    assert s.get_table("a").version() == "2"
+    s.sql("INSERT INTO src SELECT -1 AS id; REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
+    assert CALLS == [3, 3]
+    assert definition(s)["sources"] == {"home.src": "3"}
+    assert definition(s, "b")["sources"] == {"home.a": "3"}
+    s.sql("INSERT INTO src SELECT 4 AS id; REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
+    assert CALLS == [3, 3, 4, 4]
+    assert s.sql("SELECT id FROM b ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
+
+
+def test_rebuild_starts_fresh_generation(session):
+    s = session
+    create(s)
+    create(s, "b", "a")
+    before = definition(s)
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert definition(s)["generation"] != before["generation"]
+    CALLS.clear()
+    with pytest.raises(Exception, match="FULL"):
+        s.sql("REFRESH MATERIALIZED VIEW b")
+    assert CALLS == []
+    s.sql("REFRESH MATERIALIZED VIEW b FULL")
+    assert sorted(CALLS) == [1, 2]
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
+    assert CALLS == [3, 3]
+
+
+def test_refresh_failure_keeps_rows_and_progress(session):
+    s = session
+    create(s)
+    before = definition(s)
+    s.sql("INSERT INTO src SELECT 999 AS id")
+    for _ in range(2):
+        with pytest.raises(Exception, match="failed while evaluating row"):
+            s.sql("REFRESH MATERIALIZED VIEW a")
+        assert definition(s) == before
+        assert s.get_table("a").version() == "1"
+    assert CALLS.count(999) == 2
+
+
+def test_source_delete_stops_before_udf(session):
+    s = session
+    create(s)
+    CALLS.clear()
+    s.get_table("src")._dataset().delete("id = 1")
+    with pytest.raises(Exception, match="FULL"):
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert CALLS == [2]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id FROM src LIMIT 1",
+        "SELECT id, count(*) FROM src GROUP BY id",
+        "SELECT a.id FROM src a JOIN src b ON a.id=b.id",
+    ],
+)
+def test_unsafe_queries_do_not_create_view(session, query):
+    with pytest.raises(Exception, match="map-only|one catalog source"):
+        session.sql(f"CREATE MATERIALIZED VIEW a WITH (incremental_key='id') AS {query}")
+    assert not session.has_table("a")
+
+
+def test_empty_baseline_and_missing_checkpoints(session, tmp_path):
+    s = session
+    s.sql("CREATE TABLE blank (id BIGINT)")
+    create(s, src="blank")
+    s.sql("INSERT INTO blank SELECT 12 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [12]
+    generation = definition(s)["generation"]
+    folder = tmp_path / ".daft-checkpoints" / generation
+    folder.rename(tmp_path / "moved")
+    s.sql("INSERT INTO blank SELECT 13 AS id")
+    with pytest.raises(Exception, match="FULL"):
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [12]
+
+
+def test_incremental_source_recreated_under_same_name(session):
+    s = session
+    create(s)
+    create(s, "b", "a")
+    s.sql("DROP MATERIALIZED VIEW a")
+    create(s)
+    CALLS.clear()
+    with pytest.raises(Exception, match="FULL"):
+        s.sql("REFRESH MATERIALIZED VIEW b")
+    assert CALLS == []
+
+
+def test_duplicate_key_in_a_later_append_is_not_evaluated(session):
+    create(session)
+    CALLS.clear()
+    session.sql("INSERT INTO src SELECT 1 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+    assert definition(session)["sources"] == {"home.src": "2"}
+    assert session.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2]}
+
+
+def test_unknown_key_fails_before_evaluation(session):
+    with pytest.raises(Exception, match="incremental_key"):
+        session.sql(
+            "CREATE MATERIALIZED VIEW a WITH (incremental_key = 'missing') AS SELECT track_id(id) AS id FROM src"
+        )
+    assert CALLS == []
+    assert not session.has_table("a")
+
+
+def test_competing_refresh_is_rejected_before_udf(session):
+    import fcntl
+    import os
+
+    s = session
+    create(s)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    directory = os.open(s.get_table("a")._dataset().uri, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        with pytest.raises(Exception, match="Concurrent refresh"):
+            s.sql("REFRESH MATERIALIZED VIEW a")
+        assert CALLS == []
+        assert s.get_table("a").version() == "1"
+    finally:
+        os.close(directory)
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+
+
+def test_failed_full_refresh_keeps_previous_generation(session):
+    s = session
+    create(s)
+    old = definition(s)
+    s.sql("INSERT INTO src SELECT 999 AS id")
+    with pytest.raises(Exception, match="failed while evaluating row"):
+        s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert definition(s) == old
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2]

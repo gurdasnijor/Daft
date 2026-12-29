@@ -2,12 +2,13 @@
 //!
 //! The definition is one JSON value kept with the table, under the property
 //! [`MATERIALIZED_VIEW_DEFINITION`]. Rows change only through a refresh, which
-//! replaces them and the definition in one commit.
+//! publishes the result and its new definition in one commit.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use daft_catalog::{Identifier, MATERIALIZED_VIEW_DEFINITION, TableRef, error::CatalogError};
 use daft_core::prelude::Schema;
+use daft_logical_plan::{LogicalPlan, LogicalPlanRef};
 use daft_session::{Session, TableLocation};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,9 @@ use crate::{
     statement::{CreateMaterializedView, MaterializedViewQuery},
 };
 
-/// The newest definition format this build reads and the one it writes.
+/// Old readers must refuse incremental definitions instead of rebuilding them.
 const FORMAT: u64 = 1;
+const INCREMENTAL_FORMAT: u64 = 2;
 
 /// What a materialized view stores about itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,19 +36,25 @@ pub(crate) struct Definition {
     pub namespace: Vec<String>,
     pub auto_refresh_enabled: bool,
     pub auto_refresh_interval_seconds: Option<u64>,
-    /// When the rows were last replaced, in UTC.
+    /// When the view last advanced, in UTC.
     pub refreshed_at: String,
     /// Each catalog table the query read, with its version at the last refresh.
     pub sources: BTreeMap<String, Option<String>>,
     /// Changes whenever the rows are replaced: on create and on every rebuild.
     /// A reader that follows the view's changes must start over when it changes.
     pub generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_snapshot: Option<String>,
 }
 
 impl Definition {
     fn new(sess: &Session, query: &MaterializedViewQuery) -> SQLPlannerResult<Self> {
         Ok(Self {
             format: FORMAT,
+            incremental_key: None,
+            source_snapshot: None,
             query: query.text.clone(),
             catalog: sess.current_catalog_alias(),
             namespace: sess.current_namespace()?.unwrap_or_default(),
@@ -88,15 +96,20 @@ impl Definition {
         let value: serde_json::Value =
             serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
         match value.get("format").and_then(serde_json::Value::as_u64) {
-            Some(format) if format <= FORMAT => {}
+            Some(FORMAT | INCREMENTAL_FORMAT) => {}
             Some(format) => invalid_operation_err!(
-                "Materialized view {name} uses definition format {format}; this version of Daft reads up to {FORMAT}"
+                "Materialized view {name} uses definition format {format}; this version of Daft reads up to {INCREMENTAL_FORMAT}"
             ),
             None => return Err(invalid("it has no format number".to_string())),
         }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|e| invalid(e.to_string()))
+        let definition: Self = serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
+        let incremental = definition.format == INCREMENTAL_FORMAT;
+        if incremental != definition.incremental_key.is_some()
+            || incremental != definition.source_snapshot.is_some()
+        {
+            return Err(invalid("inconsistent incremental view definition".into()));
+        }
+        Ok(Some(definition))
     }
 }
 
@@ -144,22 +157,28 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
         }
         return Err(CatalogError::obj_already_exists("Table", name).into());
     }
-    let definition = Definition::new(sess, &statement.query)?;
+    let mut query = statement.query;
+    let mut definition = Definition::new(sess, &query)?;
+    if let Some(key) = statement.incremental_key {
+        definition.format = INCREMENTAL_FORMAT;
+        definition.incremental_key = Some(key);
+        bind_incremental_source(&catalog, &mut query, &mut definition, None)?;
+    }
     let properties = IndexMap::from([(
         MATERIALIZED_VIEW_DEFINITION.to_string(),
         definition.to_json(),
     )]);
     // The catalog evaluates the query before it publishes the table.
-    catalog.create_table_as(&ident, statement.query.plan.into(), properties)?;
+    catalog.create_table_as(&ident, query.plan.into(), properties)?;
     Ok(())
 }
 
 /// REFRESH MATERIALIZED VIEW <name> [FULL]
-///
-/// Every refresh rebuilds the view, so FULL changes nothing yet.
-pub(crate) fn refresh(sess: &Session, name: &Identifier, _full: bool) -> SQLPlannerResult<()> {
+pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlannerResult<()> {
     let Found {
-        table, definition, ..
+        table,
+        definition,
+        location,
     } = find(sess, name)?;
 
     // Plan under the catalog and namespace that were current at creation, so
@@ -177,10 +196,32 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, _full: bool) -> SQLPlan
         Some(Identifier::try_new(definition.namespace.iter())?)
     };
     scope.set_namespace(namespace.as_ref())?;
-    let query = SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query)?;
+    let mut query = SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query)?;
 
     check_schema(name, table.schema()?.as_ref(), query.plan.schema().as_ref())?;
 
+    if definition.incremental_key.is_some() {
+        let mut next = definition.rebuilt(&query);
+        if !full {
+            next.generation.clone_from(&definition.generation);
+        }
+        bind_incremental_source(
+            &location.catalog,
+            &mut query,
+            &mut next,
+            (!full).then_some(&definition),
+        )?;
+        if !full && next.sources == definition.sources {
+            return Ok(());
+        }
+        table.publish_incremental(
+            query.plan.into(),
+            &definition.to_json(),
+            &next.to_json(),
+            full,
+        )?;
+        return Ok(());
+    }
     // Keep whatever else the table stores, and replace the definition with the rows.
     let mut properties = table.properties()?;
     properties.insert(
@@ -188,6 +229,76 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, _full: bool) -> SQLPlan
         definition.rebuilt(&query).to_json(),
     );
     table.replace(query.plan.into(), properties)?;
+    Ok(())
+}
+
+/// Only unary row transformations can run on a subset of the source.
+fn with_scan(plan: &LogicalPlan, scan: &LogicalPlanRef) -> SQLPlannerResult<LogicalPlanRef> {
+    match plan {
+        LogicalPlan::Source(_) => {
+            if plan.schema() != scan.schema() {
+                invalid_operation_err!("Incremental source schema changed while planning");
+            }
+            Ok(scan.clone())
+        }
+        LogicalPlan::Project(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::UDFProject(_)
+        | LogicalPlan::Explode(_)
+        | LogicalPlan::Unpivot(_)
+        | LogicalPlan::IntoBatches(_) => {
+            let input = with_scan(plan.children()[0], scan)?;
+            Ok(Arc::new(plan.with_new_children(&[input])))
+        }
+        _ => invalid_operation_err!(
+            "Incremental MATERIALIZED VIEW requires a map-only query, found {}",
+            plan.name()
+        ),
+    }
+}
+
+fn bind_incremental_source(
+    catalog: &daft_catalog::CatalogRef,
+    query: &mut MaterializedViewQuery,
+    next: &mut Definition,
+    previous: Option<&Definition>,
+) -> SQLPlannerResult<()> {
+    let [source] = query.locations.as_slice() else {
+        invalid_operation_err!("Incremental MATERIALIZED VIEW requires one catalog source");
+    };
+    if !Arc::ptr_eq(catalog, &source.catalog) {
+        invalid_operation_err!("Incremental source and view must share a catalog");
+    }
+    let name = source.qualified_name();
+    let version = query
+        .sources
+        .get(&name)
+        .and_then(Option::as_deref)
+        .ok_or_else(|| {
+            PlannerError::invalid_operation("Incremental refresh needs a versioned source")
+        })?;
+    let prior = if let Some(old) = previous {
+        let Some(Some(start)) = old.sources.get(&name) else {
+            invalid_operation_err!(
+                "Incremental source changed. Use REFRESH MATERIALIZED VIEW ... FULL"
+            );
+        };
+        Some((
+            start.as_str(),
+            old.source_snapshot.as_deref().unwrap_or_default(),
+        ))
+    } else {
+        None
+    };
+    let key = next
+        .incremental_key
+        .as_deref()
+        .expect("incremental key checked by caller");
+    let table = source.catalog.get_table(&source.ident)?;
+    let (scan, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
+    next.source_snapshot = Some(snapshot);
+    query.plan = with_scan(&query.plan, &scan.build())?;
     Ok(())
 }
 

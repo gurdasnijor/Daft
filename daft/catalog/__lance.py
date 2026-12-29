@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 import lance
 import lance_namespace as ln
@@ -16,6 +20,7 @@ MATERIALIZED_VIEW_DEFINITION = "daft.mv.definition"
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from daft.checkpoint import CheckpointStore
     from daft.dataframe import DataFrame
     from daft.io.partitioning import PartitionField
 
@@ -128,9 +133,137 @@ class LanceTable(Table):
         return Schema.from_pyarrow_schema(self._dataset().schema)
 
     def properties(self) -> dict[str, str]:
-        """Returns the table's properties, which Lance keeps as schema metadata."""
-        metadata = self._dataset().schema.metadata or {}
-        return {key.decode(): value.decode() for key, value in metadata.items()}
+        """A rebuild carries properties in the schema, an append in its transaction."""
+        ds = self._dataset()
+        result = {k.decode(): v.decode() for k, v in (ds.schema.metadata or {}).items()}
+        stored = result.get(MATERIALIZED_VIEW_DEFINITION)
+        header = json.loads(stored) if stored is not None else {}
+        if header.get("incremental_key") is not None:
+            tx = ds.read_transaction(ds.version)
+            if tx is None:
+                raise ValueError("Missing view transaction, cannot determine refresh progress")
+            if not isinstance(tx.operation, lance.LanceOperation.Overwrite):
+                definition = (tx.transaction_properties or {}).get(MATERIALIZED_VIEW_DEFINITION)
+                if not definition or json.loads(definition)["generation"] != header["generation"]:
+                    raise ValueError("View changed outside incremental refresh, cannot determine progress")
+                result[MATERIALIZED_VIEW_DEFINITION] = definition
+        return result
+
+    def _checkpoint_store(self, generation: str) -> CheckpointStore:
+        from daft_lance import lance_data_sink
+
+        from daft import CheckpointStore, runners
+
+        if not hasattr(lance_data_sink, "DAFT_CHECKPOINT_IDS"):
+            raise ValueError("Incremental views require daft-lance with checkpoint transaction properties")
+        if runners.get_or_infer_runner_type() != "native":
+            raise ValueError("Incremental materialized views require the native runner")
+        root = self.catalog.properties.get("root", "")
+        if self.catalog.impl != "dir" or not root or "://" in root or os.name != "posix":
+            raise ValueError("Incremental refresh currently requires a local Lance directory catalog on POSIX")
+        # Use only the UUID from the definition, never a user-supplied filesystem path.
+        directory = Path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
+        return CheckpointStore(directory.as_uri())
+
+    def _incremental_scan(
+        self, key: str, generation: str, version: str, previous: tuple[str, str] | None
+    ) -> tuple[DataFrame, str]:
+        """Pin both the source and its checkpoint store before evaluating a view."""
+        from daft import CheckpointConfig
+
+        store = self._checkpoint_store(generation)
+        end = int(version)
+        ds = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id, version=end)
+        if key not in ds.schema.names:
+            raise ValueError(f"Unknown incremental_key {key!r} on {self.name}")
+        current = ds.read_transaction(end)
+        if current is None:
+            raise ValueError("Incremental refresh requires source transaction history")
+        checkpoint = CheckpointConfig(store, on=key)
+        if previous is not None:
+            start, token = int(previous[0]), previous[1]
+            error = "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL"
+            if start > end:
+                raise ValueError(error)
+            old = ds.read_transaction(start)
+            if old is None or old.uuid != token:
+                raise ValueError(error)
+            # Net changes can hide a delete or report a rebuild as inserts.
+            for v in range(start + 1, end + 1):
+                tx = current if v == end else ds.read_transaction(v)
+                if tx is None or not isinstance(tx.operation, lance.LanceOperation.Append):
+                    raise ValueError(error)
+            if not store.list_checkpoints():
+                # A source with no fragments never reaches the staging operator.
+                baseline = lance.dataset(namespace_client=self.catalog.client, table_id=self.table_id, version=start)
+                if baseline.count_rows():
+                    raise ValueError("Missing view checkpoints. Use REFRESH MATERIALIZED VIEW ... FULL")
+            if start < end and ds.has_stable_row_ids:
+                from daft_lance import read_lance_changes
+
+                from daft import DataFrame
+                from daft.io._checkpoint import attach_checkpoint
+
+                changes = read_lance_changes(
+                    table_id=self.table_id,
+                    namespace_impl=self.catalog.impl,
+                    namespace_properties=self.catalog.properties,
+                    begin_version=start,
+                    end_version=end,
+                )
+                frame = DataFrame(attach_checkpoint(changes._builder, checkpoint))
+                return frame.select(*ds.schema.names), current.uuid
+        return self.read(version=end, checkpoint=checkpoint), current.uuid
+
+    def _publish_incremental(self, df: DataFrame, previous: str, next_definition: str, full: bool) -> None:
+        """Serialize native writers before evaluating the shared generation's plan."""
+        from daft import IdempotentCommit
+
+        definition = json.loads(next_definition)
+        generation = definition["generation"]
+        store = self._checkpoint_store(generation)
+        import fcntl
+
+        # Two Lance appends can rebase even with max_retries=0. Keep writers to
+        # this local view out of the same checkpoint store until publication.
+        ds = self._dataset()
+        directory = os.open(ds.uri, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("Concurrent refresh in progress. Replan the refresh") from exc
+            properties = self.properties()
+            if json.loads(properties[MATERIALIZED_VIEW_DEFINITION]) != json.loads(previous):
+                raise ValueError("Concurrent refresh changed the view. Replan the refresh")
+            properties[MATERIALIZED_VIEW_DEFINITION] = next_definition
+            if full:
+                # Seal the new generation privately. A failed replacement never
+                # exposes its key store to readers of the previous generation.
+                self._replace(df.collect(), properties)
+                return
+
+            from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS
+
+            ds = self._dataset()
+            tx = ds.read_transaction(ds.version)
+            # A previous driver may have exited after publication but before
+            # marking its files committed. Never adopt them into a later range.
+            ids = (tx.transaction_properties or {}).get(DAFT_CHECKPOINT_IDS)
+            if ids:
+                store.mark_committed(json.loads(ids))
+            commit_key = f"{generation}/{definition['source_snapshot']}"
+            write_lance(
+                df,
+                mode="append",
+                table_id=self.table_id,
+                namespace_impl=self.catalog.impl,
+                namespace_properties=self.catalog.properties,
+                checkpoint=IdempotentCommit(store, commit_key),
+                transaction_properties={MATERIALIZED_VIEW_DEFINITION: next_definition},
+            )
+        finally:
+            os.close(directory)
 
     def version(self) -> str | None:
         return str(self._dataset().version)

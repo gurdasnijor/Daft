@@ -7,7 +7,7 @@ Use one to keep the output of an expensive query, such as a model called through
 ## Syntax
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (incremental_key = '<column>')] AS <query>
 
 REFRESH MATERIALIZED VIEW <name> [FULL]
 
@@ -65,9 +65,35 @@ session.list_materialized_views()
 session.drop_materialized_view("frame_captions")
 ```
 
+## Incremental refresh on local Lance tables
+
+Use `incremental_key` to process new keys from one append-only source. Both the source and the view must belong to the same local Lance directory catalog. This option requires the native runner on a POSIX filesystem with directory locking and a [connector that supports transaction properties](https://github.com/gurdasnijor/daft-lance/pull/2).
+
+```sql
+CREATE MATERIALIZED VIEW labelled WITH (incremental_key = 'id') AS
+    SELECT id, upper(label) AS label FROM events WHERE selected;
+REFRESH MATERIALIZED VIEW labelled;
+REFRESH MATERIALIZED VIEW labelled FULL;
+```
+
+Choose a stable, unique source key. Every input key counts as processed even when the filter drops its row. A repeated key in a later batch is skipped. Repeated keys within one batch can both be evaluated. Changing the UDF implementation or filter inputs may require an explicit rebuild.
+
+Daft pins the source version and records its transaction identity. On tables with stable row IDs it reads only the new version range. Otherwise it scans the pinned snapshot. Both paths filter previously processed keys in memory before evaluating the query. An unchanged source skips the write. When the source advances but the filter yields no rows, Daft commits the new source position with no new data fragments.
+
+The first population and `FULL` collect the result before publication, using a new generation of keys. An incremental append keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone describes the last rebuild.
+
+Refresh dependencies in order. A downstream incremental view refuses an upstream rebuild, an update, a delete or any other non-append transaction. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
+
+### Recovery and storage
+
+- Keep `.daft-checkpoints/<generation>` at the catalog root with the table. Losing this state can lose the history of processed keys. Old and abandoned generations currently require manual cleanup once no live view or operation references them.
+- Preserve Lance transaction history between refreshes. Stop and inspect the table if its latest transaction cannot supply progress. External writers, concurrent DDL and table maintenance during a refresh are unsupported.
+- The writer lock coordinates incremental refreshes on a local directory. Remote catalogs and distributed locks are outside this implementation.
+- A failed UDF can run again on retry. Checkpointing cannot guarantee exactly-once execution of external services.
+
 ## Behavior
 
-**A refresh runs the whole query again** and replaces every row of the view. A query that calls a model calls it for every source row on each refresh. `FULL` is accepted and means the same thing.
+**A regular refresh runs the whole query again** and replaces every row of the view. A query that calls a model calls it for every source row on each rebuild.
 
 **A failed refresh changes nothing.** If the query fails, the view keeps the rows and definition it had. In Lance, the rows and the definition are replaced in one commit, so a reader sees the old result or the new one.
 
@@ -79,23 +105,22 @@ session.drop_materialized_view("frame_captions")
 
 **The columns are fixed.** If the query would now produce different columns or types, for example because a source table changed, the refresh fails and names the columns. Create a view under a new name to change them.
 
-**Each rebuild is a new generation.** The definition holds a `generation` id that changes on create and on every refresh. It also records `refreshed_at` and the version each source table had when it was read, for catalogs that have versions.
+**Each rebuild is a new generation.** The definition holds a `generation` id that changes on create and on every rebuild. It also records `refreshed_at` and the version each source table had when it was read, for catalogs that have versions.
 
 ## Catalog support
 
 | Catalog | Supported | Notes |
 | ------- | --------- | ----- |
 | Memory (`Catalog.from_pydict`) | Yes | Lives as long as the catalog object. |
-| Lance (`Catalog.from_lance`) | Yes | The definition is stored in the dataset's schema metadata. LanceDB sees a plain table. |
+| Lance (`Catalog.from_lance`) | Yes | Rebuilds store the definition in schema metadata. Incremental appends store it in transaction properties. LanceDB sees a plain table. |
 | Others | No | `CREATE MATERIALIZED VIEW` fails, because the catalog cannot store the definition. |
 
 A catalog adds support by implementing `Table.properties`, `Table._replace` and the `properties` argument of `Catalog._create_table_as`.
 
 ## Limitations
 
-- No incremental refresh. Every refresh is a full rebuild.
 - No scheduled refresh. Run `REFRESH MATERIALIZED VIEW` from your own scheduler.
-- `OR REPLACE`, `WITH (...)` options, a column list, `WITH NO DATA` and `ALTER MATERIALIZED VIEW` are rejected.
-- The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. A refresh in Lance streams.
+- `OR REPLACE`, unknown `WITH (...)` options, a column list, `WITH NO DATA` and `ALTER MATERIALIZED VIEW` are rejected.
+- The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. Regular Lance refreshes stream. A full rebuild of an incremental view collects its result.
 - `SHOW MATERIALIZED VIEWS` reads the properties of every table it lists.
 - Two refreshes of one Lance view at the same time cannot both commit. One fails with a conflict and the view holds the other's result.
