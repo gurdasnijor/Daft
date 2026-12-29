@@ -85,11 +85,12 @@ Daft pins the source version and records its transaction identity. On tables wit
 
 The first population and `FULL` collect the result before publication, using a new generation of keys. An incremental append keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest append.
 
-Refresh dependencies in order. An upstream scheduling change preserves the rows. A rebuild, update or delete stops downstream incremental refresh. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
+Refresh dependencies in order. An upstream scheduling change preserves the rows. Between refreshes, index creation and ordinary compaction preserve the processed keys. A rebuild, update or delete stops downstream incremental refresh, even when followed by compaction. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
 
 ### Recovery and storage
 
 - Keep `.daft-checkpoints/<generation>` at the catalog root with the table. Losing this state can lose the history of processed keys. Old and abandoned generations currently require manual cleanup once no live view or operation references them.
+- Keep every source version from the last recorded source position until the next refresh succeeds. Pruning a required version stops the refresh before any UDF runs. Restore access or deliberately rebuild with `FULL`, which evaluates the whole input.
 - Preserve Lance transaction history between refreshes. Stop and inspect the table if its latest transaction cannot supply progress. External writers, concurrent DDL and table maintenance during a refresh are unsupported.
 - The writer lock coordinates incremental refreshes on a local directory. Remote catalogs and distributed locks are outside this implementation.
 - A failed UDF can run again on retry. Checkpointing cannot guarantee exactly-once execution of external services.
