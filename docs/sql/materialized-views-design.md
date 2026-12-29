@@ -29,8 +29,10 @@ DROP MATERIALIZED VIEW frames_captioned;
 
 ## Out of scope
 
-- Incremental refresh of aggregates, windows, updated rows and deleted rows.
-  Those views rebuild in full. See [Beyond map-only plans](#beyond-map-only-plans).
+- Incremental refresh of joins, aggregates, windows, updated rows and deleted
+  rows. Those views rebuild in full. See
+  [Views that are not map-only](#views-that-are-not-map-only).
+- The Ray runner. The target is the native runner.
 - A scheduler process. Daft is a library; see [Auto refresh](#auto-refresh).
 - Changing a definition in place. Create a view under a new name and move
   readers, as LanceDB advises.
@@ -127,8 +129,10 @@ reserved name.
 3. Read each source's version, then run the query and create the table through
    `create_table_as` with the definition attached.
 
-Versions are read before the scan. A source write that lands during the scan
-then causes one extra refresh later, never a missed one.
+A source that can be read at a version is read at the recorded one, as LanceDB
+does. `read_lance` takes `version=`. For other sources the version is read
+before the scan, so a write that lands during the scan causes one extra refresh
+later, never a missed one.
 
 ## Refresh
 
@@ -146,8 +150,9 @@ The refreshing session must have the same catalog aliases and functions
 attached as the creating one. A missing one fails planning with the usual "not
 found" error. Functions are not stored; only their names are.
 
-Two refreshes of one view at the same time each commit a full result. The
-second commit wins. This is not yet probed; see [Open questions](#open-questions).
+Two rebuilds of one view at the same time each commit a full result with its
+own definition, so either outcome is consistent. Which one Lance keeps is not
+yet probed; see [Open questions](#open-questions).
 
 ## Incremental refresh
 
@@ -183,8 +188,8 @@ that does not qualify is rejected with the reason, not silently rebuilt:
 
 | Limit | Consequence |
 | --- | --- |
-| Ray runner only today. The native runner rejects `checkpoint=`. | Lifted in this work; see [Native runner](#native-runner). |
-| Map-only plans: project, filter, explode, UDF. Aggregate, sort, distinct, join, window, limit and sample are rejected. | See [Beyond map-only plans](#beyond-map-only-plans). |
+| The native runner rejects `checkpoint=` today. | Lifted first; see [Native runner](#native-runner). |
+| Map-only plans: project, filter, explode, UDF. Aggregate, sort, distinct, join, window, limit and sample are rejected. | `incremental_key` on any other query is an error at `CREATE`. See [Views that are not map-only](#views-that-are-not-map-only). |
 | One source table, with a key column. | The definition reads exactly one table. |
 | Keys are recorded before the `WHERE` clause runs. | A row filtered out once is never revisited. Accepted: write the view without a predicate on a column that changes, and filter in a view above it or at read time. |
 | First write wins. It is not an upsert. | A source row that changes keeps its old result. A deleted source row stays in the view. |
@@ -206,10 +211,13 @@ a view.
 
 ### Native runner
 
-The gate is ours to remove. Most of the mechanism already runs in the local
-engine, because Ray workers execute it: the operator that stages keys, the
-node that seals them per input, and the sink integration all live in
-`daft-local-execution`. Two things are Ray-only:
+Checkpoints run only on the Ray runner today. Incremental refresh needs them on
+the native runner, so step 2 starts here.
+
+Most of the mechanism already runs in the local engine, because Ray workers
+execute it: the operator that stages keys, the node that seals them per input,
+and the sink integration all live in `daft-local-execution`. Two things are
+missing:
 
 - `daft.io._checkpoint.attach_checkpoint` raises on the native runner.
 - The key filter is an anti-join strategy backed by Ray actors.
@@ -217,60 +225,41 @@ node that seals them per input, and the sink integration all live in
 
 On the native runner the key filter becomes an ordinary hash anti-join with
 null-equals-null matching, against the stored keys. The size is small to
-medium. The risk is in the commit path, which has only ever run under Ray, so
-the estimate holds only once a native refresh has appended and sealed for
-real.
+medium. The risk is in the commit path, which has never run natively, so the
+estimate holds only once a native refresh has appended and sealed for real.
 
-### Beyond map-only plans
+### Views that are not map-only
 
-Checkpoints track which source rows were read. That gives a correct result
-only when each output row comes from one source row. For other operators
-"process the new rows and append" is the wrong answer, so each needs its own
-refresh plan. Estimates come from reading the code, not from trying it.
+They rebuild in full. A view has one of two refresh modes:
 
-The local engine (`daft-local-execution`) already supplies much of what those
-plans need:
+| Mode | When | Refresh |
+| --- | --- | --- |
+| Incremental | `incremental_key` is set, and the query is map-only over one table | Append results for new source rows |
+| Rebuild | Everything else Daft can plan, including joins, `GROUP BY` and windows | Run the whole query and overwrite |
 
-- **Per-input sealing through every operator.** Aggregate, grouped aggregate,
-  sort, top-N, dedup, window and both sides of a join keep their state per
-  input, finish that input when it is flushed, and pass the flush on. The write
-  sink seals a checkpoint per input after staging its output. The map-only
-  rule is one optimizer rule, `rewrite_checkpoint_source.rs`. It exists for the
-  distributed case, where a shuffle moves rows between tasks.
-- **A native refresh is a single input.** Keys are therefore sealed once, after
-  the whole result is written. That is the end-of-run sealing the larger
-  operators need, with no change to the checkpoint lifecycle.
-- **The operators themselves.** Hash join, anti join, dedup and grouped
-  aggregate are there to build a refresh plan from.
-- **Mergeable aggregates.** `daft-local-plan/src/agg.rs` splits an aggregation
-  into a partial stage, a merge stage and a final projection. It covers sum,
-  count, min, max, mean, stddev, count distinct and approximate sketches.
+LanceDB's open-source module draws the same line, more tightly. Read at commit
+`6f56438`, `rust/lancedb/src/materialized_view`:
 
-It does not supply state between runs. Operator state lives in memory for one
-input. A refresh has to read the previous result back in as a second input.
-It also has no retraction, so updated and deleted source rows stay out of
-reach. And checkpointed commits are append-only in the Lance sink, which lives
-in the separate daft-lance package.
+- A view reads one table. The accepted shape is `SELECT ... FROM table
+  [, function() | UNNEST()] [WHERE] [GROUP BY] [LIMIT]`. Anything else, joins
+  included, is refused when the definition is parsed.
+- Every refresh is a full rebuild. `RefreshMode` has one variant, `Rebuild`.
+  `GROUP BY` views are "recomputed in full whenever the source changes".
+- A refresh reads the source at one version and replaces every fragment of the
+  view in one commit. A concurrent refresh fails.
+- Where two shapes do not combine, its error tells the user to "group in one
+  view and expand in a view over it".
 
-| Operator | Refresh plan | Native runner | Ray runner |
-| --- | --- | --- | --- |
-| Top-level `ORDER BY` | Drop the sort. A stored table has no order. | Small | Small |
-| Join, other side small enough to broadcast | New rows joined to the whole other table, appended. | Small: relax the rule | Medium |
-| Join between two large tables | The same. | Small to medium | Large: a shuffle breaks per-input sealing |
-| `DISTINCT` | Dedup the new rows, anti-join against the view, append. | Medium | Large |
-| `GROUP BY`, mergeable aggregates | Partial-aggregate the new rows, merge with stored partial state, overwrite. Needs a state table and a checkpointed overwrite commit in the Lance sink. | Large | Very large |
-| `GROUP BY`, other aggregates (median, exact percentiles) | Full rebuild. | Not planned | Not planned |
-| Window functions | Recompute the partitions the new rows touch and replace them. Nothing in the engine splits a window into mergeable parts. | Very large | Very large |
-| `LIMIT`, top-N | Merge new rows with stored rows and overwrite. Needs the checkpointed overwrite commit. | Medium, little use | Medium, little use |
+Joins and server-chosen refresh modes belong to LanceDB Enterprise and are not
+in the repository. The module itself cannot be reused here: it is Rust on
+DataFusion and the Lance crate, sits behind a feature flag that published
+packages leave off, and cannot call a Daft UDF. What this design takes from it
+is the scope and three behaviours: refuse what cannot be maintained, read the
+source at one version, and stack views in place of combining shapes.
 
-The Ray column was not re-examined against `daft-distributed`.
-
-A join is also insert-only on both sides: a row that finds no match is marked
-read and is not retried when its match arrives later.
-
-Stacking views covers most of this without new machinery. Put the model in a
+Stacking is how a join or aggregate gets cheap refreshes. Put the model in a
 map-only incremental view. Put the join or aggregate in a second view that
-rebuilds in full. The full rebuild is cheap because it calls no model:
+rebuilds in full. The rebuild is cheap because it calls no model:
 
 ```sql
 CREATE MATERIALIZED VIEW frame_captions WITH (incremental_key = 'frame_id')
@@ -282,12 +271,22 @@ AS SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id;
 
 It works in the other order too. When the model needs the joined row, the
 lower view is the join, rebuilt in full, and the upper view is incremental
-over it.
+over it. `refresh_materialized_views` refreshes a view after the views it
+reads.
 
-So the first cut supports map-only incremental views and stacking, with views
-refreshed in dependency order. Joins on the native runner are the first
-extension, since they are one rule relaxed. `DISTINCT` follows. Incremental
-`GROUP BY` waits on the checkpointed overwrite commit.
+Incremental refresh for the other operators is not planned. If stacking
+proves too costly for a real workload, the local engine makes some of them
+cheaper than they look. It already seals checkpoints per input through joins,
+aggregates and dedup, a native run is a single input, and
+`daft-local-plan/src/agg.rs` splits aggregations into mergeable stages. Sizes,
+from reading the code:
+
+| Operator | Size on the native runner |
+| --- | --- |
+| Join, new rows against the whole other table | Small: relax one optimizer rule |
+| `DISTINCT` | Medium |
+| `GROUP BY` with mergeable aggregates | Large: a state table and a checkpointed overwrite in daft-lance |
+| Window functions | Very large |
 
 ## Auto refresh
 
@@ -381,9 +380,9 @@ Each step is one pull request against `ray-udf-dispatch`.
 
 ## Verification
 
-Tests use real components: the memory catalog, and a Lance directory namespace
-on local disk read back through PyLance. Each step is checked on the native
-runner and on local Ray. The cases that matter most:
+Tests use real components on the native runner: the memory catalog, and a
+Lance directory namespace on local disk read back through PyLance. The cases
+that matter most:
 
 - a refresh whose UDF fails leaves the rows, definition and version unchanged;
 - a refresh in a session with a different `USE` reads the same sources;
@@ -399,8 +398,8 @@ GPU UDFs in a view stay unverified until they are run there.
 
 1. **Who triggers auto refresh.** The proposal is an external scheduler
    calling one function. Needing it to run with no scheduler changes step 2.
-2. **Native commit path.** Checkpointed appends have only run under Ray.
-   Step 2 starts with a native refresh that appends and seals.
+2. **Native commit path.** Checkpointed appends have never run on the native
+   runner. Step 2 starts with a native refresh that appends and seals.
 3. **Concurrent refreshes.** Whether two Lance overwrites conflict or the
    last one wins needs a probe before step 1 ships.
 4. **Catalog aliases.** A definition written under alias `home` cannot be
@@ -408,8 +407,8 @@ GPU UDFs in a view stay unverified until they are run there.
 
 ## Later
 
-- Broadcast joins in incremental views, then the larger operators in
-  [Beyond map-only plans](#beyond-map-only-plans).
+- Incremental joins, if stacking proves too costly. See
+  [Views that are not map-only](#views-that-are-not-map-only).
 - Incremental refresh that handles updated and deleted source rows.
 - Iceberg, using table properties and snapshot ids.
 - `WITH NO DATA` and `OR REPLACE`.
