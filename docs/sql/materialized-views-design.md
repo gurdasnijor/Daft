@@ -461,7 +461,7 @@ as `ray-udf-dispatch` today.
 
 ## Step 1 as built
 
-[gurdasnijor/Daft#6](https://github.com/gurdasnijor/Daft/pull/6) implements
+[gurdasnijor/Daft#7](https://github.com/gurdasnijor/Daft/pull/7) implements
 manual views. Differences from the sections above:
 
 - Every refresh is a rebuild and starts a new generation. `FULL` parses and
