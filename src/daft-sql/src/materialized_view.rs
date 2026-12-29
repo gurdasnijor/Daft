@@ -4,7 +4,10 @@
 //! [`MATERIALIZED_VIEW_DEFINITION`]. Rows change only through a refresh, which
 //! publishes the result and its new definition in one commit.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use daft_catalog::{Identifier, MATERIALIZED_VIEW_DEFINITION, TableRef, error::CatalogError};
 use daft_core::prelude::Schema;
@@ -17,7 +20,7 @@ use crate::{
     SQLPlanner,
     error::{PlannerError, SQLPlannerResult},
     invalid_operation_err,
-    statement::{CreateMaterializedView, MaterializedViewQuery},
+    statement::{CreateMaterializedView, MaterializedViewQuery, MaterializedViewSettings},
 };
 
 /// Old readers must refuse incremental definitions instead of rebuilding them.
@@ -50,7 +53,11 @@ pub(crate) struct Definition {
 }
 
 impl Definition {
-    fn new(sess: &Session, query: &MaterializedViewQuery) -> SQLPlannerResult<Self> {
+    fn new(
+        sess: &Session,
+        query: &MaterializedViewQuery,
+        settings: &MaterializedViewSettings,
+    ) -> SQLPlannerResult<Self> {
         Ok(Self {
             format: FORMAT,
             incremental_key: None,
@@ -58,8 +65,8 @@ impl Definition {
             query: query.text.clone(),
             catalog: sess.current_catalog_alias(),
             namespace: sess.current_namespace()?.unwrap_or_default(),
-            auto_refresh_enabled: false,
-            auto_refresh_interval_seconds: None,
+            auto_refresh_enabled: settings.auto_refresh_enabled.unwrap_or(false),
+            auto_refresh_interval_seconds: settings.auto_refresh_interval_seconds,
             refreshed_at: now(),
             sources: query.sources.clone(),
             generation: new_generation(),
@@ -146,7 +153,7 @@ fn find(sess: &Session, name: &Identifier) -> SQLPlannerResult<Found> {
     }
 }
 
-/// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>
+/// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (<options>)] AS <query>
 pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPlannerResult<()> {
     let name = &statement.name;
     // Resolve the name by the rules CREATE TABLE uses for it.
@@ -158,8 +165,8 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
         return Err(CatalogError::obj_already_exists("Table", name).into());
     }
     let mut query = statement.query;
-    let mut definition = Definition::new(sess, &query)?;
-    if let Some(key) = statement.incremental_key {
+    let mut definition = Definition::new(sess, &query, &statement.settings)?;
+    if let Some(key) = statement.settings.incremental_key {
         definition.format = INCREMENTAL_FORMAT;
         definition.incremental_key = Some(key);
         bind_incremental_source(&catalog, &mut query, &mut definition, None)?;
@@ -180,23 +187,7 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlann
         definition,
         location,
     } = find(sess, name)?;
-
-    // Plan under the catalog and namespace that were current at creation, so
-    // unqualified names keep their meaning whatever USE is in effect now.
-    let scope = sess.fork();
-    if let Err(e) = scope.set_catalog(definition.catalog.as_deref()) {
-        invalid_operation_err!(
-            "Cannot refresh materialized view {name}: its query was written with current catalog {}, and this session has not attached a catalog under that name ({e})",
-            definition.catalog.as_deref().unwrap_or_default()
-        );
-    }
-    let namespace = if definition.namespace.is_empty() {
-        None
-    } else {
-        Some(Identifier::try_new(definition.namespace.iter())?)
-    };
-    scope.set_namespace(namespace.as_ref())?;
-    let mut query = SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query)?;
+    let mut query = plan_query(sess, name, &definition)?;
 
     check_schema(name, table.schema()?.as_ref(), query.plan.schema().as_ref())?;
 
@@ -229,6 +220,68 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlann
         definition.rebuilt(&query).to_json(),
     );
     table.replace(query.plan.into(), properties)?;
+    Ok(())
+}
+
+/// Plans a view's stored query as a refresh runs it, reading each source's current version.
+fn plan_query(
+    sess: &Session,
+    name: &Identifier,
+    definition: &Definition,
+) -> SQLPlannerResult<MaterializedViewQuery> {
+    // Plan under the catalog and namespace that were current at creation, so
+    // unqualified names keep their meaning whatever USE is in effect now.
+    let scope = sess.fork();
+    if let Err(e) = scope.set_catalog(definition.catalog.as_deref()) {
+        invalid_operation_err!(
+            "Cannot refresh materialized view {name}: its query was written with current catalog {}, and this session has not attached a catalog under that name ({e})",
+            definition.catalog.as_deref().unwrap_or_default()
+        );
+    }
+    let namespace = if definition.namespace.is_empty() {
+        None
+    } else {
+        Some(Identifier::try_new(definition.namespace.iter())?)
+    };
+    scope.set_namespace(namespace.as_ref())?;
+    SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query)
+}
+
+/// ALTER MATERIALIZED VIEW <name> SET <option> = <value>, ...
+///
+/// Changes settings only. The rows, and everything else in the definition, stay as they are.
+pub(crate) fn alter(
+    sess: &Session,
+    name: &Identifier,
+    settings: &MaterializedViewSettings,
+) -> SQLPlannerResult<()> {
+    let Found { table, .. } = find(sess, name)?;
+    // Read the version before the properties: the write is refused if the
+    // table has moved on from it, so a refresh committed in between is kept.
+    let version = table.version()?;
+    let mut properties = table.properties()?;
+    let unreadable = || {
+        PlannerError::invalid_operation(format!(
+            "Materialized view {name} has an unreadable definition"
+        ))
+    };
+    // Edit the stored JSON itself, so fields this build does not know are kept.
+    let mut definition: serde_json::Value = properties
+        .get(MATERIALIZED_VIEW_DEFINITION)
+        .and_then(|json| serde_json::from_str(json).ok())
+        .ok_or_else(unreadable)?;
+    let fields = definition.as_object_mut().ok_or_else(unreadable)?;
+    if let Some(enabled) = settings.auto_refresh_enabled {
+        fields.insert("auto_refresh_enabled".to_string(), enabled.into());
+    }
+    if let Some(seconds) = settings.auto_refresh_interval_seconds {
+        fields.insert("auto_refresh_interval_seconds".to_string(), seconds.into());
+    }
+    properties.insert(
+        MATERIALIZED_VIEW_DEFINITION.to_string(),
+        definition.to_string(),
+    );
+    table.set_properties(properties, version)?;
     Ok(())
 }
 
@@ -300,6 +353,170 @@ fn bind_incremental_source(
     next.source_snapshot = Some(snapshot);
     query.plan = with_scan(&query.plan, &scan.build())?;
     Ok(())
+}
+
+/// What `refresh_all` did with one view.
+pub(crate) enum RefreshOutcome {
+    Refreshed,
+    /// Not refreshed, with the reason.
+    Skipped(String),
+    /// The refresh, or the check before it, failed with this error. The view keeps its rows.
+    Failed(String),
+}
+
+pub(crate) struct RefreshResult {
+    /// The view's alias-qualified name.
+    pub name: String,
+    pub outcome: RefreshOutcome,
+    /// How long the check and the refresh took.
+    pub seconds: f64,
+}
+
+/// Refreshes the materialized views of the current catalog, a view after the views it reads.
+///
+/// With `due_only`, a view is refreshed only if auto refresh is enabled for
+/// it, its interval has passed since its last refresh, and a source has
+/// changed since then. One view's failure does not stop the others.
+pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Vec<RefreshResult>> {
+    let (Some(alias), Some(catalog)) = (sess.current_catalog_alias(), sess.current_catalog()?)
+    else {
+        invalid_operation_err!(
+            "No catalog is currently set. Use 'USE <catalog>' to set a catalog."
+        );
+    };
+
+    let mut results = vec![];
+    let mut pending = IndexMap::new();
+    let mut unavailable = BTreeSet::new();
+    for ident in catalog.list_tables(None)? {
+        let name = ident.qualify([alias.clone()]);
+        let definition = catalog
+            .get_table(&ident)
+            .map_err(PlannerError::from)
+            .and_then(|table| Definition::load(&name, &table));
+        match definition {
+            Ok(Some(definition)) => {
+                pending.insert(name.to_string(), (name, definition.sources));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                unavailable.insert(name.to_string());
+                results.push(RefreshResult {
+                    name: name.to_string(),
+                    outcome: RefreshOutcome::Failed(e.to_string()),
+                    seconds: 0.0,
+                });
+            }
+        }
+    }
+
+    // Sources are qualified with the catalog alias used at creation.
+    // Keep independent views moving even if one dependency cannot be read.
+    while !pending.is_empty() {
+        let ready = pending
+            .values()
+            .position(|(_, sources)| !sources.keys().any(|source| pending.contains_key(source)));
+        let Some((name, (ident, sources))) = ready.and_then(|i| pending.shift_remove_index(i))
+        else {
+            // Dropping and recreating a source under the same name can form a cycle.
+            results.extend(pending.into_keys().map(|name| RefreshResult {
+                name,
+                outcome: RefreshOutcome::Failed(
+                    "Blocked by a materialized view dependency cycle".into(),
+                ),
+                seconds: 0.0,
+            }));
+            break;
+        };
+        let started = std::time::Instant::now();
+        let outcome = if let Some(source) = sources.keys().find(|s| unavailable.contains(*s)) {
+            unavailable.insert(name.clone());
+            RefreshOutcome::Skipped(format!("Dependency {source} failed or was blocked"))
+        } else {
+            match refresh_one(sess, &ident, due_only) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    unavailable.insert(name.clone());
+                    RefreshOutcome::Failed(e.to_string())
+                }
+            }
+        };
+        results.push(RefreshResult {
+            name,
+            outcome,
+            seconds: started.elapsed().as_secs_f64(),
+        });
+    }
+    Ok(results)
+}
+
+fn refresh_one(
+    sess: &Session,
+    name: &Identifier,
+    due_only: bool,
+) -> SQLPlannerResult<RefreshOutcome> {
+    if due_only {
+        // Read the definition now, after the views this one reads were refreshed.
+        let Found { definition, .. } = find(sess, name)?;
+        if let Some(reason) = not_due(sess, name, &definition)? {
+            return Ok(RefreshOutcome::Skipped(reason));
+        }
+    }
+    refresh(sess, name, false)?;
+    Ok(RefreshOutcome::Refreshed)
+}
+
+/// Why a scheduled refresh should leave the view alone now, if it should.
+fn not_due(
+    sess: &Session,
+    name: &Identifier,
+    definition: &Definition,
+) -> SQLPlannerResult<Option<String>> {
+    if !definition.auto_refresh_enabled {
+        return Ok(Some("auto refresh is disabled".to_string()));
+    }
+    let interval = definition.auto_refresh_interval_seconds.unwrap_or(0);
+    let Ok(refreshed_at) = chrono::DateTime::parse_from_rfc3339(&definition.refreshed_at) else {
+        invalid_operation_err!(
+            "Materialized view {name} has an unreadable refresh time: {}",
+            definition.refreshed_at
+        );
+    };
+    let due_at = i64::try_from(interval)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .and_then(|duration| refreshed_at.checked_add_signed(duration))
+        .ok_or_else(|| {
+            PlannerError::invalid_operation("Refresh interval exceeds the supported date range")
+        })?;
+    if chrono::Utc::now() < due_at {
+        return Ok(Some(format!(
+            "refreshed at {}; the {interval} second interval ends at {}",
+            definition.refreshed_at,
+            due_at
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        )));
+    }
+    // A source without a version, such as a memory table, may have changed.
+    let mut query = plan_query(sess, name, definition)?;
+    if query.sources == definition.sources && query.sources.values().all(Option::is_some) {
+        // A recreated source can have the same name and version. Incremental
+        // views also check the stored transaction UUID before skipping.
+        if definition.incremental_key.is_some() {
+            let Found { location, .. } = find(sess, name)?;
+            bind_incremental_source(
+                &location.catalog,
+                &mut query,
+                &mut definition.clone(),
+                Some(definition),
+            )?;
+        }
+        return Ok(Some(
+            "no source has changed since the last refresh".to_string(),
+        ));
+    }
+    Ok(None)
 }
 
 /// A refresh must produce the columns the view already has.

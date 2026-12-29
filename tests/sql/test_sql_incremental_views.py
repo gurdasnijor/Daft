@@ -204,3 +204,81 @@ def test_failed_full_refresh_keeps_previous_generation(session):
         s.sql("REFRESH MATERIALIZED VIEW a FULL")
     assert definition(s) == old
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2]
+
+
+def test_scheduled_refresh_across_settings_changes(session):
+    s = session
+    first = s.create_materialized_view(
+        "a",
+        "SELECT track_id(id) AS id FROM src",
+        incremental_key="id",
+        auto_refresh_enabled=True,
+        auto_refresh_interval_seconds=0,
+    )
+    s.sql("""
+        CREATE MATERIALIZED VIEW b
+        WITH (auto_refresh_enabled = true, incremental_key = 'id')
+        AS SELECT track_id(id) AS id FROM a
+    """)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    result = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in result] == [("home.a", "refreshed"), ("home.b", "refreshed")]
+    assert CALLS == [3, 3]
+    initial = first.definition
+    first.alter(auto_refresh_enabled=False)
+    assert first.definition == {**initial, "auto_refresh_enabled": False}
+    first.alter(auto_refresh_enabled=True)
+    assert first.definition == initial
+    results = s.refresh_materialized_views()
+    assert not any(r.status == "failed" for r in results)
+    assert CALLS == [3, 3]
+    s.sql("INSERT INTO src SELECT 4 AS id")
+    assert [r.status for r in s.refresh_materialized_views()] == ["refreshed", "refreshed"]
+    assert [r.status for r in s.refresh_materialized_views()] == ["skipped", "skipped"]
+    assert CALLS == [3, 3, 4, 4]
+    assert first.definition["generation"] == initial["generation"]
+    assert first.definition["sources"] == {"home.src": "3"}
+    assert s.sql("SELECT id FROM b ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
+    first.refresh(full=True)
+    assert first.definition["generation"] != initial["generation"]
+    assert first.definition["auto_refresh_enabled"] is True
+
+
+def test_alter_excludes_another_incremental_writer(session):
+    s = session
+    create(s)
+    table = s.get_table("a")
+    before = table.version()
+    props = table.properties()
+    with table._view_lock(), pytest.raises(Exception, match="Concurrent refresh"):
+        s.sql("ALTER MATERIALIZED VIEW a SET auto_refresh_enabled = true")
+    assert table.version() == before
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    with pytest.raises(ValueError, match="changed from version"):
+        table._set_properties(props, before)
+    assert definition(s)["sources"] == {"home.src": "2"}
+
+
+def test_scheduler_detects_recreated_source_at_same_version(session):
+    s = session
+    create(s)
+    create(s, "b", "a")
+    s.sql("ALTER MATERIALIZED VIEW b SET auto_refresh_enabled = true; DROP MATERIALIZED VIEW a")
+    create(s)
+    CALLS.clear()
+    results = {r.name: r for r in s.refresh_materialized_views()}
+    assert results["home.b"].status == "failed"
+    assert "FULL" in results["home.b"].detail
+    assert CALLS == []
+
+
+def test_oversized_interval_never_panics(session):
+    session.sql("""
+        CREATE MATERIALIZED VIEW a WITH (
+            auto_refresh_enabled = true, auto_refresh_interval_seconds = 18446744073709551615
+        ) AS SELECT id FROM src
+    """)
+    (result,) = session.refresh_materialized_views()
+    assert result.status == "failed"
+    assert "supported date range" in result.detail

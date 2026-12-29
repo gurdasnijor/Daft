@@ -7,9 +7,11 @@ Use one to keep the output of an expensive query, such as a model called through
 ## Syntax
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (incremental_key = '<column>')] AS <query>
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (<setting> = <value> [, ...])] AS <query>
 
 REFRESH MATERIALIZED VIEW <name> [FULL]
+
+ALTER MATERIALIZED VIEW <name> SET <setting> = <value> [, ...]
 
 DROP MATERIALIZED VIEW [IF EXISTS] <name> [, ...]
 
@@ -20,6 +22,7 @@ SHOW MATERIALIZED VIEWS [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
 | --------- | ----------- |
 | `<name>`  | The view's name. It is resolved like a table name in `CREATE TABLE`, so an unqualified name goes to the current catalog and namespace. |
 | `<query>` | A `SELECT` over catalog tables. It can call functions attached to the session. |
+| `<setting>` | `incremental_key` on creation, plus `auto_refresh_enabled` (default `false`) and `auto_refresh_interval_seconds` (a nonnegative whole number). |
 
 ## Examples
 
@@ -80,9 +83,9 @@ Choose a stable, unique source key. Every input key counts as processed even whe
 
 Daft pins the source version and records its transaction identity. On tables with stable row IDs it reads only the new version range. Otherwise it scans the pinned snapshot. Both paths filter previously processed keys in memory before evaluating the query. An unchanged source skips the write. When the source advances but the filter yields no rows, Daft commits the new source position with no new data fragments.
 
-The first population and `FULL` collect the result before publication, using a new generation of keys. An incremental append keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone describes the last rebuild.
+The first population and `FULL` collect the result before publication, using a new generation of keys. An incremental append keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest append.
 
-Refresh dependencies in order. A downstream incremental view refuses an upstream rebuild, an update, a delete or any other non-append transaction. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
+Refresh dependencies in order. An upstream scheduling change preserves the rows. A rebuild, update or delete stops downstream incremental refresh. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
 
 ### Recovery and storage
 
@@ -90,6 +93,62 @@ Refresh dependencies in order. A downstream incremental view refuses an upstream
 - Preserve Lance transaction history between refreshes. Stop and inspect the table if its latest transaction cannot supply progress. External writers, concurrent DDL and table maintenance during a refresh are unsupported.
 - The writer lock coordinates incremental refreshes on a local directory. Remote catalogs and distributed locks are outside this implementation.
 - A failed UDF can run again on retry. Checkpointing cannot guarantee exactly-once execution of external services.
+## Scheduled refresh
+
+You can enable both options together. Here the first run computes labels for all qualifying rows. On later scheduled runs, only new source keys reach the query.
+
+```python
+view = session.create_materialized_view(
+    "scheduled_labels",
+    "SELECT id, upper(label) AS label FROM events WHERE selected",
+    incremental_key="id",
+    auto_refresh_enabled=True,
+    auto_refresh_interval_seconds=300,
+)
+view.alter(auto_refresh_interval_seconds=600)
+```
+
+Changing settings keeps the generation, source position, and rows. Run `view.refresh(full=True)` only when you intend to rebuild every row. The rebuild starts a new generation.
+
+Daft runs no scheduler. One call refreshes the views that are due, and you run it from a scheduler you already have, such as cron or an orchestrator's schedule:
+
+```python
+for result in session.refresh_materialized_views():
+    print(result.name, result.status, result.detail, result.seconds)
+```
+
+Turn it on per view, at creation or later:
+
+```sql
+CREATE MATERIALIZED VIEW captions_per_video
+WITH (auto_refresh_enabled = true, auto_refresh_interval_seconds = 300)
+AS SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id;
+
+ALTER MATERIALIZED VIEW captions_per_video SET auto_refresh_interval_seconds = 900;
+ALTER MATERIALIZED VIEW captions_per_video SET auto_refresh_enabled = false;
+```
+
+```python
+view = session.create_materialized_view(
+    "captions_per_video",
+    "SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id",
+    auto_refresh_enabled=True,
+    auto_refresh_interval_seconds=300,
+)
+view.alter(auto_refresh_interval_seconds=900)
+```
+
+`refresh_materialized_views` looks at every materialized view in the session's current catalog. It refreshes a view when all of these hold:
+
+- `auto_refresh_enabled` is true,
+- `auto_refresh_interval_seconds` have passed since the view's `refreshed_at`. With no interval set, this always holds,
+- a source table's version differs from the one recorded at the last refresh.
+
+A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check reads table properties and plans eligible queries. Incremental views also verify source identity and checkpoint availability.
+
+Each view returns a status, elapsed time and a reason for a skip or failure. Daft processes views in dependency order. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
+
+Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for one pass. Incremental views keep their normal refresh mode. The caller must select the same catalog alias and attach the functions used by the views.
 
 ## Behavior
 
@@ -115,12 +174,14 @@ Refresh dependencies in order. A downstream incremental view refuses an upstream
 | Lance (`Catalog.from_lance`) | Yes | Rebuilds store the definition in schema metadata. Incremental appends store it in transaction properties. LanceDB sees a plain table. |
 | Others | No | `CREATE MATERIALIZED VIEW` fails, because the catalog cannot store the definition. |
 
-A catalog adds support by implementing `Table.properties`, `Table._replace` and the `properties` argument of `Catalog._create_table_as`.
+A catalog adds support by implementing `Table.properties`, `Table._replace`, `Table._set_properties` (for `ALTER`) and the `properties` argument of `Catalog._create_table_as`. Scheduled refresh skips unchanged sources only for tables that implement `Table.version`.
 
 ## Limitations
 
-- No scheduled refresh. Run `REFRESH MATERIALIZED VIEW` from your own scheduler.
-- `OR REPLACE`, unknown `WITH (...)` options, a column list, `WITH NO DATA` and `ALTER MATERIALIZED VIEW` are rejected.
+- No background scheduler. Something must call `refresh_materialized_views`.
+- `OR REPLACE`, a column list, `WITH NO DATA` and unknown options are rejected. `ALTER MATERIALIZED VIEW` changes scheduling settings only. To change the query or key, create a view under a new name.
+- In a Lance catalog, `ALTER MATERIALIZED VIEW` is refused if the view was refreshed while it ran. Run it again. A memory catalog cannot detect that, and the later write wins.
+- A view that reads another view through a second alias of the same catalog is not recognized as depending on it, so one call may refresh them in either order.
 - The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. Regular Lance refreshes stream. A full rebuild of an incremental view collects its result.
 - `SHOW MATERIALIZED VIEWS` reads the properties of every table it lists.
 - Two refreshes of one Lance view at the same time cannot both commit. One fails with a conflict and the view holds the other's result.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -322,6 +322,20 @@ class LanceTable(Table):
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
         self._write(df, "overwrite", properties)
+
+    def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
+        definition = json.loads(properties.get(MATERIALIZED_VIEW_DEFINITION, "{}"))
+        # A Lance metadata write can rebase over an append. Hold the same lock
+        # as refresh from the version check through the settings commit.
+        lock = self._view_lock() if definition.get("incremental_key") else nullcontext()
+        with lock:
+            dataset = self._dataset()
+            if expected_version is not None and str(dataset.version) != expected_version:
+                raise ValueError(
+                    f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
+                    "while its properties were being updated. No settings were written."
+                )
+            dataset.update_schema_metadata(dict(properties), replace=True)
 
     def read(self, **options: Any) -> DataFrame:
         return read_lance(
