@@ -1,0 +1,58 @@
+name: Build dispatch wheels
+on:
+  push:
+    branches: [build-dispatch-wheels]
+    paths: [.github/workflows/dispatch-wheels.yml]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            manylinux: '2_24'
+          - os: macos-15
+            arch: aarch64
+            manylinux: 'auto'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      DAFT_ANALYTICS_ENABLED: '0'
+      RUST_DAFT_PKG_BUILD_TYPE: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 5ede43c8c14635041f99680dd504371b877b64f7
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m venv .venv
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Build embedded dashboard
+        working-directory: src/daft-dashboard/frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: PyO3/maturin-action@423a6347767a8b16e65c2a7a7042e4a921528da8 # v1
+        with:
+          target: ${{ matrix.arch }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --locked -i python3.12 --release --out dist
+        env:
+          GITHUB_ACTIONS: 'true'
+      - name: Check installed wheel
+        run: |
+          python -m pip install dist/*.whl
+          python -I -c 'import daft; assert daft.__version__ == "0.7.26+dispatch.1"; assert daft.from_pydict({"x": [1]}).count_rows() == 1'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daft-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
