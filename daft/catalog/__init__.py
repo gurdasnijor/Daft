@@ -542,6 +542,18 @@ class Catalog(ABC):
 
         return table
 
+    def _create_table_as(self, ident: Identifier, df: DataFrame) -> Table:
+        """Creates the table for a SQL CREATE TABLE AS SELECT.
+
+        The query runs to completion before the table is created. A query that
+        fails then leaves no empty table that a later IF NOT EXISTS would accept.
+        Override this when the catalog can commit a table together with its rows.
+        """
+        df = df.collect()
+        table = self._create_table(ident, df.schema())
+        table.append(df)
+        return table
+
     def create_table_if_not_exists(
         self,
         identifier: Identifier | str,

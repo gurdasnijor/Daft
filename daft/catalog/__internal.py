@@ -40,6 +40,9 @@ class _RustCatalog(Catalog):
     ) -> Table:
         return self.inner.create_table(ident._ident, schema._schema)
 
+    def _create_table_as(self, ident: Identifier, df: DataFrame) -> Table:
+        return self.inner.create_table_as(ident._ident, df._builder._builder)
+
     def _create_function(self, ident: Identifier, function: Function | Callable[..., Any]) -> None:
         self.inner.create_function(ident._ident, function)
 

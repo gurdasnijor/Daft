@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use daft_core::prelude::SchemaRef;
+use daft_logical_plan::LogicalPlanBuilder;
 
 use crate::{FunctionRef, Identifier, TableRef, error::CatalogResult};
 
@@ -19,6 +20,15 @@ pub trait Catalog: Sync + Send + std::fmt::Debug {
     fn create_namespace(&self, ident: &Identifier) -> CatalogResult<()>;
     /// Create a table in the catalog, erroring if the table already exists.
     fn create_table(&self, ident: &Identifier, schema: SchemaRef) -> CatalogResult<TableRef>;
+    /// Create a table holding the rows of a query, erroring if the table already exists.
+    ///
+    /// The query must be evaluated before the table is published. A query that
+    /// fails then leaves no empty table for IF NOT EXISTS to accept on a retry.
+    fn create_table_as(
+        &self,
+        ident: &Identifier,
+        plan: LogicalPlanBuilder,
+    ) -> CatalogResult<TableRef>;
     /// Remove a namespace from the catalog, erroring if the namespace did not exist.
     fn drop_namespace(&self, ident: &Identifier) -> CatalogResult<()>;
     /// Remove a table from the catalog, erroring if the table did not exist.
@@ -53,6 +63,15 @@ pub trait Catalog: Sync + Send {
     fn create_namespace(&self, ident: &Identifier) -> CatalogResult<()>;
     /// Create a table in the catalog, erroring if the table already exists.
     fn create_table(&self, ident: &Identifier, schema: SchemaRef) -> CatalogResult<TableRef>;
+    /// Create a table holding the rows of a query, erroring if the table already exists.
+    ///
+    /// The query must be evaluated before the table is published. A query that
+    /// fails then leaves no empty table for IF NOT EXISTS to accept on a retry.
+    fn create_table_as(
+        &self,
+        ident: &Identifier,
+        plan: LogicalPlanBuilder,
+    ) -> CatalogResult<TableRef>;
     /// Remove a namespace from the catalog, erroring if the namespace did not exist.
     fn drop_namespace(&self, ident: &Identifier) -> CatalogResult<()>;
     /// Remove a table from the catalog, erroring if the table did not exist.

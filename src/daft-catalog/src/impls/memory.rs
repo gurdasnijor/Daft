@@ -44,6 +44,23 @@ impl MemoryCatalog {
         }
     }
 
+    /// Adds the table under one lock, erroring if the name is taken.
+    fn publish_table(&self, ident: &Identifier, table: Arc<MemoryTable>) -> CatalogResult<()> {
+        let (namespace, table_name) = Self::split_table_ident(ident)?;
+        let mut tables = self.tables.write().unwrap();
+        let Some(namespace_tables) = tables.get_mut(&namespace) else {
+            return Err(CatalogError::ObjectNotFound {
+                type_: "namespace".to_string(),
+                ident: namespace.unwrap(),
+            });
+        };
+        if namespace_tables.contains_key(table_name) {
+            return Err(CatalogError::obj_already_exists("table", ident));
+        }
+        namespace_tables.insert(table_name.to_string(), table);
+        Ok(())
+    }
+
     /// Gets the optional namespace and table name from the ident
     fn split_table_ident(ident: &Identifier) -> CatalogResult<(Option<String>, &str)> {
         let namespace = ident
@@ -127,32 +144,24 @@ impl Catalog for MemoryCatalog {
     }
 
     fn create_table(&self, ident: &Identifier, schema: SchemaRef) -> CatalogResult<TableRef> {
-        let (namespace, table_name) = Self::split_table_ident(ident)?;
+        let table = Arc::new(MemoryTable::new(ident.name().to_string(), schema)?);
+        self.publish_table(ident, table.clone())?;
+        Ok(table)
+    }
 
-        {
-            let tables = self.tables.read().unwrap();
-
-            let Some(namespace_tables) = tables.get(&namespace) else {
-                return Err(CatalogError::ObjectNotFound {
-                    type_: "namespace".to_string(),
-                    ident: namespace.unwrap(),
-                });
-            };
-
-            if namespace_tables.contains_key(table_name) {
-                return Err(CatalogError::obj_already_exists("table", ident));
-            }
+    fn create_table_as(
+        &self,
+        ident: &Identifier,
+        plan: LogicalPlanBuilder,
+    ) -> CatalogResult<TableRef> {
+        // Skip the query when the table cannot be published anyway.
+        if self.has_table(ident)? {
+            return Err(CatalogError::obj_already_exists("table", ident));
         }
-
-        let table = Arc::new(MemoryTable::new(table_name.to_string(), schema)?);
-
-        self.tables
-            .write()
-            .unwrap()
-            .get_mut(&namespace)
-            .unwrap()
-            .insert(table_name.to_string(), table.clone());
-
+        // The table is published only after the query has produced all its rows.
+        let table = Arc::new(MemoryTable::new(ident.name().to_string(), plan.schema())?);
+        table.overwrite(plan, IndexMap::new())?;
+        self.publish_table(ident, table.clone())?;
         Ok(table)
     }
 

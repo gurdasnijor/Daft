@@ -181,6 +181,33 @@ impl Session {
         Ok(table)
     }
 
+    /// Binds a lazy session view for CREATE [OR REPLACE] VIEW.
+    ///
+    /// OR REPLACE rebinds another view. It never replaces a table that holds
+    /// rows, such as the result of CREATE TEMP TABLE.
+    pub fn create_view(
+        &self,
+        name: impl Into<String>,
+        query: daft_logical_plan::LogicalPlanRef,
+        replace: bool,
+    ) -> CatalogResult<()> {
+        let name: String = name.into();
+        let mut state = self.state_mut();
+        if let Some(existing) = state.tables.lookup(&name, LookupMode::Sensitive).first() {
+            if !replace {
+                obj_already_exists_err!("Temporary table", &name.into())
+            }
+            if !existing.is_view() {
+                unsupported_err!(
+                    "Cannot replace {name} with a view because it is a table, not a view"
+                )
+            }
+        }
+        let view = Arc::new(View::new(&name, query));
+        state.tables.bind(name, view);
+        Ok(())
+    }
+
     /// Evaluate the plan before publishing a mutable session table.
     #[cfg(feature = "python")]
     pub fn materialize_temp_table(
@@ -352,48 +379,119 @@ impl Session {
     }
 
     /// Returns the table or an object not found error.
+    ///
+    /// Resolution rules
+    ///   Rule 0: an unqualified name first matches the session's temporary tables.
+    ///   Rules 1-3: the first of [`Self::table_candidates`] that holds the table.
     pub fn get_table(&self, name: &Identifier) -> CatalogResult<TableRef> {
-        //
-        // Rule 0: check temp tables.
         if !name.has_qualifier()
             && let Some(view) = self.state().get_attached_table(name.name())?
         {
-            return Ok(view.clone());
+            return Ok(view);
         }
-        //
-        // Use session state, but error if there's no catalog and the table was not in temp tables.
-        let curr_catalog = match self.current_catalog()? {
-            Some(catalog) => catalog,
-            None => obj_not_found_err!("Table", name),
-        };
-        let curr_namespace = self.current_namespace()?;
-        //
-        // Rule 1: try to resolve using the current catalog and current schema.
-        if let Some(qualifier) = curr_namespace {
-            let ident = name.qualify(qualifier);
-            if curr_catalog.has_table(&ident)? {
-                return curr_catalog.get_table(&ident);
-            }
-        }
-        //
-        // Rule 2: try to resolve as schema-qualified using the current catalog.
-        if curr_catalog.has_table(name)? {
-            return curr_catalog.get_table(name);
-        }
-        //
-        // The next resolution rule requires a qualifier.
-        if !name.has_qualifier() {
-            obj_not_found_err!("Table", name)
-        }
-        //
-        // Rule 3: try to resolve as catalog-qualified.
-        if let Ok(catalog) = self.get_catalog(name.get(0)) {
-            let ident = name.drop(1);
+        for (catalog, ident) in self.table_candidates(name)? {
             if catalog.has_table(&ident)? {
                 return catalog.get_table(&ident);
             }
         }
         obj_not_found_err!("Table", name)
+    }
+
+    /// Returns where CREATE TABLE puts `name`, and whether the name already denotes a table.
+    ///
+    /// An unqualified name goes to the current catalog and namespace. A qualified
+    /// name goes to the catalog its first part names, or else to the current
+    /// catalog. The name already denotes a table when [`Self::get_table`] would
+    /// find one at the target or at a candidate it searches earlier. Creating the
+    /// table anyway would leave later reads and inserts on that other table.
+    pub fn create_table_target(
+        &self,
+        name: &Identifier,
+    ) -> CatalogResult<(CatalogRef, Identifier, bool)> {
+        // A temporary table shadows any catalog table created under the same name.
+        let shadowed =
+            !name.has_qualifier() && self.state().get_attached_table(name.name())?.is_some();
+        let mut candidates = self.table_candidates(name)?;
+        if name.len() >= 3 && self.state().get_attached_catalog(name.get(0))?.is_none() {
+            obj_not_found_err!("Catalog", &name.get(0).into())
+        }
+        if candidates.is_empty() {
+            unsupported_err!(
+                "Cannot create a table without a current catalog. Use 'USE <catalog>' or provide a catalog-qualified name."
+            )
+        }
+        // A qualified name targets the last candidate, an unqualified name the first.
+        if !name.has_qualifier() {
+            candidates.truncate(1);
+        }
+        let mut exists = shadowed;
+        for (catalog, ident) in &candidates {
+            exists = exists || catalog.has_table(ident)?;
+        }
+        let (catalog, ident) = candidates.pop().expect("candidates is not empty");
+        Ok((catalog, ident, exists))
+    }
+
+    /// Catalog locations that `name` can denote, in the order they are searched.
+    ///
+    ///   Rule 1: the current catalog, below the current namespace.
+    ///   Rule 2: the current catalog, with the name as written.
+    ///   Rule 3: the catalog named by the first part of a qualified name.
+    ///
+    /// SELECT, INSERT and CREATE TABLE all resolve through this list, so one name
+    /// cannot read from one table and write to another. A qualified name is
+    /// rejected when its first part is both an attached catalog and a namespace of
+    /// a different current catalog: the two readings are different tables, and
+    /// picking either one silently is how writes reach the wrong table.
+    fn table_candidates(&self, name: &Identifier) -> CatalogResult<Vec<(CatalogRef, Identifier)>> {
+        let mut candidates = vec![];
+        let current = self.current_catalog()?;
+        if let Some(catalog) = &current {
+            if let Some(namespace) = self.current_namespace()?
+                && !namespace.is_empty()
+            {
+                candidates.push((catalog.clone(), name.qualify(namespace)));
+            }
+            candidates.push((catalog.clone(), name.clone()));
+        }
+        if !name.has_qualifier() {
+            return Ok(candidates);
+        }
+        let Some(named) = self.state().get_attached_catalog(name.get(0))? else {
+            return Ok(candidates);
+        };
+        if let Some(current) = &current
+            && !Arc::ptr_eq(current, &named)
+        {
+            for (_, ident) in &candidates {
+                let Some(namespace) = ident.qualifier() else {
+                    continue;
+                };
+                // Some catalogs cannot answer for a namespace. A table found
+                // under it shows the same conflict.
+                let conflict = match current.has_namespace(&Identifier::try_new(namespace)?) {
+                    Ok(found) => found,
+                    Err(_) => current.has_table(ident)?,
+                };
+                if conflict {
+                    let alias = self
+                        .state()
+                        .options
+                        .curr_catalog
+                        .clone()
+                        .unwrap_or_default();
+                    let (catalog, rest) = (name.get(0), name.drop(1));
+                    ambiguous_identifier_err!(
+                        "Table",
+                        [format!(
+                            "{ident} in the current catalog {alias}, {rest} in the attached catalog {catalog}; write {alias}.{ident} or switch with USE {catalog}"
+                        )]
+                    )
+                }
+            }
+        }
+        candidates.push((named, name.drop(1)));
+        Ok(candidates)
     }
 
     /// Returns true iff the session has access to a matching catalog.

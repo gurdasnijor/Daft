@@ -376,6 +376,30 @@ def test_create_table_as_select(catalog: Catalog):
     cat.drop_namespace(ns)
 
 
+def test_sql_create_table_as_select_fails_without_a_table(sess: Session, iceberg_catalog):
+    """A catalog without its own CREATE TABLE AS SELECT runs the query before creating the table."""
+
+    @daft.func
+    def fail_ctas(x: int) -> int:
+        raise ValueError("deliberate failure")
+
+    sess.attach_function(fail_ctas, "fail_ctas")
+    sess.attach_view(daft.from_pydict({"y": [1, 2]}), "ctas_source")
+    name = f"{CATALOG_ALIAS}.default.ctas_retry"
+    with pytest.raises(Exception, match="deliberate failure"):
+        sess.sql(f"CREATE TABLE IF NOT EXISTS {name} AS SELECT fail_ctas(y) AS y FROM ctas_source")
+    assert not iceberg_catalog.table_exists("default.ctas_retry")
+
+    for _ in range(2):
+        assert sess.sql(f"CREATE TABLE IF NOT EXISTS {name} AS SELECT y FROM ctas_source") is None
+        assert iceberg_catalog.load_table("default.ctas_retry").scan().to_arrow().to_pydict() == {"y": [1, 2]}
+    assert sess.sql(f"SELECT * FROM {name} ORDER BY y").to_pydict() == {"y": [1, 2]}
+
+    # cleanup
+    iceberg_catalog.drop_table("default.ctas_retry")
+    sess.detach_table("ctas_source")
+
+
 def test_list_tables(catalog: Catalog, sess: Session):
     c = catalog
 
