@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use daft_catalog::{Identifier, TableSource};
+use daft_catalog::{Identifier, TableSource, error::CatalogError};
 use daft_context::partition_cache::logical_plan_from_micropartitions;
 use daft_core::{prelude::Utf8Array, series::IntoSeries};
 use daft_dsl::resolved_col;
@@ -46,7 +46,7 @@ fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame
             query,
             replace,
         } => {
-            sess.create_temp_table(name, &TableSource::View(query), replace)?;
+            sess.create_view(name, query, replace)?;
             Ok(None)
         }
         Statement::Insert {
@@ -123,64 +123,22 @@ fn execute_create_table(
         unsupported_sql_err!("Temporary tables require AS SELECT and the Python runner");
     }
 
-    // Resolve the catalog and identifier.
-    let (catalog, ident) = if name.has_qualifier() {
-        if sess.has_catalog(name.get(0)) {
-            // Catalog-qualified: dispatch to the named catalog.
-            let catalog = sess.get_catalog(name.get(0))?;
-            let ident = name.drop(1);
-            (catalog, ident)
-        } else if name.len() >= 3 {
-            // 3+ parts where the first is not a known catalog: error.
-            return Err(PlannerError::invalid_operation(format!(
-                "Catalog '{}' not found",
-                name.get(0)
-            )));
-        } else {
-            // 2-part name where the first is not a catalog: schema-qualified.
-            let catalog = sess.current_catalog()?.ok_or_else(|| {
-                PlannerError::invalid_operation(
-                    "Cannot create a table without a current catalog. Use 'USE <catalog>' or provide a catalog-qualified name.".to_string(),
-                )
-            })?;
-            // Keep the full name as ident (schema.table).
-            (catalog, name.clone())
+    // Resolve the name by the rules SELECT and INSERT use for it.
+    let (catalog, ident, exists) = sess.create_table_target(name)?;
+    if exists {
+        if create_table.if_not_exists {
+            return Ok(None);
         }
-    } else {
-        // Unqualified: prepend the current namespace.
-        let catalog = sess.current_catalog()?.ok_or_else(|| {
-            PlannerError::invalid_operation(
-                "Cannot create a table without a current catalog. Use 'USE <catalog>' or provide a catalog-qualified name.".to_string(),
-            )
-        })?;
-        let ident = {
-            let namespace = sess.current_namespace()?;
-            if let Some(ref namespace) = namespace {
-                if !namespace.is_empty() {
-                    name.qualify(namespace.clone())
-                } else {
-                    name.clone()
-                }
-            } else {
-                name.clone()
-            }
-        };
-        (catalog, ident)
-    };
-
-    // Handle IF NOT EXISTS.
-    if create_table.if_not_exists && catalog.has_table(&ident)? {
-        return Ok(None);
+        return Err(CatalogError::obj_already_exists("Table", name).into());
     }
 
-    // Create the table.
     match create_table.source {
         TableSource::Schema(schema) => {
             catalog.create_table(&ident, schema)?;
         }
         TableSource::View(plan) => {
-            let table = catalog.create_table(&ident, plan.schema())?;
-            table.append(plan.into(), Default::default())?;
+            // The catalog evaluates the query before it publishes the table.
+            catalog.create_table_as(&ident, plan.into())?;
         }
     }
 

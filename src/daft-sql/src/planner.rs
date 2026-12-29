@@ -7,7 +7,7 @@ use std::{
 };
 
 use common_error::{DaftError, DaftResult};
-use daft_catalog::Identifier;
+use daft_catalog::{Identifier, error::CatalogError};
 use daft_core::prelude::*;
 use daft_dsl::{
     Column, Expr, ExprRef, PlanRef, Subquery, UnresolvedColumn,
@@ -268,16 +268,22 @@ impl SQLPlanner<'_> {
     }
 
     /// Get the table associated with the name from the session and wrap in a SubqueryAlias.
-    fn get_table(&self, name: &Identifier) -> SQLPlannerResult<LogicalPlanBuilder> {
+    ///
+    /// A missing or unreadable table is None. A name that matches tables in two
+    /// catalogs is an error, so it is not reported as a missing table.
+    fn get_table(&self, name: &Identifier) -> SQLPlannerResult<Option<LogicalPlanBuilder>> {
         let name_str = name.to_string();
         let ctx = self.context.borrow();
-        let cte = ctx.bound_ctes.get(&name_str);
-        if let Some(plan) = cte {
-            Ok(LogicalPlanBuilder::from(plan.clone()).alias(name_str))
-        } else {
-            let table = self.session().get_table(name)?;
-            let plan = table.to_logical_plan()?;
-            Ok(LogicalPlanBuilder::from(plan).alias(name.name()))
+        if let Some(plan) = ctx.bound_ctes.get(&name_str) {
+            return Ok(Some(LogicalPlanBuilder::from(plan.clone()).alias(name_str)));
+        }
+        match self.session().get_table(name) {
+            Ok(table) => Ok(table
+                .to_logical_plan()
+                .ok()
+                .map(|plan| plan.alias(name.name()))),
+            Err(e @ CatalogError::AmbiguousIdentifier { .. }) => Err(e.into()),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1361,15 +1367,15 @@ impl SQLPlanner<'_> {
         name: &ObjectName,
     ) -> SQLPlannerResult<LogicalPlanBuilder> {
         let ident = self.normalize(name)?;
-        let table = if ident.has_qualifier() {
-            // qualified search of session metadata
-            self.get_table(&ident).ok()
+        // search bindings for an unqualified name, then session metadata
+        let cte = if ident.has_qualifier() {
+            None
         } else {
-            // search bindings then session metadata
-            self.bound_ctes()
-                .get(ident.name())
-                .cloned()
-                .or_else(|| self.get_table(&ident).ok())
+            self.bound_ctes().get(ident.name()).cloned()
+        };
+        let table = match cte {
+            Some(cte) => Some(cte),
+            None => self.get_table(&ident)?,
         };
         table.ok_or_else(|| PlannerError::table_not_found(ident.to_string()))
     }

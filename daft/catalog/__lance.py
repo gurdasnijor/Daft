@@ -46,6 +46,20 @@ class LanceCatalog(Catalog):
         )
         return table
 
+    def _create_table_as(self, ident: Identifier, df: DataFrame) -> Table:
+        table = LanceTable(self, ident)
+        # daft-lance reserves the table before it writes, and the reservation
+        # outlives a failed write. Finish the query first, then commit the table
+        # and its rows together.
+        write_lance(
+            df.collect(),
+            mode="create",
+            table_id=table.table_id,
+            namespace_impl=self.impl,
+            namespace_properties=self.properties,
+        )
+        return table
+
     def _has_table(self, ident: Identifier) -> bool:
         if len(ident) != 1:
             return False

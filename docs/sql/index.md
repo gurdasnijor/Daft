@@ -68,17 +68,31 @@ with daft.Session() as session:
 ```
 
 - `CREATE VIEW` and `CREATE TEMP VIEW` bind a lazy plan under an unqualified
-  name for this session. `OR REPLACE` rebinds it. A view keeps its original
+  name for this session. `OR REPLACE` rebinds another view. It fails if the
+  name belongs to a temporary or attached table. A view keeps its original
   plan, including any versioned scans. Reading it twice may repeat computation.
 - `CREATE TEMP TABLE AS SELECT` evaluates the query into memory before
   publishing the session table. It works without a catalog. Materialize a small
   intermediate here if evaluating it again would repeat expensive work.
 - `CREATE TABLE [IF NOT EXISTS] ... AS SELECT` infers the schema and uses
-  the attached catalog. Creation and append are separate operations. A failed
-  append can leave an empty table. Inspect it before retrying with IF NOT EXISTS.
+  the attached catalog. The query runs to completion before the table is
+  created. A query that fails creates nothing, so a retry starts clean. The
+  result is held in memory until it is written. For a result too large to hold,
+  create the table with a column list and load it with `INSERT INTO ... SELECT`.
+  A storage failure while writing the finished rows can still leave an empty
+  table, or in Lance a reserved name that cannot be read.
 - `INSERT INTO ... SELECT` appends by position. An optional target list must
   name every target column once. Use explicit casts to match the target types.
   VALUES, overwrite, RETURNING and persistent catalog views are unsupported.
+
+A table name refers to the same table in SELECT, INSERT and CREATE TABLE.
+An unqualified name matches a temporary table first, then the current catalog
+and namespace. A qualified name is searched in the current catalog, then in the
+catalog that its first part names. CREATE TABLE fails if the name already
+resolves to a table, and IF NOT EXISTS skips it. A name is rejected as
+ambiguous when its first part is both an attached catalog and a namespace of a
+different current catalog. With catalogs `home` and `sink` attached and a
+namespace `sink` in `home`, write `home.sink.results`, or run `USE sink` first.
 
 The parser checks the whole script for syntax errors before executing it.
 Planning and execution then proceed one statement at a time. An error stops

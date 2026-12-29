@@ -43,6 +43,15 @@ impl PyCatalog {
         self.0.create_table(&ident.0, schema.schema)?.to_py(py)
     }
 
+    fn create_table_as(
+        &self,
+        ident: PyIdentifier,
+        plan: PyLogicalPlanBuilder,
+        py: Python,
+    ) -> PyResult<Py<PyAny>> {
+        self.0.create_table_as(&ident.0, plan.builder)?.to_py(py)
+    }
+
     fn drop_namespace(&self, ident: PyIdentifier) -> PyResult<()> {
         Ok(self.0.drop_namespace(&ident.0)?)
     }
