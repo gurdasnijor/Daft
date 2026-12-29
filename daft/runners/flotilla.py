@@ -636,11 +636,11 @@ class RemoteFlotillaRunner:
 
         return await _dispatch_pools[pool_id].acquire()
 
-    def release_udf_actor(self, pool_id: str, actor_id: str) -> None:
+    def release_udf_actor(self, pool_id: str, actor_id: str, failed: bool) -> None:
         from daft.execution.ray_actor_pool_udf import _dispatch_pools
 
         if pool := _dispatch_pools.get(pool_id):
-            pool.release(actor_id)
+            pool.release(actor_id, failed)
 
     async def get_next_partition(self, plan_id: str) -> RayMaterializedResult | PyExecutionStats | None:
         from daft.runners.ray_runner import (

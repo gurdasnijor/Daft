@@ -579,12 +579,21 @@ class _DispatchHandle:
         self.pool_id = pool_id
 
     async def eval_input(self, input: PyMicroPartition) -> PyMicroPartition:
-        handle = await self.runner.acquire_udf_actor.remote(self.pool_id)
+        try:
+            handle = await self.runner.acquire_udf_actor.remote(self.pool_id)
+        except (ray.exceptions.RayActorError, ray.exceptions.ActorUnschedulableError) as exc:
+            raise RuntimeError("GPU UDF actor acquisition failed") from exc
+        failed = False
         try:
             # Keep both the partition and the result off the plan runner.
             return await handle.eval_input(input)
+        except (ray.exceptions.RayActorError, ray.exceptions.ActorUnschedulableError) as exc:
+            # Losing a model actor is not a failed Swordfish worker. Replaying its
+            # enclosing task could repeat every other batch in the partition.
+            failed = True
+            raise RuntimeError(f"Lost GPU UDF actor {handle.actor_id()} during evaluation") from exc
         finally:
-            await self.runner.release_udf_actor.remote(self.pool_id, handle.actor_id())
+            await self.runner.release_udf_actor.remote(self.pool_id, handle.actor_id(), failed)
 
 
 class _DispatchPool(UDFActorPool):
@@ -647,8 +656,11 @@ class _DispatchPool(UDFActorPool):
                 task, _ = self._starting.popitem()
                 task.cancel()
 
-    def release(self, actor_id: str) -> None:
-        self._idle.put_nowait(self._busy.pop(actor_id))
+    def release(self, actor_id: str, failed: bool) -> None:
+        if failed:
+            self._close()
+        else:
+            self._idle.put_nowait(self._busy.pop(actor_id))
 
     def teardown(self) -> None:
         # The Rust plan can drop this pool from another thread.
