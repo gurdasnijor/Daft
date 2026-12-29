@@ -1232,9 +1232,9 @@ Project: col(a), col(c)
             indoc! {"
         Project: col(b), col(__SplitUDFs_0-0__) as a
           UDF foo:
-          Expr = foo(col(a)) as b
+          Expr = py_udf(col(a)) as b
           Passthrough Columns = col(a), col(__SplitUDFs_0-0__)
-          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Properties = { concurrency = 8, async = false, scalar = false }
           Resource request = { num_cpus = 8, num_gpus = 1 }
             Project: col(a), col(a) + lit(1) as __SplitUDFs_0-0__
               DummyScanOperator
@@ -1265,9 +1265,9 @@ Project: col(a), col(c)
             indoc! {"
         Project: col(a), col(b)
           UDF foo:
-          Expr = foo(col(a)) as a
+          Expr = py_udf(col(a)) as a
           Passthrough Columns = col(b)
-          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Properties = { concurrency = 8, async = false, scalar = false }
           Resource request = { num_cpus = 8, num_gpus = 1 }
             Project: col(a), col(b) + lit(1) as b
               DummyScanOperator
@@ -1297,14 +1297,14 @@ Project: col(a), col(c)
             indoc! {"
         Project: col(__SplitUDFs_0-0__) as a, col(c)
           UDF foo:
-          Expr = foo(col(a)) as c
+          Expr = py_udf(col(a)) as c
           Passthrough Columns = col(a), col(b), col(__SplitUDFs_0-0__)
-          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Properties = { concurrency = 8, async = false, scalar = false }
           Resource request = { num_cpus = 8, num_gpus = 1 }
             UDF foo:
-            Expr = foo(col(b)) as __SplitUDFs_0-0__
+            Expr = py_udf(col(b)) as __SplitUDFs_0-0__
             Passthrough Columns = col(a), col(b)
-            Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+            Properties = { concurrency = 8, async = false, scalar = false }
             Resource request = { num_cpus = 8, num_gpus = 1 }
               Project: col(a), col(b)
                 DummyScanOperator
@@ -1335,14 +1335,14 @@ Project: col(a), col(c)
             indoc! {"
         Project: col(__SplitUDFs_0-0__) as b, col(a)
           UDF foo:
-          Expr = foo(col(b)) as a
+          Expr = py_udf(col(b)) as a
           Passthrough Columns = col(b), col(__SplitUDFs_0-0__)
-          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Properties = { concurrency = 8, async = false, scalar = false }
           Resource request = { num_cpus = 8, num_gpus = 1 }
             UDF foo:
-            Expr = foo(col(a)) as __SplitUDFs_0-0__
+            Expr = py_udf(col(a)) as __SplitUDFs_0-0__
             Passthrough Columns = col(a), col(b)
-            Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+            Properties = { concurrency = 8, async = false, scalar = false }
             Resource request = { num_cpus = 8, num_gpus = 1 }
               Project: col(a), col(b)
                 DummyScanOperator
@@ -1375,14 +1375,14 @@ Project: col(a), col(c)
           Project: col(__TruncateAnyUDFChildren_0-0-0__), col(__TruncateAnyUDFChildren_0-0-1__), [col(__TruncateAnyUDFChildren_0-0-1__) + lit(\"x\")] + col(__TruncateAnyUDFChildren_0-0-0__) as c
             Project: col(__TruncateAnyUDFChildren_0-0-0__), col(__TruncateAnyUDFChildren_0-0-1__)
               UDF foo:
-              Expr = foo(col(a)) as __TruncateAnyUDFChildren_0-0-1__
+              Expr = py_udf(col(a)) as __TruncateAnyUDFChildren_0-0-1__
               Passthrough Columns = col(a), col(b), col(__TruncateAnyUDFChildren_0-0-0__)
-              Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+              Properties = { concurrency = 8, async = false, scalar = false }
               Resource request = { num_cpus = 8, num_gpus = 1 }
                 UDF foo:
-                Expr = foo(col(b)) as __TruncateAnyUDFChildren_0-0-0__
+                Expr = py_udf(col(b)) as __TruncateAnyUDFChildren_0-0-0__
                 Passthrough Columns = col(a), col(b)
-                Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+                Properties = { concurrency = 8, async = false, scalar = false }
                 Resource request = { num_cpus = 8, num_gpus = 1 }
                   Project: col(a), col(b)
                     DummyScanOperator
@@ -1412,9 +1412,9 @@ Project: col(a), col(c)
             indoc! {"
         Project: col(r), col(__TruncateRootUDF_0-0-0__)
           UDF foo:
-          Expr = foo(col(__TruncateRootUDF_0-0-0___)) as r
+          Expr = py_udf(col(__TruncateRootUDF_0-0-0___)) as r
           Passthrough Columns = col(__TruncateRootUDF_0-0-0___), col(__TruncateRootUDF_0-0-0__)
-          Properties = { concurrency = 8, on_error = raise, async = false, scalar = false }
+          Properties = { concurrency = 8, async = false, scalar = false }
           Resource request = { num_cpus = 8, num_gpus = 1 }
             Project: col(__TruncateRootUDF_0-0-0___), col(__TruncateRootUDF_0-0-0__)
               Project: col(a) + lit(\"x\") as __TruncateRootUDF_0-0-0___, col(__TruncateRootUDF_0-0-0__)
