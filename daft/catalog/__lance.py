@@ -39,25 +39,51 @@ def _local_path(path: str) -> Path:
     return Path(path)
 
 
-def _view_settings_change(tx: lance.Transaction) -> bool:
-    """A view definition written by ALTER leaves source rows and row IDs intact."""
+def _transaction_at(ds: lance.LanceDataset, version: int) -> lance.Transaction:
+    try:
+        tx = ds.read_transaction(version)
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot read Lance history at version {version}. Check access and retained versions. "
+            f"If history was removed, rebuild with REFRESH MATERIALIZED VIEW ... FULL. {exc}"
+        ) from exc
+    if tx is None:
+        raise ValueError(f"Missing transaction at version {version}. Check history before a FULL rebuild")
+    return tx
+
+
+def _preserves_rows(ds: lance.LanceDataset, version: int, tx: lance.Transaction) -> bool:
+    """Recognize index and compaction commits without allowing data changes."""
     op = tx.operation
-    return (
-        isinstance(op, lance.LanceOperation.UpdateConfig)
-        and op.schema_metadata_updates is not None
-        and MATERIALIZED_VIEW_DEFINITION in op.schema_metadata_updates.updates
-        and not op.field_metadata_updates
-    )
+    if isinstance(op, (lance.LanceOperation.CreateIndex, lance.LanceOperation.Rewrite)):
+        return True
+    if isinstance(op, lance.LanceOperation.UpdateConfig):
+        return (
+            op.schema_metadata_updates is not None
+            and MATERIALIZED_VIEW_DEFINITION in op.schema_metadata_updates.updates
+            and not op.field_metadata_updates
+        )
+    # PyLance 15 returns BaseOperation for ReserveFragments and other operations.
+    # A concurrent append can land after the rewrite read its input. Verify
+    # that the reservation itself kept the fragments and schema unchanged.
+    if type(op) is not lance.LanceOperation.BaseOperation or version <= 1 or version >= ds.version:
+        return False
+    rewrite = _transaction_at(ds, version + 1)
+    if not isinstance(rewrite.operation, lance.LanceOperation.Rewrite):
+        return False
+    before = ds.checkout_version(version - 1)
+    reserved = ds.checkout_version(version)
+    return before.schema.equals(reserved.schema, check_metadata=True) and [
+        f.metadata for f in before.get_fragments()
+    ] == [f.metadata for f in reserved.get_fragments()]
 
 
 def _view_data_transaction(ds: lance.LanceDataset) -> lance.Transaction:
     # ALTER stores settings in the schema. The preceding data transaction
     # still owns the refresh progress and the checkpoint IDs to reconcile.
     for version in range(ds.version, 0, -1):
-        tx = ds.read_transaction(version)
-        if tx is None:
-            break
-        if not _view_settings_change(tx):
+        tx = _transaction_at(ds, version)
+        if not _preserves_rows(ds, version, tx):
             return tx
     raise ValueError("Missing view transaction, cannot determine refresh progress")
 
@@ -259,24 +285,20 @@ class LanceTable(Table):
         ds = self._dataset(version=end)
         if key not in ds.schema.names:
             raise ValueError(f"Unknown incremental_key {key!r} on {self.name}")
-        current = ds.read_transaction(end)
-        if current is None:
-            raise ValueError("Incremental refresh requires source transaction history")
+        current = _transaction_at(ds, end)
         checkpoint = CheckpointConfig(store, on=key)
         if previous is not None:
             start, token = int(previous[0]), previous[1]
             error = "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL"
             if start > end:
                 raise ValueError(error)
-            old = ds.read_transaction(start)
-            if old is None or old.uuid != token:
+            old = current if start == end else _transaction_at(ds, start)
+            if old.uuid != token:
                 raise ValueError(error)
             # Net changes can hide a delete or report a rebuild as inserts.
             for v in range(start + 1, end + 1):
-                tx = current if v == end else ds.read_transaction(v)
-                if tx is None or not (
-                    isinstance(tx.operation, lance.LanceOperation.Append) or _view_settings_change(tx)
-                ):
+                tx = current if v == end else _transaction_at(ds, v)
+                if not isinstance(tx.operation, lance.LanceOperation.Append) and not _preserves_rows(ds, v, tx):
                     raise ValueError(error)
             if not store.list_checkpoints():
                 # A source with no fragments never reaches the staging operator.
