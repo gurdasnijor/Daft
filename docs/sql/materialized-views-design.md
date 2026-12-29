@@ -72,7 +72,8 @@ One JSON value, kept with the table under the key `daft.mv.definition`:
   "auto_refresh_enabled": true,
   "auto_refresh_interval_seconds": 300,
   "refreshed_at": "2026-12-29T21:04:11Z",
-  "sources": {"home.video.frames": "17"}
+  "sources": {"home.video.frames": "17"},
+  "generation": "0b6f0e7c"
 }
 ```
 
@@ -83,7 +84,10 @@ One JSON value, kept with the table under the key `daft.mv.definition`:
   their meaning whatever `USE` is in effect later.
 - `sources` maps each table the query read to the version it had at the last
   refresh. A source with no version is recorded as `null`.
-- `refreshed_at` and `sources` are written in the same commit as the rows.
+- `refreshed_at` and `sources` are written in the same commit as the rows on
+  a rebuild. An incremental refresh appends first and writes them after; see
+  [Baseline and commit identity](#baseline-and-commit-identity).
+- `generation` is a random id that changes on every create and `FULL` rebuild.
 
 A reader refuses a `format` newer than it knows.
 
@@ -183,14 +187,15 @@ With it set, a refresh:
 
 1. Reads the one source table with `checkpoint=CheckpointConfig(store, on=key)`.
    The store lives under a session setting for the checkpoint root, in a path
-   derived from the view's name and its rebuild count.
-2. Appends the result to the view with an `IdempotentCommit`. The idempotence
-   key is the view name plus the source version, so a retried refresh does not
-   append twice.
+   derived from the view's generation.
+2. Appends the result to the view with an `IdempotentCommit`, so a retried
+   refresh does not append twice.
 3. Updates `refreshed_at` and `sources` in the definition.
 
-`REFRESH MATERIALIZED VIEW name FULL` rebuilds by overwrite and starts a new
-store, as LanceDB's `full` option does.
+`REFRESH MATERIALIZED VIEW name FULL` rebuilds the view and starts a new
+generation, as LanceDB's `full` option does.
+[Baseline and commit identity](#baseline-and-commit-identity) says what a
+generation is and what the commit is keyed on.
 
 The checkpoint code sets the limits. They are checked at `CREATE`, and a view
 that does not qualify is rejected with the reason, not silently rebuilt:
@@ -217,6 +222,63 @@ Existing evidence, from the earlier SQL pull request: Lance appends with a
 checkpoint store recovered staged fragments and stayed idempotent on retry, on
 local CPU Ray 2.62, through the Python API. Nothing has run it through SQL or
 a view.
+
+### Baseline and commit identity
+
+An [upstream review](https://github.com/gurdasnijor/paseo-stack/blob/21f92291c84011b8a2738ef59fc88b9e5a0984c6/docs/reviews/daft-upstream-2026-12-29/README.md) ran the pieces this section depends on and found two
+ways to duplicate rows. Both are design errors in an earlier draft of this
+document, and the rules below replace it.
+
+| What the review ran | Result |
+| --- | --- |
+| A table held outputs 1 and 2. A checkpointed read of the whole source 1, 2, 3 with a new store appended to it. | 1, 1, 2, 2, 3. A retry kept the duplicates. |
+| A version-range read of new rows was appended, then the same range was replayed. | The row was appended twice. |
+
+Four rules follow.
+
+1. **Generation.** Every `CREATE` and every `FULL` rebuild gives the view a new
+   random generation id, stored in the definition. The checkpoint store path
+   and the commit key use the generation, never the view's name. A view dropped
+   and created again under the same name shares nothing with the old one.
+2. **Baseline.** The first population and a `FULL` rebuild must leave the
+   generation's store holding the key of every source row they read. Filling
+   the view with a plain `CREATE TABLE AS` and checkpointing afterwards is the
+   first failure above.
+3. **Commit key.** The idempotence key is the generation, the source table's
+   identity and the pinned version range `(from, to]`. A refresh that crashed
+   after the append and before the definition update finds its commit already
+   made, appends nothing and writes the definition.
+4. **Stop, do not rerun.** A missing starting version, or an update or delete
+   inside the range, fails the refresh and names `REFRESH ... FULL` as the way
+   out. A refresh never falls back to running the model over the whole source.
+
+Rule 2 is not settled for `FULL`, because a rebuild overwrites and the
+checkpointed Lance writer only appends. `CheckpointStore` has no call that
+records keys without a write. The candidates are a store call that stages and
+seals the keys of the source version just read, or an overwrite mode for the
+checkpointed writer. Step 2 picks one with a test before building anything
+else.
+
+### Version-range reads
+
+The same review tried
+[daft-engine/daft-lance#89](https://github.com/daft-engine/daft-lance/pull/89),
+which reads the rows a Lance table gained between two versions. A read planned
+for `(v1, v2]` returned only the row added in that range, and left out a row
+appended later. That selects a refresh's input without storing or filtering
+keys, so it needs neither the checkpoint store nor the native key filter.
+
+It is a candidate for step 2, next to the keyed path, with these limits from
+the review:
+
+- The source must have stable row ids at both versions. A table made by SQL
+  `CREATE TABLE AS` has them disabled today, and the reader rejects it.
+- It plans one source task, so it is shown for small deltas only.
+- It reports net changes. An update or delete in the range is rule 4's error.
+- It does not make a retry safe. Rule 3 still applies.
+- It is open upstream and not on the fork's daft-lance branch.
+
+The keyed path stays for sources without stable row ids.
 
 ### Native runner
 
@@ -385,7 +447,9 @@ session.drop_materialized_view("frames_captioned")
 Incremental refresh comes before auto refresh. Without it, every pipeline that
 needs model outputs kept current builds its own partial version of it.
 
-Each step is one pull request against `ray-udf-dispatch`.
+Each step is one pull request that applies to `sql-lance`, the branch the
+published release is built from. Its SQL, session and catalog code is the same
+as `ray-udf-dispatch` today.
 
 ## Verification
 
@@ -400,7 +464,14 @@ that matter most:
 - of two overlapping rebuilds, one commits and one reports a conflict;
 - `INSERT`, `DROP TABLE` and `CREATE TABLE` refuse a view's name;
 - an incremental refresh calls the UDF only for new source rows, and a retry
-  after a failure appends nothing twice.
+  after a failure appends nothing twice;
+- the first incremental refresh after `CREATE`, and after `FULL`, appends no
+  row the view already holds;
+- a second process retrying the same version range appends nothing;
+- a refresh stopped after the append and before the definition update
+  completes on retry with no new rows;
+- a view dropped and created again under the same name starts from nothing;
+- a source row updated or deleted since the last refresh fails the refresh.
 
 These are local component checks. Hosted execution, remote object storage and
 GPU UDFs in a view stay unverified until they are run there.
@@ -414,6 +485,19 @@ one function. Needing it to run with no scheduler changes step 3.
 
 - **Native commit path.** Checkpointed appends have never run on the native
   runner. Step 2 starts with a native refresh that appends and seals.
+- **Wrong UDF results in the current build.** A view persists what a UDF
+  returns, so these reach stored rows. On this branch's build,
+  `SELECT ident(x) AS y, x + 100 AS x FROM t` over 1, 2, 3 passed 101, 102,
+  103 to the UDF, through SQL and through the DataFrame API.
+  [Eventual-Inc/Daft#7797](https://github.com/Eventual-Inc/Daft/pull/7797)
+  fixes it. The [upstream review](https://github.com/gurdasnijor/paseo-stack/blob/21f92291c84011b8a2738ef59fc88b9e5a0984c6/docs/reviews/daft-upstream-2026-12-29/README.md) also reports a segfault grouping by a
+  boolean in SQL
+  ([Eventual-Inc/Daft#7620](https://github.com/Eventual-Inc/Daft/pull/7620)),
+  an async batch limit that is exceeded
+  ([Eventual-Inc/Daft#7588](https://github.com/Eventual-Inc/Daft/pull/7588))
+  and successful async rows lost when one fails
+  ([Eventual-Inc/Daft#7685](https://github.com/Eventual-Inc/Daft/pull/7685)).
+  Those three were not rerun here. All four belong in the build before step 2.
 - **String types in Lance overwrites.** PyPI daft-lance 0.6.0 silently writes
   empty strings when the schema passed to an overwrite narrows a string column.
   [daft-engine/daft-lance#106](https://github.com/daft-engine/daft-lance/pull/106)
