@@ -21,7 +21,8 @@ Daft: High-Performance Data Engine for AI and Multimodal Workloads
 Fork builds
 -----------
 
-Pull requests from this repository that change build inputs run the Linux job.\nPushes to this fork's ``main`` run
+Pull requests from this repository that change build inputs run the Linux job.
+Pushes to this fork's ``main`` run
 `Daft wheels <.depot/workflows/wheels.yml>`_ in Depot CI. The Linux x86-64
 and Apple Silicon jobs upload independently. Each artifact contains the wheel,
 ``SHA256SUMS`` and ``SOURCES`` with the exact engine and connector revisions.
