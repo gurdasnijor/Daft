@@ -114,8 +114,9 @@ dev = [
   # Ray
   "ray[data, client]==2.59.0",
   # Lance
-  # 0.6.0 plus the empty-append and overwrite-schema fixes, from the fork branch empty-append-0.6.0.
-  "daft-lance @ git+https://github.com/gurdasnijor/daft-lance@8cb254317e4b22985dc8059afe8fc9e4a77bbbd8 ; python_version < '3.14'",
+  # Follows the fork branch: 0.6.0 plus the empty-append and overwrite-schema fixes.
+  # upgrade-package under [tool.uv] makes every uv sync and uv lock take the branch head.
+  "daft-lance @ git+https://github.com/gurdasnijor/daft-lance@empty-append-0.6.0 ; python_version < '3.14'",
   "daft-lance==0.3.2; python_version >= '3.14'",
   # Iceberg
   "pyiceberg==0.11.1",
@@ -251,6 +252,8 @@ testpaths = [
 
 [tool.uv]
 required-version = "~=0.12.0"
+# Keep daft-lance at the head of its fork branch instead of the commit in uv.lock.
+upgrade-package = ["daft-lance"]
 
 [tool.uv.sources.daft_dashboard]
 workspace = true
