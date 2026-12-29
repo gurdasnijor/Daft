@@ -26,8 +26,9 @@ Pushes to this fork's ``main`` run
 `Daft wheels <.depot/workflows/wheels.yml>`_ in Depot CI. The Linux x86-64
 and Apple Silicon jobs upload independently. Each artifact contains the wheel,
 ``SHA256SUMS`` and ``SOURCES`` with the exact engine and connector revisions.
-The version comes from the commit time and abbreviated Git SHA. These jobs do
-not publish releases.
+The version comes from the commit time and abbreviated Git SHA. A push to
+``main`` publishes to the private Daft repository in Depot Packages once both
+wheels pass. Manual and PR builds only produce CI artifacts.
 
 `daft-lance <https://github.com/gurdasnijor/daft-lance>`_ builds its Python
 wheel on its own ``main``. Development follows that branch. The two Daft CI jobs

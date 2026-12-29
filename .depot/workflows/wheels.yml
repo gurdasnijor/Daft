@@ -167,3 +167,29 @@ jobs:
           echo "Dashboard restored $DASHBOARD, available $UI. Cargo restored $CARGO, available $AVAILABLE." | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$UI" != true ]; then echo "::warning::Dashboard cache missing after save"; fi
           if [ "$AVAILABLE" != true ]; then echo "::warning::Cargo cache missing after save"; fi
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: daft-*
+      - name: Check both platform artifacts before publishing either
+        run: |
+          cmp daft-x86_64/SOURCES daft-aarch64/SOURCES
+          for dir in daft-x86_64 daft-aarch64; do
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+          done
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+      - name: Publish to Depot Packages
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+          UV_PUBLISH_URL: https://packages.depot.dev/720cz3mljc/pypi/daft/legacy/
+          UV_PUBLISH_CHECK_URL: https://packages.depot.dev/720cz3mljc/pypi/daft/simple/
+        run: uv publish daft-x86_64/*.whl daft-aarch64/*.whl
