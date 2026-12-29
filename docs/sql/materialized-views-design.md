@@ -226,17 +226,44 @@ real.
 Checkpoints track which source rows were read. That gives a correct result
 only when each output row comes from one source row. For other operators
 "process the new rows and append" is the wrong answer, so each needs its own
-mechanism. Estimates come from reading the code, not from trying it.
+refresh plan. Estimates come from reading the code, not from trying it.
 
-| Operator | What incremental has to do | Size |
-| --- | --- | --- |
-| Top-level `ORDER BY` | Nothing. A stored table has no order. Drop the sort. | Small |
-| Join to a table small enough to broadcast | Join the new rows to the whole other table and append. Rows stay in their input, so sealing per input still works. | Medium |
-| Join between two large tables | The same, but the shuffle breaks per-input sealing. Keys must be sealed once at the end of the run, which is a change to the checkpoint lifecycle. | Large |
-| `DISTINCT` | Anti-join the new rows against the view, then append. Needs end-of-run sealing. | Large |
-| `GROUP BY` | Find the groups the new rows touch, recompute those groups from the source, and replace them in the view. Needs a replace-by-key write and end-of-run sealing. | Very large |
-| Window functions | The same as `GROUP BY`, by partition. | Very large |
-| `LIMIT`, top-N | Merge the new rows with the stored rows and rewrite. | Medium, little use |
+The local engine (`daft-local-execution`) already supplies much of what those
+plans need:
+
+- **Per-input sealing through every operator.** Aggregate, grouped aggregate,
+  sort, top-N, dedup, window and both sides of a join keep their state per
+  input, finish that input when it is flushed, and pass the flush on. The write
+  sink seals a checkpoint per input after staging its output. The map-only
+  rule is one optimizer rule, `rewrite_checkpoint_source.rs`. It exists for the
+  distributed case, where a shuffle moves rows between tasks.
+- **A native refresh is a single input.** Keys are therefore sealed once, after
+  the whole result is written. That is the end-of-run sealing the larger
+  operators need, with no change to the checkpoint lifecycle.
+- **The operators themselves.** Hash join, anti join, dedup and grouped
+  aggregate are there to build a refresh plan from.
+- **Mergeable aggregates.** `daft-local-plan/src/agg.rs` splits an aggregation
+  into a partial stage, a merge stage and a final projection. It covers sum,
+  count, min, max, mean, stddev, count distinct and approximate sketches.
+
+It does not supply state between runs. Operator state lives in memory for one
+input. A refresh has to read the previous result back in as a second input.
+It also has no retraction, so updated and deleted source rows stay out of
+reach. And checkpointed commits are append-only in the Lance sink, which lives
+in the separate daft-lance package.
+
+| Operator | Refresh plan | Native runner | Ray runner |
+| --- | --- | --- | --- |
+| Top-level `ORDER BY` | Drop the sort. A stored table has no order. | Small | Small |
+| Join, other side small enough to broadcast | New rows joined to the whole other table, appended. | Small: relax the rule | Medium |
+| Join between two large tables | The same. | Small to medium | Large: a shuffle breaks per-input sealing |
+| `DISTINCT` | Dedup the new rows, anti-join against the view, append. | Medium | Large |
+| `GROUP BY`, mergeable aggregates | Partial-aggregate the new rows, merge with stored partial state, overwrite. Needs a state table and a checkpointed overwrite commit in the Lance sink. | Large | Very large |
+| `GROUP BY`, other aggregates (median, exact percentiles) | Full rebuild. | Not planned | Not planned |
+| Window functions | Recompute the partitions the new rows touch and replace them. Nothing in the engine splits a window into mergeable parts. | Very large | Very large |
+| `LIMIT`, top-N | Merge new rows with stored rows and overwrite. Needs the checkpointed overwrite commit. | Medium, little use | Medium, little use |
+
+The Ray column was not re-examined against `daft-distributed`.
 
 A join is also insert-only on both sides: a row that finds no match is marked
 read and is not retried when its match arrives later.
@@ -258,9 +285,9 @@ lower view is the join, rebuilt in full, and the upper view is incremental
 over it.
 
 So the first cut supports map-only incremental views and stacking, with views
-refreshed in dependency order. The broadcast join is the first extension worth
-building, because it saves storing the joined rows. Incremental `GROUP BY` is a
-project of its own.
+refreshed in dependency order. Joins on the native runner are the first
+extension, since they are one rule relaxed. `DISTINCT` follows. Incremental
+`GROUP BY` waits on the checkpointed overwrite commit.
 
 ## Auto refresh
 
