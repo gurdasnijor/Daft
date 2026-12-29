@@ -114,3 +114,30 @@ def test_dispatch(name, n, seconds, timeout, expected, maximum):
         finally:
             daft.detach_function(alias)
             check_release()
+
+
+def test_dynamic_pool_does_not_replay_after_actor_loss(tmp_path):
+    """A dead UDF actor must not trigger a retry of its containing partition."""
+
+    @daft.cls(
+        cpus=1,
+        gpus=1,
+        max_retries=0,
+        ray_options={"resources": {"parallel": 1}, "max_restarts": 0, "max_task_retries": 0},
+    )
+    class Interrupt:
+        @daft.method.batch(batch_size=1, return_dtype=daft.DataType.int64())
+        def run(self, batch):
+            item = batch[0]
+            with (tmp_path / str(item)).open("a") as record:
+                record.write("started\n")
+            if item == 0:
+                ray.actor.exit_actor()
+            return [item]
+
+    frame = daft.from_pydict({"item": list(range(4))})
+    with pytest.raises(RuntimeError, match="Lost GPU UDF actor"):
+        frame.select(Interrupt().run(daft.col("item"))).collect()
+    assert (tmp_path / "0").read_text() == "started\n"
+    assert all(event.read_text() == "started\n" for event in tmp_path.iterdir())
+    check_release()
