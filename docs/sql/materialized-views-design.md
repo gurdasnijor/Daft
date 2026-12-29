@@ -29,8 +29,8 @@ DROP MATERIALIZED VIEW frames_captioned;
 
 ## Out of scope
 
-- Incremental refresh for joins, aggregates, updated rows and deleted rows.
-  Those views rebuild in full. See [Incremental refresh](#incremental-refresh).
+- Incremental refresh of aggregates, windows, updated rows and deleted rows.
+  Those views rebuild in full. See [Beyond map-only plans](#beyond-map-only-plans).
 - A scheduler process. Daft is a library; see [Auto refresh](#auto-refresh).
 - Changing a definition in place. Create a view under a new name and move
   readers, as LanceDB advises.
@@ -183,10 +183,10 @@ that does not qualify is rejected with the reason, not silently rebuilt:
 
 | Limit | Consequence |
 | --- | --- |
-| Ray runner only. The native runner rejects `checkpoint=`. | An incremental view refreshed on the native runner fails. |
-| Map-only plans: project, filter, explode, UDF. Aggregate, sort, distinct, join, window, limit and sample are rejected. | Views with joins or `GROUP BY` rebuild in full. |
+| Ray runner only today. The native runner rejects `checkpoint=`. | Lifted in this work; see [Native runner](#native-runner). |
+| Map-only plans: project, filter, explode, UDF. Aggregate, sort, distinct, join, window, limit and sample are rejected. | See [Beyond map-only plans](#beyond-map-only-plans). |
 | One source table, with a key column. | The definition reads exactly one table. |
-| Keys are recorded before the `WHERE` clause runs. | A row filtered out once is never revisited. In the example, a frame whose `selected` later becomes true is missed until a `FULL` refresh. |
+| Keys are recorded before the `WHERE` clause runs. | A row filtered out once is never revisited. Accepted: write the view without a predicate on a column that changes, and filter in a view above it or at read time. |
 | First write wins. It is not an upsert. | A source row that changes keeps its old result. A deleted source row stays in the view. |
 | The store needs read-after-write consistency and one path per view. | The checkpoint root is required configuration. |
 | Lance checkpoint writes support append only. | Fits: an incremental refresh is an append. |
@@ -203,6 +203,64 @@ Existing evidence, from the earlier SQL pull request: Lance appends with a
 checkpoint store recovered staged fragments and stayed idempotent on retry, on
 local CPU Ray 2.62, through the Python API. Nothing has run it through SQL or
 a view.
+
+### Native runner
+
+The gate is ours to remove. Most of the mechanism already runs in the local
+engine, because Ray workers execute it: the operator that stages keys, the
+node that seals them per input, and the sink integration all live in
+`daft-local-execution`. Two things are Ray-only:
+
+- `daft.io._checkpoint.attach_checkpoint` raises on the native runner.
+- The key filter is an anti-join strategy backed by Ray actors.
+  `daft-local-plan` returns "only supported on the Ray runner" for it.
+
+On the native runner the key filter becomes an ordinary hash anti-join with
+null-equals-null matching, against the stored keys. The size is small to
+medium. The risk is in the commit path, which has only ever run under Ray, so
+the estimate holds only once a native refresh has appended and sealed for
+real.
+
+### Beyond map-only plans
+
+Checkpoints track which source rows were read. That gives a correct result
+only when each output row comes from one source row. For other operators
+"process the new rows and append" is the wrong answer, so each needs its own
+mechanism. Estimates come from reading the code, not from trying it.
+
+| Operator | What incremental has to do | Size |
+| --- | --- | --- |
+| Top-level `ORDER BY` | Nothing. A stored table has no order. Drop the sort. | Small |
+| Join to a table small enough to broadcast | Join the new rows to the whole other table and append. Rows stay in their input, so sealing per input still works. | Medium |
+| Join between two large tables | The same, but the shuffle breaks per-input sealing. Keys must be sealed once at the end of the run, which is a change to the checkpoint lifecycle. | Large |
+| `DISTINCT` | Anti-join the new rows against the view, then append. Needs end-of-run sealing. | Large |
+| `GROUP BY` | Find the groups the new rows touch, recompute those groups from the source, and replace them in the view. Needs a replace-by-key write and end-of-run sealing. | Very large |
+| Window functions | The same as `GROUP BY`, by partition. | Very large |
+| `LIMIT`, top-N | Merge the new rows with the stored rows and rewrite. | Medium, little use |
+
+A join is also insert-only on both sides: a row that finds no match is marked
+read and is not retried when its match arrives later.
+
+Stacking views covers most of this without new machinery. Put the model in a
+map-only incremental view. Put the join or aggregate in a second view that
+rebuilds in full. The full rebuild is cheap because it calls no model:
+
+```sql
+CREATE MATERIALIZED VIEW frame_captions WITH (incremental_key = 'frame_id')
+AS SELECT frame_id, video_id, caption(jpeg) AS caption FROM frames;
+
+CREATE MATERIALIZED VIEW captions_per_video
+AS SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id;
+```
+
+It works in the other order too. When the model needs the joined row, the
+lower view is the join, rebuilt in full, and the upper view is incremental
+over it.
+
+So the first cut supports map-only incremental views and stacking, with views
+refreshed in dependency order. The broadcast join is the first extension worth
+building, because it saves storing the joined rows. Incremental `GROUP BY` is a
+project of its own.
 
 ## Auto refresh
 
@@ -230,7 +288,8 @@ results = session.refresh_materialized_views(due_only=True)
 
 Run it from a scheduler that already exists, such as a Dagster schedule or
 cron. The call lists the views in the current catalog, applies the rule above
-and refreshes the due ones in turn. It returns one result per view: refreshed,
+and refreshes the due ones in dependency order, a view after the views it
+reads. It returns one result per view: refreshed,
 skipped with the reason, or failed with the error. One failure does not stop
 the others.
 
@@ -282,10 +341,14 @@ session.drop_materialized_view("frames_captioned")
 
 1. **Manual views.** Create, refresh, drop, show, the Python handle, memory
    and Lance. Writes to a view are refused.
-2. **Auto refresh.** Source versions, the two settings, `ALTER`, and
+2. **Incremental refresh.** `incremental_key`, the checkpoint root setting,
+   `REFRESH ... FULL`, the native runner, and views over views refreshed in
+   dependency order. Lance first.
+3. **Auto refresh.** Source versions, the two settings, `ALTER`, and
    `refresh_materialized_views`.
-3. **Incremental refresh.** `incremental_key`, the checkpoint root setting,
-   and `REFRESH ... FULL`. Lance on the Ray runner.
+
+Incremental refresh comes before auto refresh. Without it, every pipeline that
+needs model outputs kept current builds its own partial version of it.
 
 Each step is one pull request against `ray-udf-dispatch`.
 
@@ -309,8 +372,8 @@ GPU UDFs in a view stay unverified until they are run there.
 
 1. **Who triggers auto refresh.** The proposal is an external scheduler
    calling one function. Needing it to run with no scheduler changes step 2.
-2. **Order of delivery.** Incremental refresh is what makes a model view
-   affordable. It could move ahead of auto refresh.
+2. **Native commit path.** Checkpointed appends have only run under Ray.
+   Step 2 starts with a native refresh that appends and seals.
 3. **Concurrent refreshes.** Whether two Lance overwrites conflict or the
    last one wins needs a probe before step 1 ships.
 4. **Catalog aliases.** A definition written under alias `home` cannot be
@@ -318,6 +381,8 @@ GPU UDFs in a view stay unverified until they are run there.
 
 ## Later
 
+- Broadcast joins in incremental views, then the larger operators in
+  [Beyond map-only plans](#beyond-map-only-plans).
 - Incremental refresh that handles updated and deleted source rows.
 - Iceberg, using table properties and snapshot ids.
 - `WITH NO DATA` and `OR REPLACE`.
