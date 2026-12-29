@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "common-arrow-ffi"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "arrow-schema 59.0.0",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "common-checkpoint-config"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-hashable-float-wrapper",
  "common-io-config",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "common-daft-config"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-io-config",
  "common-py-serde",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "common-display"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "comfy-table",
  "indexmap",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "common-error"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-schema 59.0.0",
  "pyo3",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "common-file-formats"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "common-py-serde",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "common-hashable-float-wrapper"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "half",
  "serde",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "common-image"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "bincode",
  "common-error",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "common-io-config"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "aws-credential-types",
  "chrono",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "common-logging"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arc-swap",
  "log",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "common-macros"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "proc-macro-crate",
  "proc-macro-error2",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "common-metrics"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "atomic_float",
  "bincode",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "common-ndarray"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-py-serde",
  "half",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "common-partitioning"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "common-py-serde",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "common-pattern"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "regex",
  "regex-syntax",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "common-py-serde"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "bincode",
  "pyo3",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "common-resource-request"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "common-hashable-float-wrapper",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "common-runtime"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "futures",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "common-system-info"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "pyo3",
  "sysinfo",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "common-tracing"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-runtime",
  "log",
@@ -2036,14 +2036,14 @@ dependencies = [
 
 [[package]]
 name = "common-treenode"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
 ]
 
 [[package]]
 name = "common-version"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 
 [[package]]
 name = "compression-codecs"
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "daft"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -2512,14 +2512,14 @@ dependencies = [
 
 [[package]]
 name = "daft-ai"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "pyo3",
 ]
 
 [[package]]
 name = "daft-algebra"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "common-treenode",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "daft-catalog"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "common-pattern",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "daft-checkpoint"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-schema 59.0.0",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "daft-cli"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "clap",
  "console",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "daft-compression"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "async-compression",
  "tokio",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "daft-context"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-daft-config",
  "common-error",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "daft-core"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "arrow-row",
@@ -2669,7 +2669,7 @@ dependencies = [
 
 [[package]]
 name = "daft-csv"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-schema 59.0.0",
  "async-compat",
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "daft-dashboard"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "async-stream",
  "axum",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "daft-decoding"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-schema 59.0.0",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "daft-distributed"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "common-checkpoint-config",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "daft-dsl"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "async-trait",
  "common-error",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "daft-ext-internal"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "arrow-array 59.0.0",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "daft-file"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "async-trait",
  "common-error",
@@ -2880,7 +2880,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-buffer 59.0.0",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions-binary"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "base64 0.22.1",
@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions-list"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "common-error",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions-temporal"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "chrono",
@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions-tokenize"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "base64 0.22.1",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions-uri"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "daft-functions-utf8"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "aho-corasick",
  "arrow",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "daft-geo"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-buffer 59.0.0",
  "daft-core",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "daft-groupby"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "common-error",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "daft-hash"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "mur3",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "daft-image"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "base64 0.22.1",
@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "daft-io"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "async-recursion",
  "async-stream",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "daft-json"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "chrono",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "daft-local-execution"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "daft-local-plan"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-schema 59.0.0",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "daft-logical-plan"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-checkpoint-config",
  "common-daft-config",
@@ -3314,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "daft-micropartition"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "arrow-array 59.0.0",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "daft-minhash"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "approx",
  "arrow",
@@ -3359,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "daft-parquet"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "bincode",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "daft-partition-refs"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-partitioning",
  "common-py-serde",
@@ -3398,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "daft-recordbatch"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "arrow-array 59.0.0",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "daft-runners"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "daft-logical-plan",
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "daft-scan"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-schema 59.0.0",
  "async-trait",
@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "daft-schema"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow",
  "arrow-schema 59.0.0",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "daft-session"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "daft-ai",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "daft-shuffles"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-flight",
@@ -3551,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "daft-sketch"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-schema 59.0.0",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "daft-sql"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-daft-config",
  "common-error",
@@ -3592,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "daft-stats"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "common-error",
  "daft-core",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "daft-text"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "async-stream",
  "common-error",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "daft-warc"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "chrono",
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "daft-writers"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 dependencies = [
  "arrow-array 59.0.0",
  "arrow-csv",
@@ -4983,7 +4983,7 @@ dependencies = [
 
 [[package]]
 name = "hyperloglog"
-version = "0.7.26+dispatch.1"
+version = "0.7.26+dispatch.2"
 
 [[package]]
 name = "iana-time-zone"

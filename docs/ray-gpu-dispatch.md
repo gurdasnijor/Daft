@@ -1,6 +1,6 @@
 # Experimental GPU dispatch for Daft on Ray
 
-This branch starts at Daft `v0.7.26` and carries the four commits of [Eventual-Inc/Daft#7369](https://github.com/Eventual-Inc/Daft/pull/7369) through `3c4aa38f`. Its downstream version is `0.7.26+dispatch.1`. Use the same build on the driver, Ray head and workers.
+This branch starts at Daft `v0.7.26` and carries the four commits of [Eventual-Inc/Daft#7369](https://github.com/Eventual-Inc/Daft/pull/7369) through `3c4aa38f`. Its downstream version is `0.7.26+dispatch.2`. Use the same build on the driver, Ray head and workers.
 
 ## Opt in
 
@@ -28,3 +28,7 @@ The opt-in applies to one GPU per actor, one named custom resource and a pool mi
 Cached plans hold dispatch handles. Each handle borrows an actor from the existing Flotilla runner when input arrives. The worker sends the partition directly to that actor and returns the handle when evaluation finishes. New actors start concurrently. A returning actor can serve queued input before an extra actor becomes ready. If all starts fail and no actor can serve the queue, the error reaches the caller.
 
 The [integration cases](../tests/integration/ray/test_udf_actor_dispatch.py) use local Ray logical GPUs and timed CPU work. They check overlapping calls, reuse, startup timeouts, a lower explicit maximum and cleanup. Run these in a fresh process with the Ray runner and the integration marker. They do not exercise physical GPU inference, an external cloud autoscaler or worker loss with a live lease.
+
+## Failure during evaluation
+
+In dispatch.2 a lost or unavailable leased GPU actor fails the query and tears down its pool. Propagating a nested Ray actor failure as a worker loss could resubmit the entire containing partition, including previously evaluated rows. The regression test exits an actor during evaluation and checks for replay and cleanup. A separate loss of the worker executing the enclosing plan can still cause replay. Applications with external side effects need their own reconciliation before retrying failed jobs.
