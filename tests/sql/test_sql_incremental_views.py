@@ -273,6 +273,36 @@ def test_scheduler_detects_recreated_source_at_same_version(session):
     assert CALLS == []
 
 
+def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    s.sql("""
+        ALTER MATERIALIZED VIEW a SET auto_refresh_enabled = true;
+        CREATE MATERIALIZED VIEW total WITH (auto_refresh_enabled = true) AS SELECT count(*) AS n FROM a
+    """)
+    CALLS.clear()
+    opened = []
+    dataset = lance.dataset
+
+    def counted(*args, **kwargs):
+        opened.append(kwargs["table_id"][-1])
+        return dataset(*args, **kwargs)
+
+    monkeypatch.setattr(lance, "dataset", counted)
+    results = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in results] == [("home.a", "skipped"), ("home.total", "skipped")]
+    assert CALLS == []
+    # Every table once, and the source once more to check it is still the table the view read.
+    assert sorted(opened) == ["a", "src", "src", "total"]
+
+    monkeypatch.undo()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    results = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in results] == [("home.a", "refreshed"), ("home.total", "refreshed")]
+    assert CALLS == [3]
+    assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
+
+
 def test_oversized_interval_never_panics(session):
     session.sql("""
         CREATE MATERIALIZED VIEW a WITH (

@@ -5,7 +5,7 @@
 //! publishes the result and its new definition in one commit.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -135,6 +135,12 @@ struct Found {
     definition: Definition,
 }
 
+/// Tables a refresh has already loaded, by alias-qualified name.
+///
+/// A catalog table keeps what it loaded, so asking one of these for its
+/// version or schema costs no further round trip to storage.
+type Loaded = HashMap<String, TableRef>;
+
 /// Resolves `name` as tables are resolved, and requires a materialized view there.
 fn find(sess: &Session, name: &Identifier) -> SQLPlannerResult<Found> {
     let (table, location) = sess.locate_table(name)?;
@@ -182,7 +188,7 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
 
 /// REFRESH MATERIALIZED VIEW <name> [FULL]
 pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlannerResult<()> {
-    refresh_one(sess, name, find(sess, name)?, full, false)?;
+    refresh_one(sess, name, find(sess, name)?, full, false, &Loaded::new())?;
     Ok(())
 }
 
@@ -194,6 +200,7 @@ fn refresh_one(
     found: Found,
     full: bool,
     due_only: bool,
+    loaded: &Loaded,
 ) -> SQLPlannerResult<RefreshOutcome> {
     let Found {
         table,
@@ -202,6 +209,13 @@ fn refresh_one(
     } = found;
     if due_only && let Some(reason) = not_due(name, &definition)? {
         return Ok(RefreshOutcome::Skipped(reason));
+    }
+    // Planning the query opens every source again. A scheduled pass already
+    // holds them, so it compares their versions first and plans only on a change.
+    if due_only && sources_unchanged(loaded, &definition)? {
+        return Ok(RefreshOutcome::Skipped(
+            "no source has changed since the last refresh".into(),
+        ));
     }
     let mut query = plan_query(sess, name, &definition)?;
     let unchanged =
@@ -223,6 +237,7 @@ fn refresh_one(
             &mut query,
             &mut next,
             (!full).then_some(&definition),
+            loaded,
         )?;
         // Validate the source transaction UUID even when the version is unchanged.
         if !full && unchanged {
@@ -341,6 +356,7 @@ fn bind_incremental_source(
     query: &mut MaterializedViewQuery,
     next: &mut Definition,
     previous: Option<&Definition>,
+    loaded: &Loaded,
 ) -> SQLPlannerResult<()> {
     let [source] = query.locations.as_slice() else {
         invalid_operation_err!("Incremental MATERIALIZED VIEW requires one catalog source");
@@ -373,11 +389,46 @@ fn bind_incremental_source(
         .incremental_key
         .as_deref()
         .expect("incremental key checked by caller");
-    let table = source.catalog.get_table(&source.ident)?;
+    let table = match loaded.get(&name) {
+        Some(table) => table.clone(),
+        None => source.catalog.get_table(&source.ident)?,
+    };
     let (scan, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
     next.source_snapshot = Some(snapshot);
     query.plan = with_scan(&query.plan, &scan.build())?;
     Ok(())
+}
+
+/// Whether every source of a view is loaded and still at the version the view last read.
+///
+/// False whenever that cannot be told from `loaded`, which leaves the decision
+/// to planning the query. An incremental view also checks that its source is
+/// the table it read before: a source dropped and created again can reach the
+/// same version number.
+fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResult<bool> {
+    if definition.sources.is_empty() {
+        return Ok(false);
+    }
+    for (source, recorded) in &definition.sources {
+        let (Some(table), Some(recorded)) = (loaded.get(source), recorded) else {
+            return Ok(false);
+        };
+        if table.version()?.as_deref() != Some(recorded.as_str()) {
+            return Ok(false);
+        }
+    }
+    if let Some(key) = definition.incremental_key.as_deref() {
+        let mut sources = definition.sources.iter();
+        let (Some((source, Some(version))), None) = (sources.next(), sources.next()) else {
+            return Ok(false);
+        };
+        let previous = (
+            version.as_str(),
+            definition.source_snapshot.as_deref().unwrap_or_default(),
+        );
+        loaded[source].incremental_scan(key, &definition.generation, version, Some(previous))?;
+    }
+    Ok(true)
 }
 
 /// What `refresh_all` did with one view.
@@ -413,12 +464,14 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
     let mut results = vec![];
     let mut pending = IndexMap::new();
     let mut unavailable = BTreeSet::new();
+    let mut loaded = Loaded::new();
     for ident in catalog.list_tables(None)? {
         let name = ident.qualify([alias.clone()]);
         let definition = catalog
             .get_table(&ident)
             .map_err(PlannerError::from)
             .and_then(|table| {
+                loaded.insert(name.to_string(), table.clone());
                 Ok(Definition::load(&name, &table)?.map(|definition| Found {
                     table,
                     definition,
@@ -476,7 +529,7 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
             unavailable.insert(name.clone());
             RefreshOutcome::Skipped(format!("Dependency {source} failed or was blocked"))
         } else {
-            match refresh_one(sess, &ident, found, false, due_only) {
+            match refresh_one(sess, &ident, found, false, due_only, &loaded) {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     unavailable.insert(name.clone());

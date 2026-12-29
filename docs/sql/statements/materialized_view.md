@@ -170,7 +170,7 @@ view.alter(auto_refresh_interval_seconds=900)
 - `auto_refresh_interval_seconds` have passed since the view's `refreshed_at`. With no interval set, this always holds,
 - a source table's version differs from the one recorded at the last refresh.
 
-A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check reads table properties and plans eligible queries. Incremental views also verify source identity and checkpoint availability.
+A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check opens each table in the catalog once, compares source versions, and plans a query only when a source has changed. Incremental views also verify source identity and checkpoint availability.
 
 Each view returns a status, elapsed time and a reason for a skip or failure. Daft processes views in dependency order. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
 

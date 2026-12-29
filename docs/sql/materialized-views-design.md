@@ -394,9 +394,13 @@ Implements [Auto refresh](#auto-refresh) with an external scheduler calling
   fragments.
 - `ALTER` edits the stored JSON and changes only the two settings, so fields
   written by a newer build are kept.
-- The due check plans the view's query to read its sources' current versions,
-  instead of resolving the recorded names. It therefore needs the view's
-  functions attached, as a refresh does.
+- A pass loads each table in the catalog once. The due check compares the
+  versions those tables hold with the versions the view recorded, and plans
+  the view's query only when a source has moved, is not in the current
+  catalog, or has no version. Planning needs the view's functions attached,
+  as a refresh does. A Lance table keeps the dataset it opened, as Daft's
+  other catalog tables keep the table they loaded, and moves it forward after
+  its own writes.
 - With no `auto_refresh_interval_seconds`, the interval is zero.
 - Results carry the wall time of each view's check and refresh.
 - `refresh_materialized_views(due_only=False)` refreshes every view.

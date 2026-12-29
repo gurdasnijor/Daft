@@ -197,18 +197,30 @@ class LanceTable(Table):
             raise ValueError("Use an unqualified table name within the attached Lance namespace")
         self.catalog = catalog
         self.table_id = [*catalog.namespace, ident[0]]
+        # Opened on first use and kept, as Daft's other catalog tables keep the
+        # table they loaded. Each open costs several storage round trips.
+        self._handle: lance.LanceDataset | None = None
 
     @property
     def name(self) -> str:
         return self.table_id[-1]
 
     def _dataset(self, version: int | None = None) -> lance.LanceDataset:
-        return lance.dataset(
-            namespace_client=self.catalog.client,
-            table_id=self.table_id,
-            storage_options=self.catalog._storage_options,
-            version=version,
-        )
+        """The table as this object first saw it, or as its own last write left it."""
+        if self._handle is None:
+            self._handle = lance.dataset(
+                namespace_client=self.catalog.client,
+                table_id=self.table_id,
+                storage_options=self.catalog._storage_options,
+            )
+        ds = self._handle
+        return ds if version is None or version == ds.version else ds.checkout_version(version)
+
+    def _latest(self) -> lance.LanceDataset:
+        """The table as committed now. A write decides from this, never from an earlier look."""
+        if self._handle is not None:
+            self._handle.checkout_latest()
+        return self._dataset()
 
     def schema(self) -> Schema:
         return Schema.from_pyarrow_schema(self._dataset().schema)
@@ -337,6 +349,7 @@ class LanceTable(Table):
         generation = definition["generation"]
         store = self._checkpoint_store(generation)
         with self._view_lock():
+            self._latest()
             properties = self.properties()
             if json.loads(properties[MATERIALIZED_VIEW_DEFINITION]) != json.loads(previous):
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh")
@@ -366,6 +379,7 @@ class LanceTable(Table):
                 checkpoint=IdempotentCommit(store, commit_key),
                 transaction_properties={MATERIALIZED_VIEW_DEFINITION: next_definition},
             )
+            self._latest()
 
     def version(self) -> str | None:
         return str(self._dataset().version)
@@ -389,6 +403,8 @@ class LanceTable(Table):
             io_config=self.catalog._io_config,
             **options,
         )
+        if self._handle is not None:
+            self._latest()
 
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
@@ -400,7 +416,7 @@ class LanceTable(Table):
         # as refresh from the version check through the settings commit.
         lock = self._view_lock() if definition.get("incremental_key") else nullcontext()
         with lock:
-            dataset = self._dataset()
+            dataset = self._latest()
             if expected_version is not None and str(dataset.version) != expected_version:
                 raise ValueError(
                     f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
@@ -433,6 +449,7 @@ class LanceTable(Table):
             io_config=options.pop("io_config", self.catalog._io_config),
             **options,
         )
+        self._latest()
 
     def overwrite(self, df: DataFrame, **options: Any) -> None:
         raise NotImplementedError("Overwriting Lance tables is unsupported")
