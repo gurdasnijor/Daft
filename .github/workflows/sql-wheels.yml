@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 6cfe8d23a90b84a979f01eb096fe6f4aa9906c58
+          ref: c4a4cff010fe9f2ca89d402655976af7e8277da6
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -57,8 +57,8 @@ jobs:
         env:
           DAFT_RUNNER: native
         run: |
-          python -m pip install dist/*.whl 'daft-lance==0.6.0' 'pylance==15.0.0' 'pyarrow==25.0.1' 'lance-namespace==0.13.0' pytest cloudpickle
-          cp tests/sql/test_sql_scripts.py tests/checkpoint/test_checkpoint_config.py "$RUNNER_TEMP/"
+          python -m pip install dist/*.whl 'daft-lance @ https://github.com/gurdasnijor/Daft/releases/download/sql-0.7.26.1/daft_lance-0.6.0%2Bgurdasnijor.1-py3-none-any.whl#sha256=f1ec4bcf16b348af5a95a75508a87f749641e8c9e2789c31d4a8fbd70eab50d6' 'pylance==15.0.0' 'pyarrow==25.0.1' 'lance-namespace==0.13.0' pytest cloudpickle
+          cp tests/sql/test_sql_scripts.py tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          python -I -c 'import daft; assert daft.__version__ == "0.7.26+sql.1"; assert daft.daft.CheckpointFileFormat.Lance is not None'
-          python -I -m pytest -q test_sql_scripts.py test_checkpoint_config.py
+          python -I -c 'import daft; assert daft.__version__ == "0.7.26+sql.2"; assert daft.daft.CheckpointFileFormat.Lance is not None'
+          python -I -m pytest -q test_sql_scripts.py test_checkpoint_config.py test_checkpoint_readers.py test_checkpoint_lance.py
