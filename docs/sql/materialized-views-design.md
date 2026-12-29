@@ -415,9 +415,13 @@ one function. Needing it to run with no scheduler changes step 3.
 - **Native commit path.** Checkpointed appends have never run on the native
   runner. Step 2 starts with a native refresh that appends and seals.
 - **String types in Lance overwrites.** daft-lance 0.6.0 silently writes empty
-  strings when the schema passed to an overwrite narrows a string column. The
-  design avoids the case, and the refresh schema check rejects a changed column
-  type. A test pins both.
+  strings when the schema passed to an overwrite narrows a string column.
+  [daft-engine/daft-lance#106](https://github.com/daft-engine/daft-lance/pull/106)
+  fixes it: the same probe wrote correct values with that change, on its own
+  branch and applied to 0.6.0. It is open upstream, and this fork pins
+  `daft-lance==0.6.0` from PyPI, so the bug is present here today. The design
+  avoids the case either way, and the refresh schema check rejects a changed
+  column type. A test pins both.
 
 ## Later
 
