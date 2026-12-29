@@ -113,7 +113,7 @@ on local disk, show the Lance column is workable:
 | Does a failed overwrite (UDF raises mid-query) change the table? | No. Same version, same rows, still readable. |
 | Does the dataset expose a version? | Yes, an integer that grows with each commit. |
 | What happens to two overlapping overwrites? | The first to commit wins. The other fails with a retryable `CommitConflictError`. Six of six rounds; the table always held one complete result with its own metadata. |
-| Is any schema safe to pass to the overwrite? | Not on PyPI 0.6.0. A schema that changes a string column from `large_string` to `string` wrote empty strings, with no error. The DataFrame's own Arrow schema plus metadata wrote the right values. On the daft-lance commit pinned by [gurdasnijor/Daft#4](https://github.com/gurdasnijor/Daft/pull/4), both wrote the right values. |
+| Is any schema safe to pass to the overwrite? | Not on PyPI 0.6.0. A schema that changes a string column from `large_string` to `string` wrote empty strings, with no error. The DataFrame's own Arrow schema plus metadata wrote the right values. On the daft-lance fork branch that [gurdasnijor/Daft#4](https://github.com/gurdasnijor/Daft/pull/4) follows, both wrote the right values. |
 | Can the directory namespace drop a table? | Yes. |
 
 So a Lance refresh streams straight into an overwrite that carries the
@@ -418,8 +418,8 @@ one function. Needing it to run with no scheduler changes step 3.
   empty strings when the schema passed to an overwrite narrows a string column.
   [daft-engine/daft-lance#106](https://github.com/daft-engine/daft-lance/pull/106)
   fixes it and is open upstream.
-  [gurdasnijor/Daft#4](https://github.com/gurdasnijor/Daft/pull/4) pins this
-  fork to a daft-lance commit that carries the fix; the same probe wrote
+  [gurdasnijor/Daft#4](https://github.com/gurdasnijor/Daft/pull/4) points this
+  fork at the daft-lance fork branch that carries the fix; the same probe wrote
   correct values on that build. An environment that installs daft-lance from
   PyPI instead still has the bug. The design avoids the case either way, and
   the refresh schema check rejects a changed column type. A test pins both.
