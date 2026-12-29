@@ -382,3 +382,22 @@ def test_expired_source_history_needs_an_explicit_rebuild(session):
     assert CALLS == []
     s.sql("REFRESH MATERIALIZED VIEW a FULL")
     assert sorted(CALLS) == [1, 2, 3]
+
+
+def test_append_during_compaction_is_processed_once(session):
+    from lance.optimize import Compaction
+
+    s = session
+    create(s)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    source = s.get_table("src")
+    snapshot = source._dataset()
+    planned = Compaction.plan(snapshot, options={})
+    rewrites = [task.execute(snapshot) for task in planned.tasks]
+    assert rewrites
+    s.sql("INSERT INTO src SELECT 4 AS id")
+    Compaction.commit(source._dataset(), rewrites)
+    s.sql("REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW a")
+    assert sorted(CALLS) == [3, 4]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3, 4]}

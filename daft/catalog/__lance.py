@@ -63,11 +63,12 @@ def _preserves_rows(ds: lance.LanceDataset, version: int, tx: lance.Transaction)
             and not op.field_metadata_updates
         )
     # PyLance 15 returns BaseOperation for ReserveFragments and other operations.
-    # Only accept a reservation paired with a rewrite of the preceding snapshot.
+    # A concurrent append can land after the rewrite read its input. Verify
+    # that the reservation itself kept the fragments and schema unchanged.
     if type(op) is not lance.LanceOperation.BaseOperation or version <= 1 or version >= ds.version:
         return False
     rewrite = _transaction_at(ds, version + 1)
-    if not isinstance(rewrite.operation, lance.LanceOperation.Rewrite) or rewrite.read_version != version - 1:
+    if not isinstance(rewrite.operation, lance.LanceOperation.Rewrite):
         return False
     before = ds.checkout_version(version - 1)
     reserved = ds.checkout_version(version)
