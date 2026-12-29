@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ef7fbc5d0bb4f334549c942c8a7c1037049dce32
+          ref: cb6484cf622a8ff992e7a1b1be677ada1f5ee3a9
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -60,7 +60,7 @@ jobs:
           python -m pip install dist/*.whl 'daft-lance @ git+https://github.com/gurdasnijor/daft-lance@83386d8f84b3dc2136ab91c779240bdd3c119ad3' 'pylance==15.0.0' 'pyarrow==25.0.1' 'lance-namespace==0.13.0' pytest cloudpickle
           cp tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/udf/test_udf_column_names.py tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          python -I -c 'import daft; assert daft.__version__ == "0.7.26+sql.3", daft.__version__; assert daft.daft.CheckpointFileFormat.Lance is not None'
+          python -I -c 'import daft; assert daft.__version__ == "0.7.26+sql.4", daft.__version__; assert daft.daft.CheckpointFileFormat.Lance is not None'
           # No pytest configuration applies here, so the integration-marked Lance checkpoint tests run too.
           python -I -m pytest -q -rs test_checkpoint_lance.py
           python -I -m pytest -q -rs test_sql_scripts.py test_sql_materialized_views.py test_set_ops_order_by.py test_sql_show_tables.py test_udf_column_names.py test_checkpoint_config.py test_checkpoint_readers.py
