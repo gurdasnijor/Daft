@@ -63,7 +63,7 @@ class LanceCatalog(Catalog):
     def _list_tables(self, pattern: str | None = None) -> list[Identifier]:
         if pattern is not None:
             raise NotImplementedError("Lance table patterns are unsupported")
-        result = []
+        result: list[Identifier] = []
         token = None
         while True:
             page = self.client.list_tables(ln.ListTablesRequest(id=self.namespace, page_token=token))
