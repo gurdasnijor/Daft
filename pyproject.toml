@@ -114,7 +114,8 @@ dev = [
   # Ray
   "ray[data, client]==2.59.0",
   # Lance
-  "daft-lance==0.6.0; python_version < '3.14'",
+  # 0.6.0 plus the empty-append and overwrite-schema fixes, from the fork branch empty-append-0.6.0.
+  "daft-lance @ git+https://github.com/gurdasnijor/daft-lance@8cb254317e4b22985dc8059afe8fc9e4a77bbbd8 ; python_version < '3.14'",
   "daft-lance==0.3.2; python_version >= '3.14'",
   # Iceberg
   "pyiceberg==0.11.1",

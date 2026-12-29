@@ -1540,7 +1540,7 @@ all = [
     { name = "confluent-kafka" },
     { name = "connectorx" },
     { name = "daft-lance", version = "0.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "daft-lance", version = "0.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=8cb254317e4b22985dc8059afe8fc9e4a77bbbd8#8cb254317e4b22985dc8059afe8fc9e4a77bbbd8" }, marker = "python_full_version < '3.14'" },
     { name = "datasets" },
     { name = "deltalake" },
     { name = "fsspec", extra = ["http"] },
@@ -1617,7 +1617,7 @@ kafka = [
 ]
 lance = [
     { name = "daft-lance", version = "0.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "daft-lance", version = "0.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=8cb254317e4b22985dc8059afe8fc9e4a77bbbd8#8cb254317e4b22985dc8059afe8fc9e4a77bbbd8" }, marker = "python_full_version < '3.14'" },
 ]
 mcap = [
     { name = "mcap" },
@@ -1679,7 +1679,7 @@ dev = [
     { name = "clickhouse-connect" },
     { name = "connectorx" },
     { name = "daft-lance", version = "0.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "daft-lance", version = "0.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=8cb254317e4b22985dc8059afe8fc9e4a77bbbd8#8cb254317e4b22985dc8059afe8fc9e4a77bbbd8" }, marker = "python_full_version < '3.14'" },
     { name = "dask", extra = ["dataframe"] },
     { name = "databricks-sdk" },
     { name = "datasets" },
@@ -1829,7 +1829,7 @@ dev = [
     { name = "clickhouse-connect", specifier = "==1.0.1" },
     { name = "connectorx", marker = "platform_machine != 'aarch64' or sys_platform != 'linux'", specifier = "==0.4.5" },
     { name = "connectorx", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", specifier = "==0.4.5" },
-    { name = "daft-lance", marker = "python_full_version < '3.14'", specifier = "==0.6.0" },
+    { name = "daft-lance", marker = "python_full_version < '3.14'", git = "https://github.com/gurdasnijor/daft-lance?rev=8cb254317e4b22985dc8059afe8fc9e4a77bbbd8" },
     { name = "daft-lance", marker = "python_full_version >= '3.14'", specifier = "==0.3.2" },
     { name = "dask", extras = ["dataframe"], specifier = "==2025.11.0" },
     { name = "databricks-sdk", specifier = "==0.110.0" },
@@ -1943,7 +1943,7 @@ wheels = [
 [[package]]
 name = "daft-lance"
 version = "0.6.0"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/gurdasnijor/daft-lance?rev=8cb254317e4b22985dc8059afe8fc9e4a77bbbd8#8cb254317e4b22985dc8059afe8fc9e4a77bbbd8" }
 resolution-markers = [
     "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
     "python_full_version == '3.13.*' and platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -1970,10 +1970,6 @@ dependencies = [
     { name = "lance-namespace", version = "0.13.0", source = { registry = "https://pypi.org/simple" } },
     { name = "lance-namespace-urllib3-client", version = "0.13.0", source = { registry = "https://pypi.org/simple" } },
     { name = "pylance", version = "15.0.0", source = { registry = "https://pypi.org/simple" } },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d4/87/38ede39de6b4528b3ce31ec8e9de64ef05ea33d02cc3aa5d41feb7966412/daft_lance-0.6.0.tar.gz", hash = "sha256:0a804755df3d6fdfff5bd8f5c610563326166badf638dc26a1eae670073da819", size = 226709, upload-time = "2026-10-08T18:55:25.788Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a5/a4/6a95e4d0bdca0a4683937cca7975b32e2e9918852a58580b88ea6595a556/daft_lance-0.6.0-py3-none-any.whl", hash = "sha256:8fdefcd501f124aeaace4188bb5c82386c9b2ddfe9cfb3ea80d7dc4c309f1531", size = 71081, upload-time = "2026-10-08T18:55:24.544Z" },
 ]
 
 [[package]]
