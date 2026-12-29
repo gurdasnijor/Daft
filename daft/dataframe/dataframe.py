@@ -1349,7 +1349,7 @@ class DataFrame:
             mode (str, optional): Operation mode of the write. `append` or `overwrite` Iceberg Table. Defaults to `append`.
             io_config (IOConfig, optional): A custom IOConfig to use when accessing Iceberg object storage data. If provided, configurations set in `table` are ignored.
             snapshot_properties (dict[str, str], optional): Optional snapshot properties to set while writing to the table. Keys with prefix ``daft.idempotence-`` are reserved.
-            checkpoint (IdempotentCommit, optional): Bundled checkpoint store + idempotence key for an idempotent commit. When provided, the snapshot summary is tagged with ``daft.idempotence-key`` and retries with the same key recognize the prior attempt without producing a duplicate snapshot. Only ``mode='append'`` is supported. Requires the Ray runner.
+            checkpoint (IdempotentCommit, optional): Bundled checkpoint store + idempotence key for an idempotent commit. When provided, the snapshot summary is tagged with ``daft.idempotence-key`` and retries with the same key recognize the prior attempt without producing a duplicate snapshot. Only ``mode='append'`` is supported.
             overwrite_filter (str | Expression, optional): Only valid with ``mode='overwrite'``. Restricts the delete to the rows matching the predicate instead of replacing the whole table. Accepts a Daft expression (e.g. ``col("dt") == "2024-01-01"``) or an Iceberg predicate string (e.g. ``"dt = '2024-01-01'"``). Requires pyiceberg>=0.7.0. Defaults to None.
             validate_overwrite_filter (bool, optional): Only used alongside ``overwrite_filter``. When True, the write fails if any data file it produces may hold rows outside the filter. Defaults to True.
 
@@ -1850,7 +1850,7 @@ class DataFrame:
             allow_unsafe_rename (bool, optional): Whether to explicitly allow unsafe rename when writing to S3
                 or local disk. Defaults to False.
             io_config (IOConfig, optional): configurations to use when interacting with remote storage.
-            checkpoint (IdempotentCommit, optional): Bundled checkpoint store + idempotence key for an idempotent commit. When provided, the Delta commit's ``custom_metadata`` is tagged with ``daft.idempotence-key`` and retries with the same key recognize the prior attempt without producing a duplicate commit. Only ``mode='append'`` is supported. Requires the Ray runner.
+            checkpoint (IdempotentCommit, optional): Bundled checkpoint store + idempotence key for an idempotent commit. When provided, the Delta commit's ``custom_metadata`` is tagged with ``daft.idempotence-key`` and retries with the same key recognize the prior attempt without producing a duplicate commit. Only ``mode='append'`` is supported.
 
         Returns:
             DataFrame: The operations that occurred with this write.
@@ -3321,9 +3321,9 @@ class DataFrame:
     ) -> "DataFrame":
         """Filter out rows whose key(s) already exist in existing data (i.e., already processed rows).
 
-        This method reads existing data from the given path(s), builds a Ray actor-backed
-        distributed key filter from the existing key columns, and filters the current
-        DataFrame to only include rows whose key(s) are not present in the existing data.
+        The native runner uses a local hash anti-join against the existing keys.
+        The Ray runner distributes those keys across actors. Worker and batch
+        settings for the actors apply only to Ray.
         This is useful for incremental data processing pipelines where you want to avoid
         re-processing data that has already been written.
 

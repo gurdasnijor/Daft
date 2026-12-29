@@ -10,7 +10,7 @@ Checkpointing offers two guarantees:
 
 1. Upon rerunning a pipeline, inputs that were processed in a previous run are filtered out.
 
-2. Idempotent commits: For Iceberg and Delta Lake writes, destination tables will resolve to the same state regardless if the job ran once or 15 times.
+2. Idempotent commits: For Iceberg, Delta Lake and Lance appends, destination tables will resolve to the same state regardless if the job ran once or 15 times.
 
 The first guarantee applies to all write methods that support checkpointing, but the second guarantee is necessarily limited to transactional table formats like Iceberg and Delta Lake since it takes advantage of the underlying catalogs. No duplicate snapshots, no double-committed rows. The connector pages cover which sinks support this and the per-sink details.
 
@@ -18,7 +18,7 @@ The first guarantee applies to all write methods that support checkpointing, but
 
 ![Diagram: scheduler dispatches tasks to two workers; each runs Source → Anti-Join Filtering → Transform → Sink, staging keys and file references into the Checkpoint Store](../img/checkpointing.png)
 
-A run is distributed across workers by a scheduler — the diagram shows two workers, but there can be more. Each worker runs the same pipeline shape: data flows from the Source through an Anti-Join Filtering step, then through the user's Transform operations, and finally into the Sink. The Checkpoint Store sits alongside, collecting records as the pipeline runs.
+On Ray, the scheduler distributes the run across workers. Each worker runs the same pipeline shape: data flows from the Source through an Anti-Join Filtering step, then through the user's Transform operations, and finally into the Sink. The Checkpoint Store sits alongside, collecting records as the pipeline runs.
 
 - **Anti-Join Filtering** — the skip mechanism. Consults the Checkpoint Store and drops source rows whose keys are already recorded there. New rows pass through, and their keys get staged into the store.
 - **Sink** — writes the actual data files to the destination (S3 or the table's warehouse path). The bytes themselves don't go through the Checkpoint Store; only file references do.
@@ -51,6 +51,22 @@ Imagine you are running a distributed pipeline that embeds millions of markdown 
 
 On a rerun with the same checkpoint store and idempotence key, Daft skips inputs already recorded in the store and avoids landing a duplicate Iceberg snapshot.
 
+### Native Lance appends
+
+Use a dedicated store for the destination. Read a pinned source version with a stable, unique key. Reuse the commit key for a retry of that batch and choose a new one for the next batch. The destination must already exist.
+
+```python
+import daft
+
+store = daft.CheckpointStore("file:///data/checkpoints/results")
+source = daft.read_lance("/data/source.lance", version=7, checkpoint=daft.CheckpointConfig(store, on="id"))
+source.write_lance(
+    "/data/results.lance", mode="append", checkpoint=daft.IdempotentCommit(store, "source-v7")
+)
+```
+
+Run the write directly on the checkpointed plan. A separate action such as `collect()` can seal keys without staging destination files. A subsequent read with the same store skips those keys. SQL inserts do not automatically attach a checkpoint.
+
 ## Scope of the Guarantees
 
 **Exactly-once is about the commit, not the pipeline.** The guarantee applies to the committed output, not to every operation that ran on the way there. If a UDF in the middle of a pipeline calls an external API and the run crashes before commit, the next run will call it again — Daft can't unwind an HTTP request that's already gone out. Cost models that assume the pipeline is exactly-once will be wrong.
@@ -66,7 +82,7 @@ On a rerun with the same checkpoint store and idempotence key, Daft skips inputs
 
 - **Source needs an `on=` key column.** A column that uniquely identifies a source input. Must exist in the source schema.
 
-- **Ray runner only.** Checkpointing is gated to Flotilla (the Ray-backed runner). The native runner raises if you try to use it.
+- **Native memory and recovery.** The native runner uses a local hash anti-join against sealed keys. Budget memory for those keys on one machine. Ray actor settings have no effect on native execution. Native seals a checkpoint for the whole input when it finishes. A failure before that point can repeat all work in the run, even across multiple source files.
 
 - **Single-writer concurrency.** At most one Python process per logical commit. The retry loop is defensive against transient catalog errors, not against two processes racing the same commit.
 

@@ -9,10 +9,6 @@ the same commit reuse the key. Recovery walks Delta commit history for
 Single-commit invariant — every test asserts that a logical run lands
 exactly one new Delta commit tagged with the call's idempotence key.
 
-The checkpoint-aware source filter (``daft.read_parquet(checkpoint=...)``)
-runs only on the Ray runner, so these tests are skipped on the native
-runner.
-
 Optional: set ``CHECKPOINTING_TEST_BUCKET`` (and ensure ``AWS_REGION`` /
 AWS auth are exported) to route fixtures through real S3 instead of the
 local filesystem. CI defaults to local; S3 is opt-in.
@@ -30,13 +26,8 @@ import daft
 deltalake = pytest.importorskip("deltalake")
 
 from daft.daft import CheckpointStatus
+from tests.conftest import get_tests_daft_runner_name
 from tests.io._s3_helpers import S3_BUCKET, delta_storage_options, s3_io_config, s3_uri
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("DAFT_RUNNER") != "ray",
-    reason="checkpoint+write_deltalake requires Ray runner",
-)
-
 
 IDEMPOTENCE_KEY = "test-run-2026-05-08"
 
@@ -503,7 +494,11 @@ def test_multi_partition_recovery_after_crash_between_stage_and_commit(
     delta_table.update_incremental()
     version_pre_crash = delta_table.version()
     pending = [c for c in checkpoint_store.list_checkpoints() if c.status == CheckpointStatus.Checkpointed]
-    assert len(pending) > 1
+    # Native seals one input for the full plan. Ray seals each completed task.
+    if get_tests_daft_runner_name() == "native":
+        assert len(pending) == 1
+    else:
+        assert len(pending) > 1
 
     daft.read_parquet(
         f"{inp_dir}/**", checkpoint=daft.CheckpointConfig(store=checkpoint_store, on="file_id")

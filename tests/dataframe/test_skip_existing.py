@@ -106,7 +106,6 @@ def build_df_ids_sequential(n: int = 10) -> daft.DataFrame:
 
 
 @pytest.mark.parametrize("fmt", [FileFormat.Csv, FileFormat.Parquet, FileFormat.Json])
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_e2e(tmp_path: Path, fmt):
     """Goal: end-to-end verification of skip_existing behavior."""
     cfg = {"key_column": "id"}
@@ -127,7 +126,6 @@ def test_skip_existing_e2e(tmp_path: Path, fmt):
 
 
 @pytest.mark.parametrize("fmt", [FileFormat.Csv, FileFormat.Parquet, FileFormat.Json])
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_e2e_with_custom_cpus_per_worker(tmp_path: Path, fmt):
     """Goal: end-to-end verification of skip_existing behavior."""
     cfg = {"key_column": "id", "num_workers": 4, "cpus_per_worker": 0.5}
@@ -150,7 +148,6 @@ def test_skip_existing_e2e_with_custom_cpus_per_worker(tmp_path: Path, fmt):
 
 @pytest.mark.parametrize("input_fmt", [FileFormat.Csv, FileFormat.Parquet, FileFormat.Json])
 @pytest.mark.parametrize("output_fmt", [FileFormat.Csv, FileFormat.Parquet, FileFormat.Json])
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_multi_format(tmp_path: Path, input_fmt, output_fmt):
     """Goal: end-to-end cross-format verification (read from fmts x write to fmts)."""
     df_src = build_df_ids_sequential(200)
@@ -170,7 +167,6 @@ def test_skip_existing_multi_format(tmp_path: Path, input_fmt, output_fmt):
     helper_assert_data_equal(df_in, df_out, key_cols=("id",))
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_from_glob_path(tmp_path: Path):
     """Goal: verify from_glob_path + skip_existing only appends missing keys in single-source.
 
@@ -204,7 +200,6 @@ def test_skip_existing_from_glob_path(tmp_path: Path):
     assert len(set(paths)) == 10
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_single_source_with_filter_op(tmp_path: Path):
     dest = tmp_path / "existing_single_with_filter"
     cfg = {"key_column": "id"}
@@ -220,7 +215,6 @@ def test_skip_existing_single_source_with_filter_op(tmp_path: Path):
     assert len(metrics["rows"]) == 15, f"rows mismatch: {len(metrics['rows'])}"
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_single_source_with_show_and_collect_op(tmp_path: Path):
     dest = tmp_path / "existing_single_with_show"
     cfg = {"key_column": "id"}
@@ -240,7 +234,6 @@ def test_skip_existing_single_source_with_show_and_collect_op(tmp_path: Path):
     assert all(v == 1 for v in metrics["id_counts"].values()), f"id_counts mismatch: {metrics['id_counts']}"
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_single_source_with_write_op(tmp_path: Path):
     dest_1 = tmp_path / "existing_single_with_write_1"
     dest_2 = tmp_path / "existing_single_with_write_2"
@@ -262,7 +255,6 @@ def test_skip_existing_single_source_with_write_op(tmp_path: Path):
     assert len(metrics["rows"]) == 1, f"rows mismatch: {len(metrics['rows'])}"
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_single_source_with_repartition_and_into_batches_op(tmp_path: Path):
     dest_1 = tmp_path / "existing_single_with_repartition_1"
     dest_2 = tmp_path / "existing_single_with_repartition_2"
@@ -288,7 +280,6 @@ def test_skip_existing_single_source_with_repartition_and_into_batches_op(tmp_pa
 # ========== Tests: skip_existing API ==========
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_multiple_calls_chain_semantics(tmp_path: Path):
     df = daft.from_pydict({"id": [1, 2, 3], "val": ["a", "b", "c"]})
     ckpt_a = tmp_path / "ckpt_a"
@@ -307,7 +298,6 @@ def test_skip_existing_multiple_calls_chain_semantics(tmp_path: Path):
     assert out.select("id").to_pydict()["id"] == [3]
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_multiple_calls_distinct_key_columns_are_applied_in_order(tmp_path: Path):
     df = daft.from_pydict({"id": [1, 2, 3], "path": ["a", "b", "c"]})
     ckpt_id = tmp_path / "ckpt_id"
@@ -326,7 +316,6 @@ def test_skip_existing_multiple_calls_distinct_key_columns_are_applied_in_order(
     assert out.select("id").to_pydict()["id"] == [3]
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_on_both_join_branches_maps_to_correct_inputs(tmp_path: Path):
     left = daft.from_pydict({"id": [1, 2, 3], "l": ["l1", "l2", "l3"]})
     right = daft.from_pydict({"rid": [1, 2, 3], "r": ["r1", "r2", "r3"]})
@@ -345,7 +334,6 @@ def test_skip_existing_on_both_join_branches_maps_to_correct_inputs(tmp_path: Pa
     assert out.select("id").to_pydict()["id"] == [3]
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_multiple_calls_are_cumulative(tmp_path: Path):
     df = daft.from_pydict({"id": [1, 2, 3], "val": ["a", "b", "c"]})
     ckpt_a = tmp_path / "a"
@@ -364,7 +352,6 @@ def test_skip_existing_multiple_calls_are_cumulative(tmp_path: Path):
     assert out.select("id").to_pydict()["id"] == [3]
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_multiple_paths_single_call(tmp_path: Path):
     df = daft.from_pydict({"id": [1, 2, 3], "val": ["a", "b", "c"]})
     ckpt_a = tmp_path / "ckpt_a_multi"
@@ -379,7 +366,6 @@ def test_skip_existing_multiple_paths_single_call(tmp_path: Path):
     assert out.select("id").to_pydict()["id"] == [3]
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_csv_reader_args_applied(tmp_path: Path):
     ckpt_dir = tmp_path / "ckpt_csv_custom_delim"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -397,7 +383,6 @@ def test_skip_existing_csv_reader_args_applied(tmp_path: Path):
 
 
 @pytest.mark.parametrize("fmt_alias", ["jsonl", "ndjson"])
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_jsonl_and_ndjson_format_aliases(tmp_path: Path, fmt_alias: str):
     ckpt_dir = tmp_path / f"ckpt_{fmt_alias}_alias"
     seed_df = daft.from_pydict({"id": [1, 2], "val": ["a", "b"]})
@@ -427,7 +412,6 @@ def test_skip_existing_missing_path_returns_self(tmp_path: Path):
     assert result_df is df
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_partial_missing_paths_uses_existing_paths(tmp_path: Path):
     existing_dir = tmp_path / "existing_path"
     missing_dir = tmp_path / "missing_path"
@@ -448,7 +432,6 @@ def test_skip_existing_partial_missing_paths_uses_existing_paths(tmp_path: Path)
     assert result.select("id").to_pydict()["id"] == [3]
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_composite_key_filters_correctly(tmp_path: Path):
     fmt = FileFormat.Parquet
     root_dir = tmp_path / "existing_keys_composite"
@@ -473,7 +456,6 @@ def test_skip_existing_composite_key_filters_correctly(tmp_path: Path):
     assert len(out["id"]) == 6
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_empty_key_list_raises(tmp_path: Path):
     df = daft.from_pydict({"id": [1], "val": ["a"]})
     existing_dir = tmp_path / "a"
@@ -484,14 +466,12 @@ def test_skip_existing_empty_key_list_raises(tmp_path: Path):
         df.skip_existing(existing_path=existing_dir, key_column=[], file_format="parquet").collect()
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_invalid_format_string_raises(tmp_path: Path):
     df = daft.from_pydict({"id": [1], "val": ["a"]})
     with pytest.raises(ValueError, match=r"\[skip_existing\] Unsupported format"):
         df.skip_existing(existing_path=tmp_path / "a", key_column="id", file_format="orc").collect()
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_invalid_num_workers_raises(tmp_path: Path):
     df = daft.from_pydict({"id": [1], "val": ["a"]})
     existing_dir = tmp_path / "a"
@@ -500,7 +480,6 @@ def test_skip_existing_invalid_num_workers_raises(tmp_path: Path):
         df.skip_existing(existing_path=existing_dir, key_column="id", file_format="parquet", num_workers=0).collect()
 
 
-@pytest.mark.skipif(get_tests_daft_runner_name() != "ray", reason="requires Ray Runner to be in use")
 def test_skip_existing_invalid_cpus_per_worker_raises(tmp_path: Path):
     df = daft.from_pydict({"id": [1], "val": ["a"]})
     existing_dir = tmp_path / "a"
@@ -590,3 +569,10 @@ def test_skip_existing_first_query_in_fresh_process(tmp_path: Path) -> None:
     )
 
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\n\nstderr:\n{proc.stderr}"
+
+
+def test_skip_existing_preserves_nullable_integer_keys(tmp_path: Path):
+    existing = daft.from_pydict({"id": [2**53 + 1, None]})
+    existing.write_parquet(str(tmp_path))
+    df = daft.from_pydict({"id": [2**53, 2**53 + 1, None]})
+    assert df.skip_existing(tmp_path, "id", file_format="parquet").to_pylist() == [{"id": 2**53}]

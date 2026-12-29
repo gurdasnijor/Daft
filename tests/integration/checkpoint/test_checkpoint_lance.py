@@ -1,8 +1,6 @@
-"""End-to-end Lance append recovery on a local Ray cluster with shared storage."""
+"""End-to-end Lance append recovery on local storage."""
 
 from __future__ import annotations
-
-import os
 
 import pyarrow as pa
 import pytest
@@ -10,10 +8,7 @@ import pytest
 import daft
 from daft.daft import CheckpointFileFormat
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(os.environ.get("DAFT_RUNNER") != "ray", reason="Checkpointing requires Ray"),
-]
+pytestmark = pytest.mark.integration
 
 
 @pytest.mark.parametrize("stop_before_commit", [False, True])
@@ -52,3 +47,59 @@ def test_lance_checkpoint_retry(tmp_path, stop_before_commit):
         assert result.to_pydict()["version"] == [2]
         assert lance.dataset(target).to_table().to_pydict() == {"id": [1, 2]}
         assert not store.get_checkpointed_files()
+
+
+@pytest.mark.parametrize("filter_first_batch", [False, True])
+def test_lance_checkpoint_new_batch(tmp_path, filter_first_batch):
+    import lance
+
+    source = tmp_path / "source.lance"
+    target = tmp_path / "target.lance"
+    data = pa.table({"id": [1, 2]})
+    lance.write_dataset(data, source)
+    lance.write_dataset(data.schema.empty_table(), target)
+
+    def append(batch, threshold):
+        store = daft.CheckpointStore((tmp_path / "checkpoints").as_uri())
+        frame = daft.read_lance(source, checkpoint=daft.CheckpointConfig(store, on="id"))
+        frame.where(daft.col("id") > threshold).write_lance(
+            target, mode="append", checkpoint=daft.IdempotentCommit(store, batch)
+        )
+
+    append("first", 2 if filter_first_batch else 0)
+    assert lance.dataset(target).version == (1 if filter_first_batch else 2)
+    lance.write_dataset(pa.table({"id": [3]}), source, mode="append")
+    append("second", 0)
+    append("second", 0)
+    result = lance.dataset(target)
+    assert result.version == (2 if filter_first_batch else 3)
+    assert sorted(result.to_table()["id"].to_pylist()) == ([3] if filter_first_batch else [1, 2, 3])
+
+
+def test_lance_checkpoint_rebuild_seeds_fresh_store(tmp_path):
+    """Publish the generation only after evaluating its checkpointed source."""
+    import lance
+
+    source = tmp_path / "source.lance"
+    target = tmp_path / "target.lance"
+    lance.write_dataset(pa.table({"id": [1, 2]}), source)
+
+    def read(store):
+        return daft.read_lance(source, checkpoint=daft.CheckpointConfig(store, on="id"))
+
+    for generation, mode in enumerate(["create", "overwrite"]):
+        path = (tmp_path / f"generation-{generation}").as_uri()
+        store = daft.CheckpointStore(path)
+        # Collecting this new generation seals the keys before publishing
+        # the rows. A failed publication must abandon the private store.
+        snapshot = read(store).collect()
+        schema = snapshot.schema().to_pyarrow_schema().with_metadata({b"store": path.encode()})
+        snapshot.write_lance(target, mode=mode, schema=schema)
+        published = lance.dataset(target)
+        assert published.schema.metadata[b"store"] == path.encode()
+        recovered = daft.CheckpointStore(published.schema.metadata[b"store"].decode())
+        lance.write_dataset(pa.table({"id": [generation + 3]}), source, mode="append")
+        read(recovered).write_lance(
+            target, mode="append", checkpoint=daft.IdempotentCommit(recovered, f"batch-{generation}")
+        )
+        assert sorted(lance.dataset(target).to_table()["id"].to_pylist()) == list(range(1, generation + 4))

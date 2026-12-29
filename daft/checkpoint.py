@@ -89,8 +89,8 @@ class CheckpointConfig:
         store: The :class:`CheckpointStore` holding sealed keys.
         on: Name of the source column that uniquely identifies inputs (e.g.
             a file hash or document ID). Must exist in the source schema.
-        settings: Optional tuning for the key-filtering anti-join. Defaults
-            to engine-chosen values when omitted.
+        settings: Optional tuning for Ray key-filter actors. The native
+            runner keeps the sealed keys in a local hash table.
 
     Example:
         >>> store = daft.CheckpointStore("s3://bucket/ckpt")

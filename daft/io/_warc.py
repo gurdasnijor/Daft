@@ -39,7 +39,7 @@ def read_warc(
             Defaults to None, which will let Daft decide based on the runner it is currently using.
         checkpoint: Optional :class:`daft.CheckpointConfig` for progress tracking across runs. Bundles the
             checkpoint store, the source key column (``on=``), and optional anti-join tuning. Rows whose key
-            already exists in the store are skipped on re-run. Requires the Ray runner.
+            already exists in the store are skipped on re-run.
 
     Returns:
         DataFrame: parsed DataFrame with mandatory metadata columns ("WARC-Record-ID", "WARC-Type", "WARC-Date", "Content-Length"), one optional

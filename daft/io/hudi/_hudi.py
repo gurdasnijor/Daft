@@ -27,7 +27,7 @@ def read_hudi(
         io_config: A custom IOConfig to use when accessing Hudi table object storage data. Defaults to None.
         checkpoint: Optional :class:`daft.CheckpointConfig` for progress tracking across runs. Bundles the
             checkpoint store, the source key column (``on=``), and optional anti-join tuning. Rows whose key
-            already exists in the store are skipped on re-run. Requires the Ray runner.
+            already exists in the store are skipped on re-run.
 
     Returns:
         DataFrame: A DataFrame with the schema converted from the specified Hudi table.

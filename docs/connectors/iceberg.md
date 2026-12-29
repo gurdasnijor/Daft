@@ -220,7 +220,7 @@ For older commits, walk `table.metadata.snapshots` (order isn't guaranteed — s
 
 ### Constraints
 
-These are constraints specific to the Iceberg connector. Daft-wide constraints (Ray runner, map-only pipelines, single-writer concurrency, etc.) are in the [user guide's Limitations section](../use-case/checkpointing.md#limitations).
+These are constraints specific to the Iceberg connector. Daft-wide constraints (map-only pipelines, single-writer concurrency, etc.) are in the [user guide's Limitations section](../use-case/checkpointing.md#limitations).
 
 - **`mode='append'` only.** `mode='overwrite'` with `checkpoint=` raises `NotImplementedError`.
 - **Reserved `daft.idempotence-*` property prefix.** Keys in `snapshot_properties` that start with this prefix raise `ValueError` — Daft uses this namespace internally.

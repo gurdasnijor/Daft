@@ -2,9 +2,6 @@
 
 The helpers are sink-agnostic and load-bearing for both
 ``write_iceberg(checkpoint=)`` and ``write_deltalake(checkpoint=)``.
-Integration coverage through those write paths is Ray-only and slow;
-these unit tests pin the helper contracts directly so a future
-refactor gets fast, runner-independent feedback.
 """
 
 from __future__ import annotations

@@ -45,7 +45,7 @@ def read_json(
         skip_empty_files: Whether to skip empty files when reading. Defaults to False.
         checkpoint: Optional :class:`daft.CheckpointConfig` for progress tracking across runs. Bundles the
             checkpoint store, the source key column (``on=``), and optional anti-join tuning. Rows whose key
-            already exists in the store are skipped on re-run. Requires the Ray runner.
+            already exists in the store are skipped on re-run.
 
     Returns:
         DataFrame: parsed DataFrame

@@ -63,7 +63,14 @@ class KeySpec:
         if self.is_composite:
             keys = input.to_pylist()
             return _composite_keys_to_numpy(keys, self.composite_key_fields)
-        return input.to_arrow().to_numpy(zero_copy_only=False)
+        array = input.to_arrow()
+        if array.null_count:
+            from daft.dependencies import np
+
+            # NumPy converts nullable integers to floats, losing precision and
+            # turning None into NaN, which never matches a previously seen key.
+            return np.asarray(array.to_pylist(), dtype=object)
+        return array.to_numpy(zero_copy_only=False)
 
 
 def _composite_keys_to_numpy(keys: list[Any], composite_key_fields: tuple[str, ...]) -> np.ndarray:  # type: ignore[type-arg, unused-ignore]

@@ -439,12 +439,9 @@ fn translate_helper(
                             "Sort merge join is not supported on the native runner, falling back to hash join."
                         );
                     }
-                    JoinStrategy::KeyFiltering => {
-                        return Err(DaftError::not_implemented(
-                            "JoinStrategy::KeyFiltering is only supported on the Ray runner. Please use daft.set_runner_ray().",
-                        ));
-                    }
-                    _ => {}
+                    // Key filtering is an anti join. Native execution builds the
+                    // right-side hash set locally instead of using Ray actors.
+                    JoinStrategy::Hash | JoinStrategy::Cross | JoinStrategy::KeyFiltering => {}
                 }
             }
             let (left_plan, mut left_inputs) = translate_helper(&join.left, source_counter, psets)?;

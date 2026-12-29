@@ -149,7 +149,7 @@ def read_iceberg(
         io_config (IOConfig, optional): A custom IOConfig to use when accessing Iceberg object storage data. If provided, configurations set in `table` are ignored.
         checkpoint: Optional :class:`daft.CheckpointConfig` for progress tracking across runs. Bundles the
             checkpoint store, the source key column (``on=``), and optional anti-join tuning. Rows whose key
-            already exists in the store are skipped on re-run. Requires the Ray runner.
+            already exists in the store are skipped on re-run.
         ignore_corrupt_files (bool): If True, silently skip corrupt or unreadable data files
             instead of raising an error. Skipped files are recorded in ``df.skipped_corrupt_files``
             after collection. Defaults to False.
