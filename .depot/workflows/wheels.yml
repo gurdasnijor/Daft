@@ -3,6 +3,18 @@ name: Daft wheels
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - .depot/workflows/wheels.yml
+      - .cargo/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - src/**
+      - daft/**
+      - tests/**
+      - pyproject.toml
+      - uv.lock
   workflow_dispatch:
 
 permissions:
@@ -14,19 +26,20 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: depot-ubuntu-24.04-64
-            arch: x86_64
-            manylinux: "2_24"
+        os: [depot-ubuntu-24.04-64, depot-macos-26]
+        event: ["${{ github.event_name }}"]
+        exclude:
           - os: depot-macos-26
-            arch: aarch64
-            manylinux: auto
+            event: pull_request
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
+      ARCH: ${{ matrix.os == 'depot-macos-26' && 'aarch64' || 'x86_64' }}
+      MANYLINUX: ${{ matrix.os == 'depot-macos-26' && 'auto' || '2_24' }}
       DAFT_ANALYTICS_ENABLED: "0"
       RUST_DAFT_PKG_BUILD_TYPE: release
     steps:
@@ -70,7 +83,7 @@ jobs:
             .wheel-cargo/git/db
             .wheel-cargo/registry/index
             .wheel-cargo/registry/cache
-          key: daft-rust-v1-${{ matrix.os }}-${{ matrix.manylinux }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          key: daft-rust-v1-${{ matrix.os }}-${{ env.MANYLINUX }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Stamp the wheel and read the tested connector from uv.lock
         run: |
           export BUILD
@@ -96,8 +109,8 @@ jobs:
         with:
           # The action excludes the host CARGO_HOME from Docker's environment.
           before-script-linux: export CARGO_HOME="$PWD/.wheel-cargo"
-          target: ${{ matrix.arch }}
-          manylinux: ${{ matrix.manylinux }}
+          target: ${{ env.ARCH }}
+          manylinux: ${{ env.MANYLINUX }}
           args: --locked -i python3.12 --release --out dist
       - name: Exercise the installed pair outside the source tree
         env:
@@ -121,7 +134,7 @@ jobs:
           cat SOURCES SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
-          name: daft-${{ matrix.arch }}
+          name: daft-${{ env.ARCH }}
           path: dist/
           if-no-files-found: error
       - uses: actions/cache/save@v6

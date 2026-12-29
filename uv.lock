@@ -1540,7 +1540,7 @@ all = [
     { name = "confluent-kafka" },
     { name = "connectorx" },
     { name = "daft-lance", version = "0.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#3d6a9738a351c9ad25fc3012b326177c2e3421c0" }, marker = "python_full_version < '3.14'" },
+    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#eefc4abd09156274c545ff21e7ad643327576fcc" }, marker = "python_full_version < '3.14'" },
     { name = "datasets" },
     { name = "deltalake" },
     { name = "fsspec", extra = ["http"] },
@@ -1617,7 +1617,7 @@ kafka = [
 ]
 lance = [
     { name = "daft-lance", version = "0.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#3d6a9738a351c9ad25fc3012b326177c2e3421c0" }, marker = "python_full_version < '3.14'" },
+    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#eefc4abd09156274c545ff21e7ad643327576fcc" }, marker = "python_full_version < '3.14'" },
 ]
 mcap = [
     { name = "mcap" },
@@ -1679,7 +1679,7 @@ dev = [
     { name = "clickhouse-connect" },
     { name = "connectorx" },
     { name = "daft-lance", version = "0.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
-    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#3d6a9738a351c9ad25fc3012b326177c2e3421c0" }, marker = "python_full_version < '3.14'" },
+    { name = "daft-lance", version = "0.6.0", source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#eefc4abd09156274c545ff21e7ad643327576fcc" }, marker = "python_full_version < '3.14'" },
     { name = "dask", extra = ["dataframe"] },
     { name = "databricks-sdk" },
     { name = "datasets" },
@@ -1943,7 +1943,7 @@ wheels = [
 [[package]]
 name = "daft-lance"
 version = "0.6.0"
-source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#3d6a9738a351c9ad25fc3012b326177c2e3421c0" }
+source = { git = "https://github.com/gurdasnijor/daft-lance?rev=main#eefc4abd09156274c545ff21e7ad643327576fcc" }
 resolution-markers = [
     "python_full_version == '3.13.*' and platform_machine == 'aarch64' and sys_platform == 'linux'",
     "python_full_version == '3.13.*' and platform_machine == 'x86_64' and sys_platform == 'linux'",
