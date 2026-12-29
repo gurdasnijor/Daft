@@ -29,10 +29,10 @@ pub(crate) fn execute_statement(
     // statement at a time so views and committed tables are visible immediately.
     let statements = SQLPlanner::parse_statements(statement)?;
     let mut result = None;
-    for statement in statements {
+    for statement in &statements {
         let stmt = SQLPlanner::new(sess)
-            .with_ctes(ctes.clone())
-            .plan_statement(&statement)?;
+            .with_ctes(&ctes)
+            .plan_statement(statement)?;
         result = execute(sess, stmt)?;
     }
     Ok(result)
@@ -113,6 +113,15 @@ fn execute_create_table(
     create_table: statement::CreateTable,
 ) -> SQLPlannerResult<Option<DataFrame>> {
     let name = &create_table.name;
+
+    if create_table.temporary {
+        #[cfg(feature = "python")]
+        if let TableSource::View(query) = create_table.source {
+            sess.materialize_temp_table(name.name(), query, create_table.if_not_exists)?;
+            return Ok(None);
+        }
+        unsupported_sql_err!("Temporary tables require AS SELECT and the Python runner");
+    }
 
     // Resolve the catalog and identifier.
     let (catalog, ident) = if name.has_qualifier() {

@@ -224,9 +224,7 @@ class Catalog(ABC):
         return catalog
 
     @staticmethod
-    def from_lance(
-        namespace_impl: str, namespace_properties: dict[str, str], namespace: Sequence[str] = ()
-    ) -> Catalog:
+    def from_lance(namespace_impl: str, namespace_properties: dict[str, str], namespace: Sequence[str] = ()) -> Catalog:
         """Attach one existing Lance namespace as a flat catalog for reads, creation and appends.
 
         Requires daft-lance 0.6 or later. Pass the same implementation and properties

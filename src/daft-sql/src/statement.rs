@@ -66,6 +66,7 @@ pub struct Use {
 pub struct CreateTable {
     pub name: Identifier,
     pub source: TableSource,
+    pub temporary: bool,
     pub if_not_exists: bool,
 }
 
@@ -352,8 +353,8 @@ impl SQLPlanner<'_> {
         if create_table.or_replace {
             unsupported_sql_err!("CREATE OR REPLACE TABLE is not supported");
         }
-        if create_table.temporary {
-            unsupported_sql_err!("CREATE TEMPORARY TABLE is not supported");
+        if create_table.temporary && create_table.query.is_none() {
+            unsupported_sql_err!("CREATE TEMP TABLE requires AS SELECT");
         }
         if create_table.external {
             unsupported_sql_err!("CREATE EXTERNAL TABLE is not supported");
@@ -384,9 +385,13 @@ impl SQLPlanner<'_> {
         let name = self.normalize(&create_table.name)?;
 
         if let Some(query) = &create_table.query {
+            if create_table.temporary && name.has_qualifier() {
+                unsupported_sql_err!("Temporary tables require an unqualified name");
+            }
             return Ok(Statement::CreateTable(CreateTable {
                 name,
                 source: self.plan_select(query)?.into(),
+                temporary: create_table.temporary,
                 if_not_exists: create_table.if_not_exists,
             }));
         }
@@ -423,6 +428,7 @@ impl SQLPlanner<'_> {
         Ok(Statement::CreateTable(CreateTable {
             name,
             source: TableSource::Schema(schema.into()),
+            temporary: false,
             if_not_exists: create_table.if_not_exists,
         }))
     }

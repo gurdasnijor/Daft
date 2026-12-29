@@ -102,3 +102,18 @@ def test_lance_namespace_script(tmp_path):
 
     saved = lance.dataset(namespace_client=client, table_id=["analytics", "results"])
     assert saved.to_table().to_pydict() == {"part": [4, 5], "label": ["left", "right"]}
+
+
+def test_temp_table_is_materialized_without_catalog():
+    with daft.Session() as s:
+        s.sql("""
+            CREATE VIEW original AS SELECT 3 AS n;
+            CREATE TEMP TABLE cache AS SELECT * FROM original;
+            CREATE TEMP TABLE IF NOT EXISTS cache AS SELECT 0 AS n;
+            INSERT INTO cache SELECT 4 AS n;
+        """)
+        assert s.sql("SELECT * FROM cache ORDER BY n").to_pydict() == {"n": [3, 4]}
+        assert s.current_catalog() is None
+        with pytest.raises(Exception, match="already exists"):
+            s.sql("CREATE TEMP TABLE cache AS SELECT 7 AS n")
+    assert not daft.Session().has_table("cache")

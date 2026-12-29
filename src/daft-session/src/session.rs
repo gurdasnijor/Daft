@@ -172,13 +172,33 @@ impl Session {
         if !replace && self.state().tables.contains(&name) {
             obj_already_exists_err!("Temporary table", &name.into())
         }
-        // we don't have mutable temporary tables, only immutable views over dataframes.
+        // DataFrame registrations bind a view without evaluating its plan.
         let table = match source {
             TableSource::Schema(_) => unsupported_err!("temporary table with schema"),
             TableSource::View(plan) => Arc::new(View::new(&name, plan.clone())),
         };
         self.state_mut().tables.bind(name, table.clone());
         Ok(table)
+    }
+
+    /// Evaluate the plan before publishing a mutable session table.
+    #[cfg(feature = "python")]
+    pub fn materialize_temp_table(
+        &self,
+        name: &str,
+        query: daft_logical_plan::LogicalPlanRef,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        use daft_catalog::{MemoryTable, Table};
+        if self.state().tables.contains(name) {
+            if if_not_exists {
+                return Ok(());
+            }
+            obj_already_exists_err!("Temporary table", &name.into())
+        }
+        let table = MemoryTable::new(name.to_string(), query.schema())?;
+        table.overwrite(query.into(), Default::default())?;
+        self.attach_table(Arc::new(table), name)
     }
 
     /// Returns the session's current catalog.

@@ -151,13 +151,16 @@ class Session:
     ###
 
     def sql(self, sql: str) -> DataFrame | None:
-        """Executes the SQL statement using this session.
+        """Execute a statement or semicolon-separated script in this session.
 
-        Args:
-            sql (str): input SQL statement
+        The entire script is parsed first. Each statement sees the results of
+        earlier statements. Writes run immediately and survive subsequent errors.
+        Views are session-local and lazy. Use CREATE TEMP TABLE AS SELECT to
+        evaluate a query once and retain its rows in memory.
 
         Returns:
-            DataFrame: dataframe instance if this was a data statement (DQL, DDL, DML).
+            A lazy DataFrame for the last query, or None if the final statement
+            has no result. Earlier standalone queries are not collected.
         """
         py_sess = self._session
         py_config = get_context().daft_planning_config

@@ -215,8 +215,7 @@ def test_sql_multi_statement_bindings():
     with daft.Session():
         df = daft.from_pydict({"x": [2]})
         result = daft.sql(
-            "CREATE TEMP VIEW v AS SELECT x FROM input_df; "
-            "SELECT v.x + input_df.x AS total FROM v, input_df",
+            "CREATE TEMP VIEW v AS SELECT x FROM input_df; SELECT v.x + input_df.x AS total FROM v, input_df",
             register_globals=False,
             input_df=df,
         )

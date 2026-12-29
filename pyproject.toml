@@ -114,7 +114,8 @@ dev = [
   # Ray
   "ray[data, client]==2.59.0",
   # Lance
-  "daft-lance==0.3.2",
+  "daft-lance==0.6.0; python_version < '3.14'",
+  "daft-lance==0.3.2; python_version >= '3.14'",
   # Iceberg
   "pyiceberg==0.11.1",
   "pydantic==2.12.4",

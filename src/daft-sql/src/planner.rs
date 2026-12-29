@@ -227,7 +227,7 @@ impl SQLPlanner<'_> {
     }
 
     /// Binds each CTE and returning self for use in a builder pattern.
-    pub fn with_ctes(&mut self, ctes: HashMap<String, LogicalPlanBuilder>) -> &mut Self {
+    pub fn with_ctes(&mut self, ctes: &HashMap<String, LogicalPlanBuilder>) -> &mut Self {
         // !! IMPORTANT: name resolution requires adding an alias to each CTE !!
         let ctes_with_alias = ctes
             .iter()
