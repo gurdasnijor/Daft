@@ -103,3 +103,43 @@ def test_lance_checkpoint_rebuild_seeds_fresh_store(tmp_path):
             target, mode="append", checkpoint=daft.IdempotentCommit(recovered, f"batch-{generation}")
         )
         assert sorted(lance.dataset(target).to_table()["id"].to_pylist()) == list(range(1, generation + 4))
+
+
+def test_native_retry_after_late_batch_failure(tmp_path):
+    """Upstream EOF after an exception must not seal earlier, successful batches."""
+    import lance
+    import pyarrow.parquet as pq
+
+    if daft.runners.get_or_infer_runner_type() != "native":
+        pytest.skip("The single-input completion boundary is specific to native execution")
+
+    source = str(tmp_path / "input.parquet")
+    target = tmp_path / "output.lance"
+    path = (tmp_path / "checkpoints").as_uri()
+    rows = pa.table({"id": range(100_000)})
+    pq.write_table(rows, source, row_group_size=4096)
+    lance.write_dataset(rows.slice(0, 0), target)
+
+    @daft.func.batch(return_dtype=daft.DataType.int64(), batch_size=1024)
+    def fail_last_batch(values):
+        if 99_999 in values.to_pylist():
+            raise ValueError("last batch failed")
+        return values
+
+    store = daft.CheckpointStore(path)
+    frame = daft.read_parquet(source, checkpoint=daft.CheckpointConfig(store, on="id"))
+    with pytest.raises(Exception, match="last batch failed"):
+        frame.select(fail_last_batch(daft.col("id")).alias("id")).write_lance(
+            target, mode="append", checkpoint=daft.IdempotentCommit(store, "load")
+        )
+
+    retry = daft.CheckpointStore(path)
+    assert not retry.list_checkpoints()
+    assert not retry.get_checkpointed_files()
+    assert lance.dataset(target).version == 1
+    daft.read_parquet(source, checkpoint=daft.CheckpointConfig(retry, on="id")).write_lance(
+        target, mode="append", checkpoint=daft.IdempotentCommit(retry, "load")
+    )
+    dataset = lance.dataset(target)
+    assert dataset.version == 2
+    assert dataset.to_table().sort_by("id") == rows

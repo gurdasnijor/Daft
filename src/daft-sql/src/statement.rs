@@ -75,6 +75,7 @@ pub struct CreateMaterializedView {
     pub name: Identifier,
     pub if_not_exists: bool,
     pub query: MaterializedViewQuery,
+    pub incremental_key: Option<String>,
 }
 
 /// A materialized view's query, planned for one run.
@@ -86,6 +87,7 @@ pub struct MaterializedViewQuery {
     pub plan: Select,
     /// Catalog tables the query read, by alias-qualified name, with their versions.
     pub sources: std::collections::BTreeMap<String, Option<String>>,
+    pub locations: Vec<daft_session::TableLocation>,
 }
 
 /// USE <catalog> [. <namespace>]
@@ -422,7 +424,7 @@ impl SQLPlanner<'_> {
             or_replace: false,
             materialized: true,
             secure: false,
-            options: ast::CreateTableOptions::None,
+            options,
             comment: None,
             with_no_schema_binding: false,
             temporary: false,
@@ -432,13 +434,42 @@ impl SQLPlanner<'_> {
         } = statement
         else {
             unsupported_sql_err!(
-                "Expected CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>. OR REPLACE, TEMPORARY, WITH options and other clauses are not supported"
+                "Expected CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>. OR REPLACE and TEMPORARY are unsupported"
             );
         };
         if !columns.is_empty() || !cluster_by.is_empty() {
             unsupported_sql_err!("CREATE MATERIALIZED VIEW does not support a column list");
         }
+        let incremental_key = match options {
+            ast::CreateTableOptions::None => None,
+            ast::CreateTableOptions::With(opts) => {
+                let [
+                    ast::SqlOption::KeyValue {
+                        key,
+                        value: ast::Expr::Value(value),
+                    },
+                ] = opts.as_slice()
+                else {
+                    unsupported_sql_err!(
+                        "Expected MATERIALIZED VIEW WITH (incremental_key = 'column')"
+                    );
+                };
+                match &value.value {
+                    ast::Value::SingleQuotedString(column)
+                        if key.value.eq_ignore_ascii_case("incremental_key")
+                            && !column.is_empty() =>
+                    {
+                        Some(column.clone())
+                    }
+                    _ => unsupported_sql_err!(
+                        "Expected MATERIALIZED VIEW WITH (incremental_key = 'column')"
+                    ),
+                }
+            }
+            _ => unsupported_sql_err!("Unsupported MATERIALIZED VIEW options"),
+        };
         Ok(Statement::CreateMaterializedView(CreateMaterializedView {
+            incremental_key,
             name: self.normalize(name)?,
             if_not_exists: *if_not_exists,
             query: self.plan_materialized_view_query(&query.to_string())?,
@@ -464,6 +495,7 @@ impl SQLPlanner<'_> {
         let plan = self.plan_select(&query);
         let ResolvedSources {
             tables,
+            locations,
             session_only,
         } = self.take_sources();
         let plan = plan?;
@@ -477,6 +509,7 @@ impl SQLPlanner<'_> {
             text: text.to_string(),
             plan,
             sources: tables,
+            locations,
         })
     }
 
@@ -848,7 +881,7 @@ mod test {
     fn test_create_materialized_view_rejects_unsupported_clauses() {
         for sql in [
             "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1 AS x",
-            "CREATE MATERIALIZED VIEW v WITH (incremental_key = 'x') AS SELECT 1 AS x",
+            "CREATE MATERIALIZED VIEW v WITH (incremental_key = '') AS SELECT 1 AS x",
             "CREATE MATERIALIZED VIEW v (a) AS SELECT 1 AS x",
         ] {
             let error = plan_script(sql).err().map(|e| e.to_string());

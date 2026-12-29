@@ -157,7 +157,7 @@ def test_writes_to_a_view_are_refused(sess: Session):
         sess.sql("INSERT INTO v SELECT 9 AS id, 'z' AS s")
     with pytest.raises(Exception, match="materialized view"):
         sess.get_table("v").append(extra)
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="materialized view|Overwriting Lance tables is unsupported"):
         sess.get_table("v").overwrite(extra)
     with pytest.raises(Exception, match="already exists"):
         sess.sql("CREATE TABLE v AS SELECT 1 AS id")
@@ -282,7 +282,7 @@ def test_script_syntax_error_runs_nothing(sess: Session):
     [
         "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v WITH (auto_refresh_enabled = true) AS SELECT id FROM src",
-        "CREATE MATERIALIZED VIEW v WITH (incremental_key = 'id') AS SELECT id FROM src",
+        "CREATE MATERIALIZED VIEW v WITH (incremental_key = '') AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v (a) AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v AS SELECT id FROM src WITH NO DATA",
         "DROP MATERIALIZED VIEW v CASCADE",
@@ -290,7 +290,7 @@ def test_script_syntax_error_runs_nothing(sess: Session):
     ],
 )
 def test_unsupported_forms_are_rejected(sess: Session, statement: str):
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="Unsupported SQL|SQL error at Line"):
         sess.sql(statement)
     assert not sess.has_table("v")
 
@@ -338,11 +338,11 @@ def test_newer_definition_format_is_refused(sess: Session):
     """A view written by a later Daft is not refreshed or listed by guesswork."""
     home = sess.get_catalog("home")
     frame = daft.from_pydict({"id": [1]})
-    home._create_table_as(Identifier("future"), frame, {DEFINITION: json.dumps({"format": 2, "plan": "..."})})
+    home._create_table_as(Identifier("future"), frame, {DEFINITION: json.dumps({"format": 3, "plan": "..."})})
     assert sess.sql("SELECT * FROM future").to_pydict() == {"id": [1]}
-    with pytest.raises(Exception, match="uses definition format 2"):
+    with pytest.raises(Exception, match="uses definition format 3"):
         sess.sql("REFRESH MATERIALIZED VIEW future")
-    with pytest.raises(Exception, match="uses definition format 2"):
+    with pytest.raises(Exception, match="uses definition format 3"):
         sess.sql("SHOW MATERIALIZED VIEWS")
 
 

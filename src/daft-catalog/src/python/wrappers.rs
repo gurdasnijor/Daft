@@ -320,6 +320,50 @@ impl Table for PyTableWrapper {
         })
     }
 
+    fn incremental_scan(
+        &self,
+        key: &str,
+        generation: &str,
+        version: &str,
+        previous: Option<(&str, &str)>,
+    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+        Python::attach(|py| {
+            let table = self.0.bind(py);
+            if !table.hasattr(intern!(py, "_incremental_scan"))? {
+                return Err(CatalogError::unsupported(
+                    "Table does not support incremental scans",
+                ));
+            }
+            let result = table.call_method1(
+                intern!(py, "_incremental_scan"),
+                (key, generation, version, previous),
+            )?;
+            let (df, snapshot): (Bound<PyAny>, String) = result.extract()?;
+            let builder = df
+                .getattr(intern!(py, "_builder"))?
+                .getattr(intern!(py, "_builder"))?;
+            let builder: PyRef<PyLogicalPlanBuilder> = builder.extract().map_err(PyErr::from)?;
+            Ok((builder.builder.clone(), snapshot))
+        })
+    }
+
+    fn publish_incremental(
+        &self,
+        plan: LogicalPlanBuilder,
+        previous: &str,
+        next: &str,
+        full: bool,
+    ) -> CatalogResult<()> {
+        Python::attach(|py| {
+            let df = dataframe(py, plan)?;
+            self.0.bind(py).call_method1(
+                intern!(py, "_publish_incremental"),
+                (df, previous, next, full),
+            )?;
+            Ok(())
+        })
+    }
+
     fn replace(
         &self,
         plan: LogicalPlanBuilder,
