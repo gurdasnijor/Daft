@@ -1,9 +1,10 @@
 # Design: materialized views in Daft SQL
 
-Status: step 1, manual views, is implemented and documented for users in
-[Materialized Views](statements/materialized_view.md). Incremental refresh and
-auto refresh are proposals. [Step 1 as built](#step-1-as-built) lists where the
-code differs from the text below.
+Status: manual views and scheduled refresh are implemented and documented for
+users in [Materialized Views](statements/materialized_view.md). Incremental
+refresh is a proposal. [Step 1 as built](#step-1-as-built) and
+[Scheduled refresh as built](#scheduled-refresh-as-built) list where the code
+differs from the text below.
 
 ## Goal
 
@@ -485,6 +486,37 @@ namespace on local disk. Nothing hosted, remote or on a GPU was run.
 | Two overlapping `REFRESH` statements on one Lance view, through SQL | 4 of 4 rounds: one committed, one failed with `CommitConflictError`; the view held one complete result |
 | Stable row ids on a Lance view | Disabled after create and after refresh, although the adapter passes `enable_stable_row_ids`. With a local copy of daft-lance changed to pass the flag to `LanceDataset.commit`, enabled after create and still enabled after a refresh; plain tables stayed disabled |
 
+## Scheduled refresh as built
+
+Implements [Auto refresh](#auto-refresh) with an external scheduler calling
+`session.refresh_materialized_views()`. Differences from that section:
+
+- `ALTER MATERIALIZED VIEW ... SET` goes through a new table hook,
+  `_set_properties(properties, expected_version)`, which writes properties
+  without touching rows. `ALTER` passes the version it read the definition at.
+  The Lance adapter refuses the write if the dataset has moved on from it, and
+  commits with `update_schema_metadata`, one new version with the same
+  fragments.
+- `ALTER` edits the stored JSON and changes only the two settings, so fields
+  written by a newer build are kept.
+- The due check plans the view's query to read its sources' current versions,
+  instead of resolving the recorded names. It therefore needs the view's
+  functions attached, as a refresh does.
+- With no `auto_refresh_interval_seconds`, the interval is zero.
+- Results carry the wall time of each view's check and refresh.
+- `refresh_materialized_views(due_only=False)` refreshes every view.
+
+Probes on pylance 15.0.0, local disk:
+
+| Question | Result |
+| --- | --- |
+| What does a metadata-only commit change? | One new version, same fragment, same rows. |
+| A refresh commits between `ALTER` opening the dataset and its commit | The commit fails: "UpdateConfig transaction is incompatible with concurrent transaction Overwrite". The refresh's rows and definition stay. |
+| An append commits in that window | The metadata commit succeeds on top of it. Appends to a view are refused today; an incremental refresh that appends needs its own guard against a concurrent `ALTER`. |
+
+The memory catalog has no versions, so `ALTER` racing a refresh in another
+thread is not detected there.
+
 ## Verification
 
 Tests use real components on the native runner: the memory catalog, and a
@@ -512,8 +544,9 @@ GPU UDFs in a view stay unverified until they are run there.
 
 ## Open question
 
-**Who triggers auto refresh.** The proposal is an external scheduler calling
-one function. Needing it to run with no scheduler changes step 3.
+**Who triggers auto refresh.** Built as proposed: an external scheduler calls
+one function. If views must refresh with no scheduler running, that needs a
+background loop around the same call, which is not built.
 
 ## Risks
 

@@ -158,6 +158,17 @@ class LanceTable(Table):
         # The overwrite commits once, after the query has produced all its rows.
         self._write(df, "overwrite", properties)
 
+    def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
+        dataset = self._dataset()
+        if expected_version is not None and str(dataset.version) != expected_version:
+            raise ValueError(
+                f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
+                "while its properties were being updated; nothing was written"
+            )
+        # One commit that touches no rows. Lance rejects it if an overwrite
+        # commits after this handle was opened.
+        dataset.update_schema_metadata(dict(properties), replace=True)
+
     def read(self, **options: Any) -> DataFrame:
         return read_lance(
             table_id=self.table_id,

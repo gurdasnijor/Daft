@@ -71,6 +71,10 @@ fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame
             materialized_view::drop(sess, &names, if_exists)?;
             Ok(None)
         }
+        Statement::AlterMaterializedView { name, settings } => {
+            materialized_view::alter(sess, &name, &settings)?;
+            Ok(None)
+        }
     }
 }
 

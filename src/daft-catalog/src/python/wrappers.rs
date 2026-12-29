@@ -334,6 +334,20 @@ impl Table for PyTableWrapper {
         })
     }
 
+    fn set_properties(
+        &self,
+        properties: IndexMap<String, String>,
+        expected_version: Option<String>,
+    ) -> CatalogResult<()> {
+        Python::attach(|py| {
+            self.0.bind(py).call_method1(
+                intern!(py, "_set_properties"),
+                (properties.into_py_dict(py)?, expected_version),
+            )?;
+            Ok(())
+        })
+    }
+
     fn append(
         &self,
         plan: LogicalPlanBuilder,

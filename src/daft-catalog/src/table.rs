@@ -67,6 +67,23 @@ pub trait Table: Sync + Send + std::fmt::Debug {
         Ok(None)
     }
 
+    /// Replace the properties and keep the rows.
+    ///
+    /// With `expected_version`, the write must fail if the table is no longer
+    /// at that version, so a caller that read the properties at that version
+    /// cannot overwrite a change made since. A table without versions cannot
+    /// make that check.
+    fn set_properties(
+        &self,
+        _properties: IndexMap<String, String>,
+        _expected_version: Option<String>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::unsupported(format!(
+            "table {} cannot store properties",
+            self.name()
+        )))
+    }
+
     /// Replace the rows and the properties in one commit.
     fn replace(
         &self,
@@ -121,6 +138,23 @@ pub trait Table: Sync + Send {
     /// The version of the table's contents, for tables that have one.
     fn version(&self) -> CatalogResult<Option<String>> {
         Ok(None)
+    }
+
+    /// Replace the properties and keep the rows.
+    ///
+    /// With `expected_version`, the write must fail if the table is no longer
+    /// at that version, so a caller that read the properties at that version
+    /// cannot overwrite a change made since. A table without versions cannot
+    /// make that check.
+    fn set_properties(
+        &self,
+        _properties: IndexMap<String, String>,
+        _expected_version: Option<String>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::unsupported(format!(
+            "table {} cannot store properties",
+            self.name()
+        )))
     }
 
     /// Replace the rows and the properties in one commit.

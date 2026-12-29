@@ -281,12 +281,12 @@ def test_script_syntax_error_runs_nothing(sess: Session):
     "statement",
     [
         "CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT id FROM src",
-        "CREATE MATERIALIZED VIEW v WITH (auto_refresh_enabled = true) AS SELECT id FROM src",
+        "CREATE MATERIALIZED VIEW v WITH (gpu_class = 'a10') AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v WITH (incremental_key = 'id') AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v (a) AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v AS SELECT id FROM src WITH NO DATA",
         "DROP MATERIALIZED VIEW v CASCADE",
-        "ALTER MATERIALIZED VIEW v SET auto_refresh_enabled = false",
+        "ALTER MATERIALIZED VIEW v RENAME TO w",
     ],
 )
 def test_unsupported_forms_are_rejected(sess: Session, statement: str):

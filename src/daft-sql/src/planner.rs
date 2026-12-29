@@ -180,20 +180,26 @@ pub(crate) enum ParsedStatement {
     Sql(Box<ast::Statement>),
     /// `REFRESH MATERIALIZED VIEW <name> [FULL]`, which sqlparser does not parse.
     RefreshMaterializedView { name: ObjectName, full: bool },
+    /// `ALTER MATERIALIZED VIEW <name> SET <option> = <value>, ...`, which
+    /// sqlparser does not parse.
+    AlterMaterializedView {
+        name: ObjectName,
+        options: Vec<ast::SqlOption>,
+    },
 }
 
-/// True when the parser is at `REFRESH MATERIALIZED VIEW`.
-fn at_refresh_materialized_view(parser: &Parser) -> bool {
+/// True when the parser is at `<verb> MATERIALIZED VIEW`, with the verb unquoted.
+fn at_materialized_view_statement(parser: &Parser, verb: &str) -> bool {
     use sqlparser::keywords::Keyword;
-    let is_refresh = matches!(
+    let is_verb = matches!(
         parser.peek_nth_token(0).token,
-        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("refresh")
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(verb)
     );
     let keyword = |n| match parser.peek_nth_token(n).token {
         Token::Word(w) => w.keyword,
         _ => Keyword::NoKeyword,
     };
-    is_refresh && keyword(1) == Keyword::MATERIALIZED && keyword(2) == Keyword::VIEW
+    is_verb && keyword(1) == Keyword::MATERIALIZED && keyword(2) == Keyword::VIEW
 }
 
 /// An SQLPlanner is created for each scope to bind names and translate to logical plans.
@@ -468,13 +474,21 @@ impl SQLPlanner<'_> {
             if expecting_delimiter {
                 return parser.expected("end of statement", parser.peek_token());
             }
-            let statement = if at_refresh_materialized_view(parser) {
+            let statement = if at_materialized_view_statement(parser, "refresh") {
                 for _ in 0..3 {
                     parser.next_token();
                 }
                 let name = parser.parse_object_name(false)?;
                 let full = parser.parse_keyword(Keyword::FULL);
                 ParsedStatement::RefreshMaterializedView { name, full }
+            } else if at_materialized_view_statement(parser, "alter") {
+                for _ in 0..3 {
+                    parser.next_token();
+                }
+                let name = parser.parse_object_name(false)?;
+                parser.expect_keyword_is(Keyword::SET)?;
+                let options = parser.parse_comma_separated(Parser::parse_sql_option)?;
+                ParsedStatement::AlterMaterializedView { name, options }
             } else {
                 ParsedStatement::Sql(Box::new(parser.parse_statement()?))
             };
@@ -510,6 +524,16 @@ impl SQLPlanner<'_> {
                 Ok(Statement::RefreshMaterializedView {
                     name: self.normalize(name)?,
                     full: *full,
+                })
+            }
+            ParsedStatement::AlterMaterializedView { name, options } => {
+                let settings = crate::statement::MaterializedViewSettings::parse(options)?;
+                if settings.is_empty() {
+                    invalid_operation_err!("ALTER MATERIALIZED VIEW ... SET needs a setting");
+                }
+                Ok(Statement::AlterMaterializedView {
+                    name: self.normalize(name)?,
+                    settings,
                 })
             }
         }
