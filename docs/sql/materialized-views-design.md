@@ -112,10 +112,14 @@ on local disk, show the Lance column is workable:
 | Does an overwrite given a schema with metadata keep it, in one commit? | Yes. One new version, metadata present. |
 | Does a failed overwrite (UDF raises mid-query) change the table? | No. Same version, same rows, still readable. |
 | Does the dataset expose a version? | Yes, an integer that grows with each commit. |
+| What happens to two overlapping overwrites? | The first to commit wins. The other fails with a retryable `CommitConflictError`. Six of six rounds; the table always held one complete result with its own metadata. |
+| Is any schema safe to pass to the overwrite? | No. A schema that changes a string column from `large_string` to `string` wrote empty strings, with no error. The DataFrame's own Arrow schema plus metadata wrote the right values. |
 | Can the directory namespace drop a table? | Yes. |
 
 So a Lance refresh streams straight into an overwrite that carries the
-definition, with no need to hold the result in memory. Creation still uses the
+definition, with no need to hold the result in memory. The schema passed to
+that overwrite is always the result's own Arrow schema with the definition
+added as metadata, never one built by hand. Creation still uses the
 existing evaluate-then-create path, because a failed Lance create leaves a
 reserved name.
 
@@ -150,9 +154,14 @@ The refreshing session must have the same catalog aliases and functions
 attached as the creating one. A missing one fails planning with the usual "not
 found" error. Functions are not stored; only their names are.
 
-Two rebuilds of one view at the same time each commit a full result with its
-own definition, so either outcome is consistent. Which one Lance keeps is not
-yet probed; see [Open questions](#open-questions).
+Two rebuilds of one Lance view at the same time cannot both commit. The first
+wins and the other fails with a retryable conflict, leaving one complete
+result. The loser reports the conflict; it does not retry, because the view
+was just refreshed.
+
+A definition names catalogs by their session alias. A view written under alias
+`home` cannot be refreshed by a session that attached the same catalog as
+`store`.
 
 ## Incremental refresh
 
@@ -387,6 +396,8 @@ that matter most:
 - a refresh whose UDF fails leaves the rows, definition and version unchanged;
 - a refresh in a session with a different `USE` reads the same sources;
 - an unchanged Lance source is skipped, and a changed one is refreshed;
+- string columns read back with their values after a refresh;
+- of two overlapping rebuilds, one commits and one reports a conflict;
 - `INSERT`, `DROP TABLE` and `CREATE TABLE` refuse a view's name;
 - an incremental refresh calls the UDF only for new source rows, and a retry
   after a failure appends nothing twice.
@@ -394,16 +405,19 @@ that matter most:
 These are local component checks. Hosted execution, remote object storage and
 GPU UDFs in a view stay unverified until they are run there.
 
-## Open questions
+## Open question
 
-1. **Who triggers auto refresh.** The proposal is an external scheduler
-   calling one function. Needing it to run with no scheduler changes step 2.
-2. **Native commit path.** Checkpointed appends have never run on the native
-   runner. Step 2 starts with a native refresh that appends and seals.
-3. **Concurrent refreshes.** Whether two Lance overwrites conflict or the
-   last one wins needs a probe before step 1 ships.
-4. **Catalog aliases.** A definition written under alias `home` cannot be
-   refreshed by a session that attached the same catalog as `store`.
+**Who triggers auto refresh.** The proposal is an external scheduler calling
+one function. Needing it to run with no scheduler changes step 3.
+
+## Risks
+
+- **Native commit path.** Checkpointed appends have never run on the native
+  runner. Step 2 starts with a native refresh that appends and seals.
+- **String types in Lance overwrites.** daft-lance 0.6.0 silently writes empty
+  strings when the schema passed to an overwrite narrows a string column. The
+  design avoids the case, and the refresh schema check rejects a changed column
+  type. A test pins both.
 
 ## Later
 
