@@ -220,7 +220,10 @@ that says how to create one.
 4. Evaluate the query over the added rows.
 5. Stage the results with `merge_insert` on the key and commit them with the
    new definition. A conflict is reported as "Concurrent refresh changed the
-   view" and nothing is added.
+   view" and nothing is added. When the source's version moved without adding
+   rows, after a compaction, an index or a settings change, this commit has
+   no rows and only records the new source version, so that later refreshes
+   do not read the same history again.
 
 Creating the view and `REFRESH ... FULL` evaluate the whole source and replace
 the view in one overwrite, as a regular view does. Each starts a new
@@ -277,8 +280,10 @@ One run on Cloudflare R2, from one machine, one process at a time, with 1 MB
 blobs and tables of at most eight rows, gave the right rows at every step:
 a source LanceDB created, a view with a blob column, a view stacked on it, a
 failing call, the retry, a second process, `ALTER`, the scheduled pass and
-compaction. It was slow. A small request took about 140 ms there, and a
-refresh makes its requests one after another:
+compaction. It was slow. A request took 80 to 100 ms there, and a refresh
+makes its requests one after another. A refresh of one view with nothing new
+makes 53 of them, and two thirds are namespace lookups rather than reads of
+table data:
 
 | Statement on R2 | Wall time |
 | --- | ---: |
@@ -291,8 +296,10 @@ an object store.
 
 LanceDB's own refresh keeps two refreshers apart with the same Lance conflict
 check, using a constant in the commit's inserted-rows filter instead of a key
-on the data, so its views need no key column. PyLance 15 exposes that filter
-read-only, which is why this design uses the primary key.
+on the data, so its views need no key column. PyLance 15 documents that filter
+as read-only, which is why this design uses the primary key. Its binding does
+accept one built by hand, and that path is being weighed as the way to drop
+`incremental_key`.
 
 ### The first design
 
