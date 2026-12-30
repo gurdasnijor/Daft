@@ -117,6 +117,21 @@ impl<'a> From<&'a PyQueryMetadata> for &'a Arc<QueryMetadata> {
     }
 }
 
+// The global context is static, so Rust will not drop its subscriber at
+// process exit. Don't initialize an unused context or hold its lock while
+// draining, and never wait for an inherited Tokio worker after fork.
+#[pyfunction]
+pub fn _shutdown_dashboard_subscriber(py: Python, pid: u32) {
+    if std::process::id() == pid
+        && let Some(ctx) = crate::DAFT_CONTEXT.get()
+    {
+        py.detach(|| {
+            let subscriber = ctx.with_state_mut(|state| state.subscribers.remove("_dashboard"));
+            drop(subscriber);
+        });
+    }
+}
+
 #[pyfunction]
 pub fn refresh_dashboard_subscriber() -> PyResult<()> {
     let ctx = crate::get_context();

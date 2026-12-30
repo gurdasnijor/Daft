@@ -1,6 +1,7 @@
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::SystemTime,
@@ -9,16 +10,17 @@ use std::{
 use common_error::{DaftError, DaftResult};
 use common_metrics::{QueryID, QueryPlan};
 use common_runtime::{RuntimeRef, get_io_runtime};
+use daft_dashboard::engine::{ExecEmitStatsArgs, OPERATOR_EVENTS_HEADER, OperatorEvent};
 use dashmap::DashMap;
-use reqwest::{Client, RequestBuilder};
+use reqwest::Client;
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::subscribers::{
     Event, QueryMetadata, QueryResult, Subscriber,
     events::{
-        InMemoryScanSource, OperatorEndEvent, OperatorStartEvent, PhysicalScanSource, StatsEvent,
-        TaskEndEvent, TaskScheduledEvent, TaskSource, TaskStatsUpdateEvent, TaskSubmitEvent,
+        InMemoryScanSource, PhysicalScanSource, StatsEvent, TaskEndEvent, TaskScheduledEvent,
+        TaskSource, TaskStatsUpdateEvent, TaskSubmitEvent,
     },
 };
 
@@ -58,7 +60,10 @@ impl From<&TaskSource> for daft_dashboard::engine::TaskSourceArgs {
 }
 
 const DASHBOARD_EVENT_LIMIT: usize = 512;
-const DASHBOARD_SHUTDOWN_TIMEOUT_MS: u64 = 500;
+// Leave room for query/plan/execution transitions even under a task flood.
+const LIFECYCLE_RESERVE: usize = 16;
+const MAX_BATCH_ITEMS: usize = 512;
+const DASHBOARD_SHUTDOWN_TIMEOUT_MS: u64 = 3000;
 
 /// Get the number of seconds from the current time since the UNIX epoch
 fn secs_from_epoch() -> f64 {
@@ -69,20 +74,76 @@ fn secs_from_epoch() -> f64 {
 }
 
 #[derive(Debug)]
+enum Payload {
+    Json(Vec<u8>),
+    Progress(ExecEmitStatsArgs),
+}
+
+#[derive(Debug)]
 struct DashboardEvent {
     path: String,
     context: &'static str,
-    body: Option<Vec<u8>>,
+    body: Payload,
+}
+
+impl DashboardEvent {
+    fn is_lifecycle(&self) -> bool {
+        matches!(
+            self.context,
+            "query_start"
+                | "optimization_start"
+                | "optimization_end"
+                | "exec_start"
+                | "exec_end"
+                | "query_end"
+        )
+    }
+}
+
+#[derive(Default)]
+struct Pending(VecDeque<DashboardEvent>);
+
+impl Pending {
+    fn push(&mut self, mut event: DashboardEvent) -> Result<(), DashboardEvent> {
+        // Only combine adjacent updates. A different query, execution, task
+        // or lifecycle transition is a barrier. Keep snapshots in order:
+        // the receiver replaces each node's stats for this source.
+        if let Some(prev) = self.0.back_mut()
+            && prev.path == event.path
+            && let (Payload::Progress(batch), Payload::Progress(next)) =
+                (&mut prev.body, &mut event.body)
+            && batch.source_id == next.source_id
+            && batch.stats.len()
+                + batch.operator_events.len()
+                + next.stats.len()
+                + next.operator_events.len()
+                <= MAX_BATCH_ITEMS
+        {
+            batch.stats.append(&mut next.stats);
+            batch.operator_events.append(&mut next.operator_events);
+            return Ok(());
+        }
+
+        let limit = if event.is_lifecycle() {
+            DASHBOARD_EVENT_LIMIT
+        } else {
+            DASHBOARD_EVENT_LIMIT - LIFECYCLE_RESERVE
+        };
+        if self.0.len() >= limit {
+            return Err(event);
+        }
+        self.0.push_back(event);
+        Ok(())
+    }
 }
 
 pub struct DashboardSubscriber {
-    url: String,
-    client: Client,
     runtime: RuntimeRef,
     execution_ids: DashMap<QueryID, String>,
     worker_id: Option<String>,
 
-    dashboard_tx: Option<mpsc::Sender<DashboardEvent>>,
+    pending: Arc<Mutex<Pending>>,
+    dashboard_tx: Option<mpsc::Sender<()>>,
     dashboard_worker: Option<JoinHandle<()>>,
     dropped_events: AtomicU64,
 }
@@ -90,8 +151,6 @@ pub struct DashboardSubscriber {
 impl std::fmt::Debug for DashboardSubscriber {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DashboardSubscriber")
-            .field("url", &self.url)
-            .field("client", &self.client)
             .field("runtime", &self.runtime.runtime)
             .field("execution_ids", &self.execution_ids)
             .field("worker_id", &self.worker_id)
@@ -137,30 +196,16 @@ impl DashboardSubscriber {
 
         let runtime = get_io_runtime(false);
 
-        let (dashboard_tx, dashboard_rx) = mpsc::channel(DASHBOARD_EVENT_LIMIT);
-        let worker_url = url.clone();
-        let worker_client = client.clone();
-        let dashboard_worker = runtime.runtime.handle().spawn(async move {
-            Self::dashboard_worker_loop(worker_url, worker_client, dashboard_rx).await;
-        });
-
-        // Validate that we can connect to the dashboard
-        // We log a warning if we can't connect, but we still return the subscriber
-        // because the dashboard might come up later.
-        let ping_url = format!("{}/api/ping", url);
-        let ping_client = client.clone();
-        if let Err(e) = runtime.block_within_async_context(async move {
-            ping_client
-                .get(ping_url)
-                .send()
-                .await
-                .map_err(|e| DaftError::ConnectTimeout(Box::new(e)))?
-                .error_for_status()
-                .map_err(|e| DaftError::External(Box::new(e)))?;
-            Ok::<_, DaftError>(())
-        }) {
-            log::warn!("Failed to connect to dashboard at {}: {}", url, e);
-        }
+        // The channel only wakes the consumer. A full channel means it is
+        // already scheduled. No lock is held during serialization or I/O.
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let (dashboard_tx, dashboard_rx) = mpsc::channel(1);
+        let dashboard_worker = runtime.runtime.handle().spawn(Self::dashboard_worker_loop(
+            url,
+            client,
+            pending.clone(),
+            dashboard_rx,
+        ));
 
         let worker_id = if std::env::var("DAFT_FLOTILLA_WORKER").is_ok() {
             Some(format!("worker-{}", Uuid::new_v4()))
@@ -169,8 +214,7 @@ impl DashboardSubscriber {
         };
 
         Ok(Some(Self {
-            url,
-            client,
+            pending,
             runtime,
             execution_ids: DashMap::new(),
             worker_id,
@@ -186,26 +230,22 @@ impl DashboardSubscriber {
         self.worker_id.is_some()
     }
 
-    async fn handle_request(request: RequestBuilder) -> DaftResult<()> {
-        request
-            .send()
-            .await
-            .map_err(|e| DaftError::ConnectTimeout(Box::new(e)))?
-            .error_for_status()
-            .map_err(|e| DaftError::External(Box::new(e)))?;
-        Ok(())
-    }
-
     fn try_enqueue(&self, event: DashboardEvent) {
         let Some(tx) = &self.dashboard_tx else {
-            return; // shutdown in progress
+            return;
         };
 
-        if tx.try_send(event).is_err() {
+        let result = self.pending.lock().unwrap().push(event);
+        if let Err(event) = result {
             let dropped = self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped.is_multiple_of(100) {
-                log::warn!("Dropped {dropped} dashboard events because queue is full");
+            if event.is_lifecycle() || dropped == 1 || dropped.is_multiple_of(100) {
+                log::warn!(
+                    "Dashboard queue full: dropped {} ({dropped} requests dropped)",
+                    event.path
+                );
             }
+        } else if let Err(mpsc::error::TrySendError::Closed(())) = tx.try_send(()) {
+            log::error!("Dashboard worker exited before delivery");
         }
     }
 
@@ -214,35 +254,52 @@ impl DashboardSubscriber {
             Ok(body) => self.try_enqueue(DashboardEvent {
                 path,
                 context,
-                body: Some(body),
+                body: Payload::Json(body),
             }),
             Err(e) => log::error!("Failed to serialize dashboard payload for {context}: {e}"),
         }
     }
 
-    fn enqueue_no_body(&self, path: String, context: &'static str) {
-        self.try_enqueue(DashboardEvent {
-            path,
-            context,
-            body: None,
-        });
-    }
-
     async fn dashboard_worker_loop(
         url: String,
         client: Client,
-        mut rx: mpsc::Receiver<DashboardEvent>,
+        pending: Arc<Mutex<Pending>>,
+        mut rx: mpsc::Receiver<()>,
     ) {
-        while let Some(event) = rx.recv().await {
-            let mut req = client.post(format!("{}/{}", url, event.path));
-            if let Some(body) = event.body {
-                req = req
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body);
-            }
-
-            if let Err(e) = Self::handle_request(req).await {
-                log::error!("Failed to notify {}: {}", event.context, e);
+        let mut warned = false;
+        while rx.recv().await.is_some() {
+            loop {
+                let event = pending.lock().unwrap().0.pop_front();
+                let Some(event) = event else { break };
+                let mut req = client.post(format!("{}/{}", url, event.path));
+                let mut has_timings = false;
+                req = match event.body {
+                    Payload::Json(body) => req
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body),
+                    Payload::Progress(batch) => {
+                        has_timings = !batch.operator_events.is_empty();
+                        req.json(&batch)
+                    }
+                };
+                match req
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                {
+                    Ok(response) => {
+                        if has_timings
+                            && !warned
+                            && !response.headers().contains_key(OPERATOR_EVENTS_HEADER)
+                        {
+                            log::warn!(
+                                "Dashboard did not acknowledge batched operator timings. Stats and query status are still sent, but operators may appear pending on older dashboards."
+                            );
+                            warned = true;
+                        }
+                    }
+                    Err(e) => log::error!("Failed to notify {}: {}", event.path, e.without_url()),
+                }
             }
         }
     }
@@ -383,70 +440,42 @@ impl DashboardSubscriber {
         self.on_exec_end_with_id(query_id, "unknown")
     }
 
-    fn on_operator_start(&self, event: &OperatorStartEvent) -> DaftResult<()> {
+    fn enqueue_progress(
+        &self,
+        query_id: &QueryID,
+        operator_events: Vec<OperatorEvent>,
+        stats: Option<&StatsEvent>,
+    ) {
         if self.is_worker() {
-            return Ok(());
+            return;
         }
-
-        self.enqueue_no_body(
-            format!(
-                "engine/query/{}/exec/{}/start",
-                event.header.query_id, event.operator.node_id
-            ),
-            "exec_operator_start",
-        );
-        Ok(())
-    }
-
-    fn on_stats(&self, event: &StatsEvent) -> DaftResult<()> {
-        if self.is_worker() {
-            return Ok(());
-        }
-
-        let query_id = event.header.query_id.clone();
         let source_id = self
             .execution_ids
-            .get(&query_id)
+            .get(query_id)
             .map(|id| id.clone())
             .unwrap_or_else(|| "unknown".to_string());
-
-        self.enqueue_json(
-            format!("engine/query/{}/exec/emit_stats", query_id),
-            "exec_emit_stats",
-            &daft_dashboard::engine::ExecEmitStatsArgsSend {
+        let stats = stats
+            .into_iter()
+            .flat_map(|event| event.stats.iter())
+            .map(|(node_id, snapshot)| {
+                (
+                    *node_id,
+                    snapshot
+                        .iter()
+                        .map(|(name, stat)| (name.to_string(), stat.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        self.try_enqueue(DashboardEvent {
+            path: format!("engine/query/{query_id}/exec/emit_stats"),
+            context: "exec_emit_stats",
+            body: Payload::Progress(ExecEmitStatsArgs {
                 source_id,
-                stats: event
-                    .stats
-                    .iter()
-                    .map(|(node_id, snapshot)| {
-                        (
-                            *node_id,
-                            snapshot
-                                .0
-                                .iter()
-                                .map(|(name, stat)| (name.to_string(), stat.clone()))
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-            },
-        );
-        Ok(())
-    }
-
-    fn on_operator_end(&self, event: &OperatorEndEvent) -> DaftResult<()> {
-        if self.is_worker() {
-            return Ok(());
-        }
-
-        self.enqueue_no_body(
-            format!(
-                "engine/query/{}/exec/{}/end",
-                event.header.query_id, event.operator.node_id
-            ),
-            "exec_operator_end",
-        );
-        Ok(())
+                stats,
+                operator_events,
+            }),
+        });
     }
 
     fn on_task_stats_update(&self, event: &TaskStatsUpdateEvent) -> DaftResult<()> {
@@ -596,7 +625,7 @@ impl Drop for DashboardSubscriber {
                 .await
                 .is_err()
                 {
-                    log::warn!("Dashboard worker did not drain in time, aborting");
+                    log::warn!("Dashboard worker did not drain in time, aborting. Query completion or stats may be missing");
                     worker.abort();
                 }
             });
@@ -633,13 +662,27 @@ impl Subscriber for DashboardSubscriber {
                 self.on_exec_end(e.header.query_id)?;
             }
             Event::OperatorStart(e) => {
-                self.on_operator_start(&e)?;
+                self.enqueue_progress(
+                    &e.header.query_id,
+                    vec![OperatorEvent::Start(
+                        e.operator.node_id,
+                        e.header.timestamp_epoch_secs,
+                    )],
+                    None,
+                );
             }
             Event::OperatorEnd(e) => {
-                self.on_operator_end(&e)?;
+                self.enqueue_progress(
+                    &e.header.query_id,
+                    vec![OperatorEvent::End(
+                        e.operator.node_id,
+                        e.header.timestamp_epoch_secs,
+                    )],
+                    None,
+                );
             }
             Event::Stats(e) => {
-                self.on_stats(&e)?;
+                self.enqueue_progress(&e.header.query_id, vec![], Some(&e));
             }
             Event::TaskStatsUpdate(e) => {
                 self.on_task_stats_update(&e)?;

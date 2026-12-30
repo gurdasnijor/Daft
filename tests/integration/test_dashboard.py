@@ -26,7 +26,7 @@ def with_null_env():
 
 
 @pytest.fixture(scope="module")
-def dashboard_url():
+def dashboard_url(tmp_path_factory):
     # Use a random port to avoid conflicts with default 3238 or other tests
     import socket
 
@@ -48,7 +48,8 @@ def dashboard_url():
         if not os.path.exists(daft_bin):
             raise RuntimeError("Could not find 'daft' executable")
 
-    cmd = [daft_bin, "dashboard", "start", "--port", str(random_port)]
+    pid_dir = tmp_path_factory.mktemp("dashboard")
+    cmd = [daft_bin, "dashboard", "start", "--addr", "127.0.0.1", "--port", str(random_port), "--pid-dir", str(pid_dir)]
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     url = f"http://127.0.0.1:{random_port}"
@@ -146,6 +147,50 @@ def test_dashboard_queries_api(dashboard_url):
 
     # The runner might be "Native (Swordfish)" or "Ray (Flotilla)" depending on execution
     assert latest_query["runner"] in ["Native (Swordfish)", "Ray (Flotilla)"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("leaves", [0, 77])
+def test_dashboard_at_process_exit(dashboard_url, leaves):
+    """The final query must reach the server without a sleep or explicit detach."""
+    before = requests.get(f"{dashboard_url}/client/queries", timeout=2).json()
+    script = """
+import sys
+import daft
+
+def plan(start, end):
+    # A balanced tree keeps plan depth small while generating >512 callbacks.
+    if end - start == 1:
+        return daft.sql(f"SELECT {start} AS x")
+    mid = (start + end) // 2
+    return plan(start, mid).concat(plan(mid, end))
+
+n = int(sys.argv[1])
+if n:
+    df = plan(0, n).sort("x")
+else:
+    df = daft.from_pydict({"x": list(range(10))}).where(daft.col("x") < 8)
+assert df.to_pydict()["x"] == list(range(n or 8))
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(leaves)],
+        env={**os.environ, "DAFT_RUNNER": "native", "DAFT_DASHBOARD_URL": dashboard_url},
+        check=True,
+        timeout=30,
+    )
+    after = requests.get(f"{dashboard_url}/client/queries", timeout=2).json()
+    (query_id,) = after.keys() - before.keys()
+    query = requests.get(f"{dashboard_url}/client/query/{query_id}", timeout=2).json()
+    state = query["state"]
+    assert state["status"] == "Finished"
+    assert query["unoptimized_plan"] and state["plan_info"]["optimized_plan"]
+    assert state["exec_info"]["physical_plan"]
+    operators = state["exec_info"]["operators"]
+    assert len(operators) >= (200 if leaves else 2)
+    for op in operators.values():
+        assert op["status"] == "Finished"
+        assert op["stats"]
+        assert op["start_sec"] <= op["end_sec"]
 
 
 @pytest.mark.integration

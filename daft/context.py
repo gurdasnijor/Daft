@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -13,6 +15,7 @@ from daft.daft import (
     PyDaftExecutionConfig,
     PyDaftPlanningConfig,
     PyQueryResult,
+    _shutdown_dashboard_subscriber,
 )
 from daft.daft import get_context as _get_context
 
@@ -24,6 +27,8 @@ if TYPE_CHECKING:
     from daft.subscribers import Subscriber
 
 logger = logging.getLogger(__name__)
+
+atexit.register(_shutdown_dashboard_subscriber, os.getpid())
 
 
 @dataclass

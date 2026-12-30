@@ -327,25 +327,11 @@ pub(crate) fn apply_operator_start(
     operator_id: usize,
     timestamp: f64,
 ) -> StatusCode {
-    let query_info = state.queries.get_mut(&query_id);
-    let Some(mut query_info) = query_info else {
-        tracing::error!("Query {} not found in exec_op_start", query_id);
-        return StatusCode::BAD_REQUEST;
-    };
-    let QueryState::Executing { exec_info, .. } = &mut query_info.state else {
-        // If it's in Setup state, just return OK. The worker is faster than the driver's exec_start.
-        return StatusCode::OK;
-    };
-
-    if let Some(op) = exec_info.operators.get_mut(&operator_id) {
-        op.status = OperatorStatus::Executing;
-        op.start_sec = Some(timestamp);
-    } else {
-        tracing::warn!("Operator {} not found for query {}", operator_id, query_id);
-    }
-
-    state.ping_clients_on_operator_update(query_info.value());
-    StatusCode::OK
+    apply_operator_event(
+        state,
+        query_id,
+        OperatorEvent::Start(operator_id, timestamp),
+    )
 }
 
 async fn exec_op_end(
@@ -361,9 +347,45 @@ pub(crate) fn apply_operator_end(
     operator_id: usize,
     timestamp: f64,
 ) -> StatusCode {
+    apply_operator_event(state, query_id, OperatorEvent::End(operator_id, timestamp))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum OperatorEvent {
+    Start(usize, f64),
+    End(usize, f64),
+}
+
+impl OperatorEvent {
+    fn apply(self, exec_info: &mut ExecInfo, query_id: &QueryID) {
+        let (id, timestamp) = match self {
+            Self::Start(id, t) | Self::End(id, t) => (id, t),
+        };
+        let Some(op) = exec_info.operators.get_mut(&id) else {
+            tracing::warn!("Operator {} not found for query {}", id, query_id);
+            return;
+        };
+        match self {
+            Self::Start(..) => {
+                op.status = OperatorStatus::Executing;
+                op.start_sec = Some(timestamp);
+            }
+            Self::End(..) => {
+                op.status = OperatorStatus::Finished;
+                op.end_sec = Some(timestamp);
+            }
+        }
+    }
+}
+
+fn apply_operator_event(
+    state: &DashboardState,
+    query_id: QueryID,
+    event: OperatorEvent,
+) -> StatusCode {
     let query_info = state.queries.get_mut(&query_id);
     let Some(mut query_info) = query_info else {
-        tracing::error!("Query {} not found in exec_op_end", query_id);
+        tracing::error!("Query {} not found in operator update", query_id);
         return StatusCode::BAD_REQUEST;
     };
     let QueryState::Executing { exec_info, .. } = &mut query_info.state else {
@@ -371,30 +393,22 @@ pub(crate) fn apply_operator_end(
         return StatusCode::OK;
     };
 
-    if let Some(op) = exec_info.operators.get_mut(&operator_id) {
-        op.status = OperatorStatus::Finished;
-        op.end_sec = Some(timestamp);
-    } else {
-        tracing::warn!("Operator {} not found for query {}", operator_id, query_id);
-    }
-
+    event.apply(exec_info, &query_id);
     state.ping_clients_on_operator_update(query_info.value());
     StatusCode::OK
 }
 
-#[derive(Clone, Serialize)]
-#[cfg_attr(debug_assertions, derive(Debug))]
-pub struct ExecEmitStatsArgsSend {
+// Older dashboards accept the stats vector and ignore the extra field.
+// Older clients and the offline event log supply timings separately.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ExecEmitStatsArgs {
     pub source_id: String,
     pub stats: Vec<(usize, HashMap<String, Stat>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_events: Vec<OperatorEvent>,
 }
 
-#[derive(Clone, Deserialize)]
-#[cfg_attr(debug_assertions, derive(Debug))]
-pub struct ExecEmitStatsArgsRecv {
-    pub source_id: String,
-    pub stats: Vec<(usize, HashMap<String, Stat>)>,
-}
+pub const OPERATOR_EVENTS_HEADER: &str = "x-daft-operator-events";
 
 fn merge_stats_map(dst: &mut HashMap<String, Stat>, src: HashMap<String, Stat>) {
     for (name, stat) in src {
@@ -474,15 +488,18 @@ fn apply_exec_emit_stats(
 async fn exec_emit_stats(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
-    Json(args): Json<ExecEmitStatsArgsRecv>,
-) -> StatusCode {
-    apply_emit_stats(&state, query_id, args)
+    Json(args): Json<ExecEmitStatsArgs>,
+) -> impl axum::response::IntoResponse {
+    (
+        apply_emit_stats(&state, query_id, args),
+        [(OPERATOR_EVENTS_HEADER, "1")],
+    )
 }
 
 pub(crate) fn apply_emit_stats(
     state: &DashboardState,
     query_id: QueryID,
-    args: ExecEmitStatsArgsRecv,
+    args: ExecEmitStatsArgs,
 ) -> StatusCode {
     let query_info = state.queries.get_mut(&query_id);
     let Some(mut query_info) = query_info else {
@@ -490,7 +507,18 @@ pub(crate) fn apply_emit_stats(
         return StatusCode::BAD_REQUEST;
     };
 
-    let ExecEmitStatsArgsRecv { source_id, stats } = args;
+    let ExecEmitStatsArgs {
+        source_id,
+        stats,
+        operator_events,
+    } = args;
+    // Like the individual routes, ignore timings outside execution. Applying
+    // timings first is safe: stats can only advance a Pending operator.
+    if let QueryState::Executing { exec_info, .. } = &mut query_info.state {
+        for event in operator_events {
+            event.apply(exec_info, &query_id);
+        }
+    }
     match &mut query_info.state {
         QueryState::Setup {
             pending_source_stats,
