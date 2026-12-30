@@ -243,6 +243,21 @@ def test_frames_with_resize(sample_video_path):
     assert frames[0]["data"].size == (64, 48)
 
 
+def test_frames_with_resize_match_each_frame_scaled_alone(sample_video_path):
+    """Frames scaled by a scaler kept for the video have the pixels of frames scaled one by one."""
+    import av
+
+    with av.open(sample_video_path) as container:
+        expected = [
+            frame.reformat(width=64, height=48).to_image().tobytes()
+            for frame in container.decode(container.streams.video[0])
+        ]
+
+    frames = list(daft.VideoFile(sample_video_path).frames(width=64, height=48))
+
+    assert [frame["data"].tobytes() for frame in frames] == expected
+
+
 def test_frames_with_partial_resize_raises(sample_video_path):
     file = daft.VideoFile(sample_video_path)
 

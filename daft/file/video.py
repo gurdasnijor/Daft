@@ -225,6 +225,12 @@ class VideoFile(File):
             next_sample_time: float | None = float(start_time) if sample_interval_seconds is not None else None
             epsilon: float = 1e-9 if sample_interval_seconds is None else max(1e-9, sample_interval_seconds * 1e-6)
 
+            # A frame's own `reformat` and `to_image` each set up a scaler for that one
+            # frame. These are kept for the whole video. There is one for each step,
+            # because a scaler is set up again whenever what it is asked for changes.
+            resize = av.video.reformatter.VideoReformatter()
+            to_rgb = av.video.reformatter.VideoReformatter()
+
             frame_index: int = 0
             decoded_frames = iter(container.decode(video))
             while True:
@@ -267,7 +273,7 @@ class VideoFile(File):
                 # Resize if requested
                 output_frame = frame
                 if width is not None and height is not None:
-                    output_frame = frame.reformat(width=width, height=height)
+                    output_frame = resize.reformat(frame, width=width, height=height)
 
                 current_frame_index = frame_index
                 if frame.pts is not None and time_base is not None and fps is not None:
@@ -275,9 +281,9 @@ class VideoFile(File):
 
                 if _FILE_TRACING_ENABLED:
                     with _PyFileTracingSpan.video_to_image():
-                        image = output_frame.to_image()
+                        image = to_rgb.reformat(output_frame, format="rgb24").to_image()
                 else:
-                    image = output_frame.to_image()
+                    image = to_rgb.reformat(output_frame, format="rgb24").to_image()
 
                 yield VideoFrameData(
                     frame_index=current_frame_index,

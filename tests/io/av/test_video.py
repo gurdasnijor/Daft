@@ -18,17 +18,17 @@ def _make_mock_container(frame_times: list[float], key_frames: list[bool] | None
     mock_stream.codec_context = MagicMock()
     mock_container.streams = [mock_stream]
 
-    frames: list[MagicMock] = []
+    frames: list[av.VideoFrame] = []
     for idx, t in enumerate(frame_times):
-        frame = MagicMock()
-        frame.time = t
-        frame.time_base = Fraction(1, 1)
-        frame.pts = idx
+        # The reader hands each frame to PyAV's scaler, which takes a real frame only.
+        frame = av.VideoFrame(2, 2, "rgb24")
+        if t is not None:
+            time = Fraction(t).limit_denominator(1_000_000)
+            frame.pts = time.numerator
+            frame.time_base = Fraction(1, time.denominator)
         frame.dts = idx
         frame.duration = 1
         frame.key_frame = key_frames[idx] if key_frames is not None else False
-        frame.reformat.return_value = frame
-        frame.to_ndarray.return_value = np.zeros((2, 2, 3), dtype="uint8")
         frames.append(frame)
 
     mock_container.decode.return_value = iter(frames)
@@ -504,3 +504,18 @@ def test_list_frames_sampling_with_is_key_frame_true():
     sampled_keys = [f.is_key_frame for f in frames]
     assert sampled_times == [0.0, 1.0, 2.0]
     assert all(sampled_keys)
+
+
+def test_read_video_frames_match_each_frame_scaled_alone():
+    """Frames scaled by a scaler kept for the video have the pixels of frames scaled one by one."""
+    path = "tests/assets/sample_video.mp4"
+    with av.open(path) as container:
+        expected = [
+            frame.reformat(width=64, height=48).to_ndarray(format="rgb24")
+            for frame in container.decode(container.streams.video[0])
+        ]
+
+    frames = daft.read_video_frames(path, image_height=48, image_width=64).sort("frame_index").to_pydict()["data"]
+
+    assert len(frames) == len(expected)
+    assert all(np.array_equal(frame, alone) for frame, alone in zip(frames, expected))

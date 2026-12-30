@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import urlparse
 
 import av
+from av.video.reformatter import VideoReformatter
 
 from daft.daft import FileInfos, ImageMode
 from daft.datatype import DataType
@@ -164,6 +165,12 @@ class _VideoFramesSourceTask(DataSourceTask):
 
             frame_iter = container.decode(stream)
 
+            # A frame's own `reformat` and `to_ndarray` each set up a scaler for that one
+            # frame. These are kept for the whole video. There is one for each step,
+            # because a scaler is set up again whenever what it is asked for changes.
+            resize = VideoReformatter()
+            to_rgb = VideoReformatter()
+
             frame_index: int = 0
             frame: VideoFrame
             while True:
@@ -190,7 +197,8 @@ class _VideoFramesSourceTask(DataSourceTask):
                                 next_sample_time += sample_interval
 
                 if should_emit:
-                    reformatted = frame.reformat(
+                    reformatted = resize.reformat(
+                        frame,
                         width=self.image_width,
                         height=self.image_height,
                     )
@@ -204,7 +212,7 @@ class _VideoFramesSourceTask(DataSourceTask):
                         frame_dts=frame.dts,
                         frame_duration=frame.duration,
                         is_key_frame=frame.key_frame,
-                        data=reformatted.to_ndarray(format="rgb24"),
+                        data=to_rgb.reformat(reformatted, format="rgb24").to_ndarray(),
                     )
 
                 frame_index += 1
