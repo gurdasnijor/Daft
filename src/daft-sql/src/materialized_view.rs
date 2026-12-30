@@ -22,7 +22,7 @@ use crate::{
     error::{PlannerError, SQLPlannerResult},
     invalid_operation_err,
     statement::{CreateMaterializedView, MaterializedViewQuery, MaterializedViewSettings},
-    view_graph::ViewGraph,
+    view_graph::{ViewGraph, without_interpreter},
 };
 
 /// Old readers must refuse incremental definitions instead of rebuilding them.
@@ -307,15 +307,11 @@ fn refresh_one(
     if due_only && let Some(reason) = not_due(name, &definition)? {
         return Ok(RefreshOutcome::Skipped(reason));
     }
-    // Planning the query opens every source again. A refresh that adds
-    // nothing when no source has moved compares their versions first and
-    // plans only on a change.
+    // Planning the query alone would find and open the sources one after
+    // another. A refresh that adds nothing when no source has moved compares
+    // their versions first and plans only on a change.
+    let held = hold_sources(sess, loaded, &definition);
     let skips_unchanged = due_only || (definition.incremental_key.is_some() && !full);
-    let held = if skips_unchanged {
-        hold_sources(sess, loaded, &definition)
-    } else {
-        Loaded::new()
-    };
     if skips_unchanged && sources_unchanged(&held, &definition)? {
         return Ok(RefreshOutcome::Skipped(
             "no source has changed since the last refresh".into(),
@@ -649,22 +645,43 @@ fn without_keys(
 
 /// A view's sources as tables: those the caller already holds, and the rest looked up now.
 ///
+/// Finding a table and opening it are each a round trip to the catalog's store,
+/// so the sources are looked up and opened at the same time. What follows
+/// compares their versions and plans the query over tables that are already open.
+///
 /// A source that cannot be found is left out, and planning the query reports it.
 fn hold_sources(sess: &Session, loaded: &Loaded, definition: &Definition) -> Loaded {
-    let mut held = Loaded::new();
-    for source in definition.sources.keys() {
+    let hold = |source: &String| {
         let table = loaded.get(source).cloned().or_else(|| {
             // The name is the catalog's alias followed by the table's name in it.
             let name = Identifier::from_sql(source, false).ok()?;
             let catalog = sess.get_catalog(name.get(0)).ok()?;
             let table = name.has_qualifier().then(|| name.drop(1))?;
             catalog.get_table(&table).ok()
-        });
-        if let Some(table) = table {
-            held.insert(source.clone(), table);
-        }
+        })?;
+        // Opens the table. A table that cannot be opened says so when its version is compared
+        // or its rows are planned.
+        let _ = table.version();
+        Some((source.clone(), table))
+    };
+    let sources: Vec<&String> = definition.sources.keys().collect();
+    // One source needs no other thread.
+    if let [source] = sources.as_slice() {
+        return hold(*source).into_iter().collect();
     }
-    held
+    without_interpreter(|| {
+        std::thread::scope(|scope| {
+            let hold = &hold;
+            let lookups: Vec<_> = sources
+                .into_iter()
+                .map(|source| scope.spawn(move || hold(source)))
+                .collect();
+            lookups
+                .into_iter()
+                .filter_map(|lookup| lookup.join().ok().flatten())
+                .collect()
+        })
+    })
 }
 
 /// Whether every source of a view is loaded and still at the version the view last read.
