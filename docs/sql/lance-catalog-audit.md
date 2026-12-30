@@ -15,6 +15,8 @@ A third is an error path that hangs: when the S3 endpoint accepts connections an
 
 The rest are cost and consistency findings with an upstream mechanism available for each.
 
+**Status.** Findings 1 and 2 have a fix in draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), measured below under each finding on the same local server. It also removes the checkpoint-store cause of finding 8. It is not merged and not run against a real object store. Findings 3 to 7, 9 and 10 are open.
+
 | # | Finding | Severity |
 | --- | --- | --- |
 | 1 | Two refreshers of one incremental view on S3 duplicate rows silently | Critical |
@@ -34,6 +36,7 @@ The rest are cost and consistency findings with an upstream mechanism available 
 | --- | --- |
 | Daft fork | `main` `b6c62c75b` (current `main` `09708a8b1` differs only in CI files and the README), Depot CI wheel `0.7.26+sql.1798587811.gb6c62c75b3`, Python sources from this worktree |
 | PR 15 | [gurdasnijor/Daft#15](https://github.com/gurdasnijor/Daft/pull/15), Depot CI wheel `0.7.26+sql.1798589747.gcc74d6a6d2` (code at `651647c55`) |
+| PR 19 | [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), Depot CI wheel `0.7.26+pr` built from `653a9611f`, the merge of `f3d428220` into `main` `09708a8b1` |
 | Connector | `gurdasnijor/daft-lance` `732e89b` (the pinned `eefc4ab` plus CI and README changes only) |
 | Libraries | PyLance 15.0.0, lance-namespace 0.13.0, PyArrow 25.0.1 |
 | Upstream Daft | fork point `50b3f1208` (2026-09-11) and `origin/main` `865feff8c` (2026-11-08). Each reference says which. |
@@ -51,7 +54,7 @@ export DAFT_RUNNER=native PYTHONPATH=<daft-lance checkout>
 python docs/sql/lance-catalog-audit/probes/<probe>.py [arguments]
 ```
 
-Outputs are next to the probes, named `<probe>.<arguments>.<build>.out`. `main` is the main wheel, `pr15` the PR 15 wheel.
+Outputs are next to the probes, named `<probe>.<arguments>.<build>.out`. `main` is the main wheel, `pr15` the PR 15 wheel, `pr19` the PR 19 wheel.
 
 ## Findings
 
@@ -86,7 +89,23 @@ The restriction is documented: `docs/sql/statements/materialized_view.md:113` sa
 
 So with the view's key column declared as its Lance primary key and the refresh published with `merge_insert`, Lance itself rejects or absorbs the second writer, and a rerun after a crash inserts nothing twice. This needs no lock, no key store and no setting of ours. The connector has no `merge_insert` write today, in the fork or upstream.
 
-**Bypasses.** Two processes on one machine against a local server. The commit-conflict table ran on local disk with the two writers one after the other from handles opened before either wrote; true simultaneity on S3 with `merge_insert` is not yet measured.
+**What `merge_insert` costs.** PyLance alone on the S3 server, one row published per round into a growing table ([`probe_merge_insert_cost.out`](lance-catalog-audit/probes/probe_merge_insert_cost.out)): a plain append is 6 requests at round 1 and at round 40. `merge_insert` on the primary key is 7 at round 1 and 46 at round 40, one more GET per fragment the table holds, because it reads the key column of every fragment. With the table compacted every 10 rounds it stays at 16 or below. A BTREE index on the key made no difference at this size.
+
+**What the primary key does not cover.** Lance refuses the second commit only when both add the same key ([`probe_merge_insert_races.out`](lance-catalog-audit/probes/probe_merge_insert_races.out), PyLance alone, local disk). Two `merge_insert` commits from the same version that add different keys, or of which one adds nothing, both commit, with `max_retries=0` as with the default. For a refresh this means: a refresher with no rows to add does not conflict with another, and when the one that read the older source version commits last, the view records the older version. The next refresh evaluates the source rows between the two versions again and adds none of them twice. A full replacement after a concurrent `merge_insert` is refused at `max_retries=0` and replaces the table at the default; a `merge_insert` after a concurrent replacement is refused either way.
+
+**Fix: draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19).** The view's `incremental_key` column is declared as its Lance primary key and a refresh publishes with `merge_insert`, its rows and its new source version in one commit. Same probe, same server, PR 19 wheel:
+
+| Each writer runs | View | Trials with wrong rows | What the writers reported |
+| --- | --- | --- | --- |
+| `REFRESH MATERIALIZED VIEW v` | incremental | **0 of 10** | one `ok`, one "Concurrent refresh changed the view. Replan the refresh" |
+| scheduled pass | incremental | **0 of 10** | one `refreshed`, one `failed` with the same message |
+| `REFRESH MATERIALIZED VIEW v` | full | 0 of 10 | one `ok`, one `CommitConflictError` |
+
+Outputs: [`probe_two_writers.refresh.pr19.out`](lance-catalog-audit/probes/probe_two_writers.refresh.pr19.out), [`.pass.pr19.out`](lance-catalog-audit/probes/probe_two_writers.pass.pr19.out), [`.full.pr19.out`](lance-catalog-audit/probes/probe_two_writers.full.pr19.out). The fix changes what `incremental_key` means: it must be a non-null column of the view, the view keeps one row per key, and a later source row whose key the view holds is evaluated and then not added.
+
+LanceDB's own materialized view refresh (commit `738d02a`, `rust/lancedb/src/materialized_view/refresh.rs`) uses the same Lance conflict check with one constant key per view in the commit's inserted-rows filter, which needs no key column in the data. PyLance 15.0.0 exposes that filter read-only (`lance.InsertedRowsFilter` has only a private constructor), so it is not available to this catalog without private API or Rust.
+
+**Bypasses.** Two processes on one machine against a local server, tables of a few rows. The commit-conflict and race tables ran on local disk with the two writers one after the other from handles opened before either wrote. A settings change (`ALTER MATERIALIZED VIEW`) racing a refresh on S3 is not measured on either build.
 
 ### 2. Incremental refresh cost and checkpoint storage grow without bound
 
@@ -123,7 +142,20 @@ The remaining +17 per refresh on the stable curve is not separated by cause here
 - daft-lance: `write_lance` already accepts `enable_stable_row_ids` (`lance_data_sink.py:93`). `read_lance_changes` is fork-only.
 - Daft checkpoint store, fork point and `origin/main`: `src/daft-checkpoint/src/store.rs:41-45` states that checkpoint data is "append-only" and that readers see "a monotonically growing set"; committed keys "remain visible for skip-on-rerun" (`:30`). There is no delete or compaction in the crate. It is built to resume one batch job. Upstream `attach_checkpoint` also refuses the native runner (`daft/io/_checkpoint.py:32` at `origin/main`); the fork removed that guard and added a native implementation. Growth under a recurring refresh is the store working as designed, in a use upstream did not design it for.
 
-**Decided by the captain on 2026-12-30** (relayed by the SQL views agent): create every table with stable row IDs; take progress from the source version the view's commit already records, not from the key store; require a stable key and do not keep a slower path for sources without stable row IDs. Not implemented yet. Tables created outside this catalog without the flag (Recast's `lance.write_dataset(..., mode="create")` in paseo-stack is one) cannot gain it afterwards and must be created with it.
+**Decided by the captain on 2026-12-30** (relayed by the SQL views agent): create every table with stable row IDs; take progress from the source version the view's commit already records, not from the key store; require a stable key and do not keep a slower path for sources without stable row IDs.
+
+**Fix: draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19).** Every table is created with stable row IDs, a refresh reads Lance `delta` rows since the recorded source version, and the checkpoint store is no longer used by views. Same probe, same server, PR 19 wheel, source from `CREATE TABLE AS` ([`probe_history_growth.sql.pr19.out`](lance-catalog-audit/probes/probe_history_growth.sql.pr19.out)):
+
+| | Round 1 | Round 10 | Round 20 | Round 40 | Per round |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Pass with one new row | 91 | 100 | 110 | **130** | +1 |
+| Pass with nothing new | 61 | 61 | 61 | 61 | 0 |
+| `SELECT * FROM` the view | 26 | 80 | 140 | 260 | +6 (findings 4 and 5) |
+| Checkpoint objects | 0 | 0 | 0 | 0 | |
+
+The +1 per round is `merge_insert` reading the key column of one more view fragment (finding 1); compaction bounds it (finding 5). On the 4-table catalog of [`probe_statements.pr19.out`](lance-catalog-audit/probes/probe_statements.pr19.out), a scheduled pass with one new row goes from 255 requests to 179 and `CREATE MATERIALIZED VIEW` with a key from 82 to 73.
+
+A source without stable row IDs is refused by PR 19 with an error that says so. That covers tables this catalog created before the change and tables created elsewhere without the flag (Recast's `lance.write_dataset(..., mode="create")` in paseo-stack is one). No write through PyLance 15.0.0 adds them to an existing table; the migration named above is in Lance's Rust API only.
 
 **Bypasses.** One-row refreshes on a local server. The shape of the curves does not depend on the server; the wall time per request does.
 
@@ -236,7 +268,7 @@ Two consequences by reading, neither run here:
 
 **Where.** `daft/catalog/__lance.py:243-258`. The checkpoint store is built from the catalog root, so `_checkpoint_store` accepts only a `dir` namespace on `s3://` or a local POSIX path. `gs://`, `az://` and REST namespaces raise "Incremental refresh requires an S3 or local POSIX Lance directory". A catalog whose `storage.*` properties differ from the `IOConfig` is refused with "Configure S3 through default_io_config when attaching an incremental view catalog" (`:246-252`).
 
-**Upstream.** Lance tables work on every store `object_store` supports. The restriction comes only from keeping refresh state in a second store with a second client. If progress is read from the view's own Lance transactions, as decided under finding 2, this restriction and both error messages have no reason to remain.
+**Upstream.** Lance tables work on every store `object_store` supports. The restriction comes only from keeping refresh state in a second store with a second client. If progress is read from the view's own Lance transactions, as decided under finding 2, this restriction and both error messages have no reason to remain. Draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19) removes `_checkpoint_store` and both messages. `_view_lock` still takes a local file lock for every root that is not `s3://`, so `gs://` and `az://` roots are still not expected to work; not run.
 
 ### 9. A table lookup checks existence twice
 
@@ -267,8 +299,10 @@ Two consequences by reading, neither run here:
 ## Not verified
 
 - Any real object store, real credentials, a REST namespace, tables larger than a few hundred rows.
-- `merge_insert` with a declared primary key under true simultaneity on S3, and through Daft (the connector has no such write).
-- The crash window between staging a refresh's files and committing them.
+- `merge_insert` under two processes on S3 with tables larger than a few rows, where it reads the key column of the whole view.
+- The crash window between staging a refresh's files and committing them, on `main`. On PR 19 a test interrupts the commit once and checks that the view and its recorded source version are unchanged and the next refresh adds the rows.
+- PR 19 together with PR 15; both edit `daft/catalog/__lance.py`.
+- `Dataset::migrate_to_stable_row_ids` on an existing table.
 - An endpoint that fails in the middle of a refresh; throttling.
 - The cause-by-cause split of the +17 requests per refresh that remain with stable row IDs.
 - Whether the `dir` namespace implements lance-namespace's own `create_materialized_view` and `refresh_materialized_view` calls.

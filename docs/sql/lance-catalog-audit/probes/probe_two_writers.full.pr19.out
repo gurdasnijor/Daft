@@ -1,0 +1,37 @@
+daft 0.7.26+pr (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-pr19/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+root: s3://audit/twowriters-4cc681fe3e9d
+view: full   each writer runs: REFRESH MATERIALIZED VIEW v
+
+trial 1: view has 2 rows, expected 2; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ok", "wall": 0.26}
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 2: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 2. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.31}
+trial 2: view has 3 rows, expected 3; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 3: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 3. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.31}
+    writer: {"out": "ok", "wall": 0.28}
+trial 3: view has 4 rows, expected 4; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 4: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 4. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.66}
+    writer: {"out": "ok", "wall": 0.64}
+trial 4: view has 5 rows, expected 5; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ok", "wall": 0.9}
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 5: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 5. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 1.02}
+trial 5: view has 6 rows, expected 6; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ok", "wall": 0.33}
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 6: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 6. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.34}
+trial 6: view has 7 rows, expected 7; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 7: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 7. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.44}
+    writer: {"out": "ok", "wall": 0.4}
+trial 7: view has 8 rows, expected 8; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 8: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 8. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.43}
+    writer: {"out": "ok", "wall": 0.41}
+trial 8: view has 9 rows, expected 9; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ok", "wall": 0.4}
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 9: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 9. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:30", "wall": 0.41}
+trial 9: view has 10 rows, expected 10; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 10: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 10. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:", "wall": 0.43}
+    writer: {"out": "ok", "wall": 0.42}
+trial 10: view has 11 rows, expected 11; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": "ERROR InvalidSQLException: Invalid operation: Python error: CommitConflictError: Retryable commit conflict for version 11: This Overwrite transaction was preempted by concurrent transaction Overwrite at version 11. Please retry., /home/runner/work/lance/lance/rust/lance-table-runtime/src/commit/conflict_resolver/check.rs:538:", "wall": 0.44}
+    writer: {"out": "ok", "wall": 0.43}
+
+0 of 10 trials left the view with duplicated or missing rows.
+final view version: 11  rows: 11
