@@ -642,19 +642,6 @@ class Session:
             raise ValueError(f"{name} is not a materialized view")
         return view
 
-    def list_materialized_views(self) -> list[Identifier]:
-        """Returns the materialized views in the current catalog and namespace.
-
-        This runs `SHOW MATERIALIZED VIEWS`, which reads the properties of every table it lists.
-        """
-        df = self.sql("SHOW MATERIALIZED VIEWS")
-        assert df is not None
-        rows = df.to_pydict()
-        return [
-            Identifier(*([catalog] if catalog else []), *(namespace.split(".") if namespace else []), name)
-            for catalog, namespace, name in zip(rows["catalog"], rows["namespace"], rows["name"])
-        ]
-
     def drop_materialized_view(self, name: Identifier | str, *, if_exists: bool = False) -> None:
         """Drops a materialized view and its rows.
 

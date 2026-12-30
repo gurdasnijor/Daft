@@ -243,16 +243,9 @@ def test_refresh_fails_when_the_query_no_longer_fits_the_view(sess: Session):
     assert rows(sess) == {"id": [1, 2], "s": ["a", "b"]}
 
 
-def test_show_materialized_views(sess: Session):
-    assert sess.sql("SHOW MATERIALIZED VIEWS").to_pydict()["name"] == []
+def test_show_tables_includes_materialized_views(sess: Session):
     sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
     sess.sql("CREATE MATERIALIZED VIEW w AS SELECT s FROM src")
-    for statement in ("SHOW MATERIALIZED VIEWS", "SHOW MATERIALIZED VIEWS IN home"):
-        shown = sess.sql(statement).sort("name").to_pydict()
-        assert shown["catalog"] == ["home", "home"]
-        assert shown["name"] == ["v", "w"]
-        assert shown["query"] == ["SELECT id FROM src", "SELECT s FROM src"]
-        assert all(shown["refreshed_at"])
     assert sorted(sess.sql("SHOW TABLES").to_pydict()["table"]) == ["src", "v", "w"]
 
 
@@ -338,7 +331,6 @@ def test_python_api(sess: Session):
     assert view.name == "v"
     assert view.read().sort("id").to_pydict() == {"id": [1, 2], "s": ["a", "b"]}
     assert view.definition["query"] == "SELECT id, s FROM src"
-    assert sess.list_materialized_views() == [Identifier("home", "v")]
 
     sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
     generation = view.definition["generation"]
@@ -355,21 +347,18 @@ def test_python_api(sess: Session):
 
     sess.drop_materialized_view("v")
     sess.drop_materialized_view("v", if_exists=True)
-    assert sess.list_materialized_views() == []
     with pytest.raises(Exception, match="not found"):
         sess.drop_materialized_view("v")
 
 
 def test_newer_definition_format_is_refused(sess: Session):
-    """A view written by a later Daft is not refreshed or listed by guesswork."""
+    """A view written by a later Daft cannot be refreshed."""
     home = sess.get_catalog("home")
     frame = daft.from_pydict({"id": [1]})
     home._create_table_as(Identifier("future"), frame, {DEFINITION: json.dumps({"format": 3, "plan": "..."})})
     assert sess.sql("SELECT * FROM future").to_pydict() == {"id": [1]}
     with pytest.raises(Exception, match="uses definition format 3"):
         sess.sql("REFRESH MATERIALIZED VIEW future")
-    with pytest.raises(Exception, match="uses definition format 3"):
-        sess.sql("SHOW MATERIALIZED VIEWS")
 
 
 class PlainCatalog(Catalog):
@@ -409,7 +398,6 @@ def test_catalog_without_properties_cannot_hold_a_view():
         with pytest.raises(Exception, match="cannot store table properties"):
             s.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
         assert not s.has_table("v")
-        assert s.sql("SHOW MATERIALIZED VIEWS").to_pydict()["name"] == []
 
 
 def test_lance_view_keeps_types_and_other_properties(tmp_path):

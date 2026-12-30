@@ -62,15 +62,12 @@ pub struct Set {
 }
 
 /// SHOW TABLES [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
-/// SHOW MATERIALIZED VIEWS [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
 #[derive(Clone)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub struct ShowTables {
     pub catalog: Option<String>,
     pub pattern: Option<String>,
     pub use_current_namespace: bool,
-    /// List only the materialized views, with their definitions.
-    pub materialized_views: bool,
 }
 
 /// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (<option> = <value>, ...)] AS <query>
@@ -225,12 +222,7 @@ impl SQLPlanner<'_> {
                 terse: _,
                 history: _,
                 external: _,
-            } => self.plan_show_tables(*extended, *full, show_options, false),
-            ast::Statement::ShowViews {
-                terse,
-                materialized: true,
-                show_options,
-            } => self.plan_show_tables(false, *terse, show_options, true),
+            } => self.plan_show_tables(*extended, *full, show_options),
             ast::Statement::CreateView {
                 materialized: true, ..
             } => self.plan_create_materialized_view(statement),
@@ -358,7 +350,6 @@ impl SQLPlanner<'_> {
         extended: bool,
         full: bool,
         show_options: &ast::ShowStatementOptions,
-        materialized_views: bool,
     ) -> SQLPlannerResult<Statement> {
         if extended {
             unsupported_sql_err!("SHOW EXTENDED is not supported.")
@@ -377,7 +368,6 @@ impl SQLPlanner<'_> {
             catalog,
             pattern: qualified_pattern,
             use_current_namespace: show_options.show_in.is_none(),
-            materialized_views,
         }))
     }
 

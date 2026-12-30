@@ -17,7 +17,7 @@ pyo3::import_exception!(daft.catalog, TableAlreadyExistsError);
 use crate::{
     SQLPlanner,
     error::{PlannerError, SQLPlannerResult},
-    materialized_view::{self, Definition},
+    materialized_view,
     planner::ParsedStatement,
     statement::{self, Statement},
     unsupported_sql_err,
@@ -207,11 +207,6 @@ fn execute_show_tables(
     sess: &Session,
     show_tables: statement::ShowTables,
 ) -> SQLPlannerResult<Option<DataFrame>> {
-    // The alias is the name that resolves in SQL, whatever the catalog calls itself.
-    let alias = show_tables
-        .catalog
-        .clone()
-        .or_else(|| sess.current_catalog_alias());
     // lookup or use current schema
     let catalog = match show_tables.catalog {
         Some(catalog) => sess.get_catalog(&catalog)?,
@@ -232,25 +227,6 @@ fn execute_show_tables(
         // Catalogs interpret patterns differently. Compare identifier parts so
         // choosing a namespace does not change the pattern passed to the catalog.
         tables.retain(|table| table.qualifier() == Some(namespace));
-    }
-
-    if show_tables.materialized_views {
-        // Each row costs one read of a table's properties.
-        let mut rows = vec![];
-        for ident in &tables {
-            let table = catalog.get_table(ident)?;
-            if let Some(definition) = Definition::load(ident, &table)? {
-                rows.push(vec![
-                    alias.clone(),
-                    ident.qualifier().map(|namespace| namespace.join(".")),
-                    Some(ident.name().to_string()),
-                    Some(definition.query),
-                    Some(definition.refreshed_at),
-                ]);
-            }
-        }
-        let columns = ["catalog", "namespace", "name", "query", "refreshed_at"];
-        return show_result(&columns, rows);
     }
 
     // these are typical `show` columns which are simplififed INFORMATION_SCHEMA.TABLES columns
