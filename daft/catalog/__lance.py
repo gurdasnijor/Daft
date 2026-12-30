@@ -134,6 +134,13 @@ class LanceCatalog(Catalog):
             for name, value in (self._storage_options or {}).items():
                 self.properties.setdefault(f"storage.{name}", value)
         self.client = ln.connect(impl, self.properties)
+        # The tables this catalog has opened, by name: what the namespace said
+        # about each, and the table as it was last seen. Finding a table and
+        # opening it are separate round trips to the store. For a table kept
+        # here, a lookup asks Lance only for the latest version, as a LanceDB
+        # table does before a read, and an Iceberg catalog does for a table it
+        # has loaded.
+        self._tables: dict[str, tuple[ln.DescribeTableResponse, lance.LanceDataset]] = {}
 
     @property
     def name(self) -> str:
@@ -149,6 +156,7 @@ class LanceCatalog(Catalog):
         if properties or partition_fields:
             raise NotImplementedError("Lance table properties and partitions are unsupported")
         table = LanceTable(self, ident)
+        self._tables.pop(table.name, None)
         lance.write_dataset(
             schema.to_pyarrow_schema().empty_table(),
             namespace_client=self.client,
@@ -163,6 +171,7 @@ class LanceCatalog(Catalog):
 
     def _create_table_as(self, ident: Identifier, df: DataFrame, properties: dict[str, str] | None = None) -> Table:
         table = LanceTable(self, ident)
+        self._tables.pop(table.name, None)
         # daft-lance reserves the table before it writes, and the reservation
         # outlives a failed write. Finish the query first, then commit the table
         # and its rows together.
@@ -182,6 +191,21 @@ class LanceCatalog(Catalog):
         if len(ident) != 1:
             raise NotFoundError(f"Table {ident} not found")
         table = LanceTable(self, ident)
+        kept = self._tables.get(table.name)
+        if kept is not None:
+            described, handle = kept
+            # Each lookup gets its own handle: see `LanceTable._dataset`.
+            ds = copy.copy(handle)
+            try:
+                ds.checkout_latest()
+            except (OSError, ValueError):
+                # Its files are gone: the table was dropped by another catalog
+                # object or process. Ask the namespace, as for a table not seen yet.
+                self._tables.pop(table.name, None)
+            else:
+                table._described, table._handle = described, ds
+                self._tables[table.name] = kept[0], ds
+                return table
         try:
             # The lookup that says whether the table exists also says where it
             # is, so the table keeps the answer and is not looked up again.
@@ -223,6 +247,7 @@ class LanceCatalog(Catalog):
     def _drop_table(self, ident: Identifier) -> None:
         if len(ident) != 1:
             raise NotFoundError(f"Table {ident} not found")
+        self._tables.pop(ident[0], None)
         try:
             self.client.drop_table(ln.DropTableRequest(id=[*self.namespace, ident[0]]))
         except ln.TableNotFoundError:
@@ -272,6 +297,7 @@ class LanceTable(Table):
                 table_id=self.table_id,
                 namespace_client_managed_versioning=described.managed_versioning is True,
             )
+            self.catalog._tables[self.name] = described, self._handle
         ds = copy.copy(self._handle)
         return ds if version is None or version == ds.version else ds.checkout_version(version)
 
@@ -290,6 +316,7 @@ class LanceTable(Table):
             ds = copy.copy(self._handle)
             ds.checkout_latest()
             self._handle = ds
+            self.catalog._tables[self.name] = self._describe(), ds
         return self._dataset()
 
     def schema(self) -> Schema:
@@ -506,9 +533,11 @@ class LanceTable(Table):
             self._handle = dataset
 
     def read(self, **options: Any) -> DataFrame:
-        if self._handle is not None:
-            # The version this object reports is the version it reads.
-            options.setdefault("version", self._handle.version)
+        # The version this object reports is the version it reads. Opening the
+        # table here keeps it for the next statement that names it, and the
+        # connector then opens a known version, which is one request to the
+        # store where finding the latest is two.
+        options.setdefault("version", self._dataset().version)
         io_config = options.pop("io_config", self.catalog._io_config)
         described = self._describe()
         if described.location and not described.storage_options and described.managed_versioning is not True:

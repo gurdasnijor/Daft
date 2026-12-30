@@ -651,7 +651,7 @@ def test_scheduled_pass_refreshes_views_of_one_source_together(session):
     assert sorted(CALLS) == sorted([*range(1, 11)] * 2)
 
 
-def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
+def test_unchanged_scheduled_pass_opens_no_table_the_catalog_holds(session, monkeypatch):
     s = session
     create(s)
     s.sql("""
@@ -663,7 +663,12 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     results = s.refresh_materialized_views()
     assert [(r.name, r.status) for r in results] == [("home.a", "skipped"), ("home.total", "skipped")]
     assert CALLS == []
-    assert sorted(opened) == ["a", "src", "total"]
+    # The catalog opened `src` and `a` for the statements above and kept them.
+    # `total` was written and has not been read yet.
+    assert opened == ["total"]
+    opened.clear()
+    assert [r.status for r in s.refresh_materialized_views()] == ["skipped", "skipped"]
+    assert opened == []
 
     monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id")
@@ -673,17 +678,21 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
 
 
-def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
+def test_refresh_with_nothing_new_opens_no_table_the_catalog_holds(session, monkeypatch):
     s = session
     create(s)
     CALLS.clear()
     opened, lookups = count_lookups(s, monkeypatch)
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == []
-    assert sorted(opened) == ["a", "src"]
-    # Each table is described once: not asked for first, and not described again to open it.
-    assert sorted(lookups) == [("describe_table", "a"), ("describe_table", "src")]
+    # The catalog opened `src` to create the view and kept it. The view was
+    # written and has not been read yet: it is described once, and not
+    # described again to open it.
+    assert opened == ["a"]
+    assert lookups == [("describe_table", "a")]
     assert s.get_table("a").version() == "1"
+    assert opened == ["a"]
+    assert lookups == [("describe_table", "a")]
 
     monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
