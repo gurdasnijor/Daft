@@ -67,6 +67,8 @@ jobs:
       - name: Compile Rust and build the Linux wheel
         run: |
           cargo --version
+          touch -d @1577836800 src/daft-minhash/build.rs
+          export CARGO_LOG=cargo::core::compiler::fingerprint=info
           .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out dist --compression-level 1
       - name: Test the installed wheel
         run: |
