@@ -47,6 +47,27 @@ def create(s, name="a", src="src"):
     )
 
 
+def count_lookups(s, monkeypatch):
+    """Records each dataset the catalog opens and each namespace lookup it makes, by table name."""
+    opened, lookups = [], []
+    init = lance.LanceDataset.__init__
+
+    def counted_open(self, *args, **kwargs):
+        opened.append(kwargs["table_id"][-1])
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "__init__", counted_open)
+    namespace = type(s.get_table("src").catalog.client)
+    for method in ("describe_table", "table_exists"):
+
+        def counted(self, request, *args, _method=method, _original=getattr(namespace, method), **kwargs):
+            lookups.append((_method, request.id[-1]))
+            return _original(self, request, *args, **kwargs)
+
+        monkeypatch.setattr(namespace, method, counted)
+    return opened, lookups
+
+
 def test_stacked_views(session):
     s = session
     create(s)
@@ -602,14 +623,7 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
         CREATE MATERIALIZED VIEW total WITH (auto_refresh_enabled = true) AS SELECT count(*) AS n FROM a
     """)
     CALLS.clear()
-    opened = []
-    dataset = lance.dataset
-
-    def counted(*args, **kwargs):
-        opened.append(kwargs["table_id"][-1])
-        return dataset(*args, **kwargs)
-
-    monkeypatch.setattr(lance, "dataset", counted)
+    opened, _ = count_lookups(s, monkeypatch)
     results = s.refresh_materialized_views()
     assert [(r.name, r.status) for r in results] == [("home.a", "skipped"), ("home.total", "skipped")]
     assert CALLS == []
@@ -627,17 +641,12 @@ def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
     s = session
     create(s)
     CALLS.clear()
-    opened = []
-    dataset = lance.dataset
-
-    def counted(*args, **kwargs):
-        opened.append(kwargs["table_id"][-1])
-        return dataset(*args, **kwargs)
-
-    monkeypatch.setattr(lance, "dataset", counted)
+    opened, lookups = count_lookups(s, monkeypatch)
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == []
     assert sorted(opened) == ["a", "src"]
+    # The session asks whether the view exists. After that each table is described once and not again to open it.
+    assert sorted(lookups) == [("describe_table", "a"), ("describe_table", "src"), ("table_exists", "a")]
     assert s.get_table("a").version() == "1"
 
     monkeypatch.undo()
