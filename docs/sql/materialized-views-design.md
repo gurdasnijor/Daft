@@ -269,9 +269,25 @@ and outputs are in [the audit](https://github.com/gurdasnijor/Daft/pull/18).
 | Storage requests for a pass with nothing new, round 1 and round 40 | 68 and 185 | 61 and 61 |
 | Objects kept outside the view after 40 refreshes | 942 | 0 |
 
-No real object store or large table has run this. The request count of a
-refresh still rises by about one per refresh, because `merge_insert` reads the
-key column of one more fragment; compaction bounds it.
+The request count of a refresh still rises by about one per refresh, because
+`merge_insert` reads the key column of one more fragment; compaction bounds
+it.
+
+One run on Cloudflare R2, from one machine, one process at a time, with 1 MB
+blobs and tables of at most eight rows, gave the right rows at every step:
+a source LanceDB created, a view with a blob column, a view stacked on it, a
+failing call, the retry, a second process, `ALTER`, the scheduled pass and
+compaction. It was slow. A small request took about 140 ms there, and a
+refresh makes its requests one after another:
+
+| Statement on R2 | Wall time |
+| --- | ---: |
+| `CREATE MATERIALIZED VIEW` over an empty source | 7 s |
+| `REFRESH` of one view with nothing new | 5 s, and 10 s right after compaction |
+| `REFRESH` of one view with two new rows | 9 s |
+
+Two processes at once, large tables and real model functions have not run on
+an object store.
 
 LanceDB's own refresh keeps two refreshers apart with the same Lance conflict
 check, using a constant in the commit's inserted-rows filter instead of a key
