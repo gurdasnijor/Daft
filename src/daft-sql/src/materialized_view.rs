@@ -566,18 +566,19 @@ fn hold_sources(sess: &Session, definition: &Definition) -> Loaded {
         let _ = table.version();
         Some((source.clone(), table))
     };
-    let sources: Vec<&String> = definition.sources.keys().collect();
+    let sources = definition.sources.keys();
     // One source needs no other thread.
-    if let [source] = sources.as_slice() {
-        return hold(*source).into_iter().collect();
+    if sources.len() <= 1 {
+        return sources.filter_map(hold).collect();
     }
     without_interpreter(|| {
         std::thread::scope(|scope| {
             let hold = &hold;
-            let lookups: Vec<_> = sources
-                .into_iter()
-                .map(|source| scope.spawn(move || hold(source)))
-                .collect();
+            // Start all lookups before joining any of them.
+            let mut lookups = Vec::with_capacity(sources.len());
+            for source in sources {
+                lookups.push(scope.spawn(move || hold(source)));
+            }
             lookups
                 .into_iter()
                 .filter_map(|lookup| lookup.join().ok().flatten())
