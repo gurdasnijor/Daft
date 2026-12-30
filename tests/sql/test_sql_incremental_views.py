@@ -292,8 +292,7 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     results = s.refresh_materialized_views()
     assert [(r.name, r.status) for r in results] == [("home.a", "skipped"), ("home.total", "skipped")]
     assert CALLS == []
-    # Every table once, and the source once more to check it is still the table the view read.
-    assert sorted(opened) == ["a", "src", "src", "total"]
+    assert sorted(opened) == ["a", "src", "total"]
 
     monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id")

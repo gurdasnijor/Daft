@@ -272,6 +272,10 @@ class LanceTable(Table):
         # Daft strips file:// verbatim when it opens local checkpoint files.
         return CheckpointStore(f"file://{directory}")
 
+    def _snapshot(self, version: str) -> str:
+        """What identifies this table's history at a version. A table created again differs."""
+        return _transaction_at(self._dataset(version=int(version)), int(version)).uuid
+
     def _incremental_scan(
         self, key: str, generation: str, version: str, previous: tuple[str, str] | None
     ) -> tuple[DataFrame, str]:

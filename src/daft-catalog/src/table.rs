@@ -67,6 +67,12 @@ pub trait Table: Sync + Send + std::fmt::Debug {
         Ok(None)
     }
 
+    /// What identifies the table's history at a version, for tables that record it.
+    /// A table dropped and created again can reach the same version with another history.
+    fn snapshot(&self, _version: &str) -> CatalogResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Plan the pinned source of an incremental view and identify the snapshot.
     fn incremental_scan(
         &self,
@@ -163,6 +169,12 @@ pub trait Table: Sync + Send {
 
     /// The version of the table's contents, for tables that have one.
     fn version(&self) -> CatalogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// What identifies the table's history at a version, for tables that record it.
+    /// A table dropped and created again can reach the same version with another history.
+    fn snapshot(&self, _version: &str) -> CatalogResult<Option<String>> {
         Ok(None)
     }
 

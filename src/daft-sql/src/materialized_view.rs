@@ -402,9 +402,9 @@ fn bind_incremental_source(
 /// Whether every source of a view is loaded and still at the version the view last read.
 ///
 /// False whenever that cannot be told from `loaded`, which leaves the decision
-/// to planning the query. An incremental view also checks that its source is
-/// the table it read before: a source dropped and created again can reach the
-/// same version number.
+/// to planning the query. An incremental view also compares the snapshot it
+/// recorded: a source dropped and created again can reach the same version
+/// number, and the refresh is what reports that.
 fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResult<bool> {
     if definition.sources.is_empty() {
         return Ok(false);
@@ -417,16 +417,15 @@ fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResu
             return Ok(false);
         }
     }
-    if let Some(key) = definition.incremental_key.as_deref() {
+    if definition.incremental_key.is_some() {
         let mut sources = definition.sources.iter();
         let (Some((source, Some(version))), None) = (sources.next(), sources.next()) else {
             return Ok(false);
         };
-        let previous = (
-            version.as_str(),
-            definition.source_snapshot.as_deref().unwrap_or_default(),
-        );
-        loaded[source].incremental_scan(key, &definition.generation, version, Some(previous))?;
+        let snapshot = loaded[source].snapshot(version)?;
+        if snapshot.is_none() || snapshot != definition.source_snapshot {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
