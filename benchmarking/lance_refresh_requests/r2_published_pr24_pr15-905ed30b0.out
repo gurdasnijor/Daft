@@ -1,0 +1,33 @@
+start 2026-12-30T02:25:59Z
+[r2] daft 0.7.26+sql.1798594267.g8dd684b2b1 | root s3
+ 25.21s  REFRESH va; REFRESH vc, 3 new rows | rows {'va': 3, 'vc': 3}
+  5.26s   5.49s   5.83s  REFRESH va, nothing new (3 times) | rows {'va': 3, 'vc': 3}
+ 10.81s  10.45s  11.35s  REFRESH va; REFRESH vc, nothing new (3 times) | rows {'va': 3, 'vc': 3}
+ 12.08s  REFRESH va, 3 new rows | rows {'va': 6, 'vc': 3}
+ 11.36s  REFRESH vc, 3 new rows | rows {'va': 6, 'vc': 6}
+ 11.73s  11.76s  10.85s  scheduled pass, nothing new (3 times) | rows {'va': 6, 'vc': 6} -> [('store.va', 'skipped', 4.0), ('store.vc', 'skipped', 4.2)]
+ 24.70s  scheduled pass, 3 new rows | rows {'va': 9, 'vc': 9} -> [('store.va', 'refreshed', 10.6), ('store.vc', 'refreshed', 11.0)]
+  5.49s   5.53s   5.24s  new session: REFRESH va, nothing new (3 times) | rows {'va': 9, 'vc': 9}
+exit 0
+[pr24] daft 0.7.26+pr | root s3
+ 22.74s  REFRESH va; REFRESH vc, 3 new rows | rows {'va': 3, 'vc': 3}
+  4.73s   4.61s   4.73s  REFRESH va, nothing new (3 times) | rows {'va': 3, 'vc': 3}
+  9.84s   9.60s   9.43s  REFRESH va; REFRESH vc, nothing new (3 times) | rows {'va': 3, 'vc': 3}
+ 11.02s  REFRESH va, 3 new rows | rows {'va': 6, 'vc': 3}
+ 11.23s  REFRESH vc, 3 new rows | rows {'va': 6, 'vc': 6}
+  9.87s  10.45s   9.76s  scheduled pass, nothing new (3 times) | rows {'va': 6, 'vc': 6} -> [('store.va', 'skipped', 3.7), ('store.vc', 'skipped', 3.6)]
+ 23.96s  scheduled pass, 3 new rows | rows {'va': 9, 'vc': 9} -> [('store.va', 'refreshed', 10.0), ('store.vc', 'refreshed', 11.4)]
+  4.62s   4.90s   4.87s  new session: REFRESH va, nothing new (3 times) | rows {'va': 9, 'vc': 9}
+exit 0
+[pr15] daft 0.7.26+pr | root s3
+ 21.41s  REFRESH va; REFRESH vc, 3 new rows | rows {'va': 3, 'vc': 3}
+  1.93s   1.92s   2.27s  REFRESH va, nothing new (3 times) | rows {'va': 3, 'vc': 3}
+  3.69s   3.72s   4.02s  REFRESH va; REFRESH vc, nothing new (3 times) | rows {'va': 3, 'vc': 3}
+ 11.49s  REFRESH va, 3 new rows | rows {'va': 6, 'vc': 3}
+ 10.60s  REFRESH vc, 3 new rows | rows {'va': 6, 'vc': 6}
+  2.91s   2.90s   2.93s  scheduled pass, nothing new (3 times) | rows {'va': 6, 'vc': 6} -> [('store.va', 'skipped', 0.1), ('store.vc', 'skipped', 0.1)]
+ 20.51s  scheduled pass, 3 new rows | rows {'va': 9, 'vc': 9} -> [('store.va', 'refreshed', 8.9), ('store.vc', 'refreshed', 8.9)]
+  1.90s   1.85s   1.86s  new session: REFRESH va, nothing new (3 times) | rows {'va': 9, 'vc': 9}
+exit 0
+end 2026-12-30T02:36:19Z
+cleanup: 189 objects before, 0 after

@@ -432,6 +432,27 @@ def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
 
 
+def test_refresh_with_a_new_row_loads_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    CALLS.clear()
+    catalog = type(s.get_catalog("home"))
+    loaded = []
+    get_table = catalog._get_table
+
+    def counted(self, ident):
+        loaded.append(str(ident))
+        return get_table(self, ident)
+
+    monkeypatch.setattr(catalog, "_get_table", counted)
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    # The query is planned over the source the version check already loaded.
+    assert sorted(loaded) == ["a", "src"]
+    assert CALLS == [3]
+    assert definition(s)["sources"] == {"home.src": "2"}
+
+
 def test_held_table_reads_the_version_it_reports(session):
     s = session
     held = s.get_table("src")
@@ -491,6 +512,41 @@ def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
         assert view.definition["sources"] == {"store.src": "3"}
         assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
         assert list(tmp_path.rglob(".daft-checkpoints")) == []
+
+
+@pytest.mark.parametrize("compacted", ["view", "source"])
+def test_table_read_between_the_two_commits_of_a_compaction(session, monkeypatch, compacted):
+    """A compaction reserves fragment IDs in one commit and rewrites in the next. A reader can arrive between them."""
+    s = session
+    s.sql("CREATE MATERIALIZED VIEW events WITH (incremental_key='id') AS SELECT id FROM src")
+    create(s, "a", "events")
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW events")
+    if compacted == "view":
+        s.sql("REFRESH MATERIALIZED VIEW a; INSERT INTO src SELECT 4 AS id; REFRESH MATERIALIZED VIEW events")
+    name = "a" if compacted == "view" else "events"
+    table = type(s.get_table(name))
+    dataset = s.get_table(name)._dataset()
+    dataset.optimize.compact_files()
+    rewrite = dataset.latest_version
+    assert isinstance(dataset.read_transaction(rewrite).operation, lance.LanceOperation.Rewrite)
+    assert type(dataset.read_transaction(rewrite - 1).operation) is lance.LanceOperation.BaseOperation
+    opened = table._dataset
+
+    def between_the_commits(self, version=None):
+        asked = rewrite - 1 if self.name == name and version is None else version
+        return opened(self, asked)
+
+    CALLS.clear()
+    with monkeypatch.context() as m:
+        m.setattr(table, "_dataset", between_the_commits)
+        assert s.get_table(name).version() == str(rewrite - 1)
+        definition(s, name)
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == ([4] if compacted == "view" else [3])
+    rows = [1, 2, 3, 4] if compacted == "view" else [1, 2, 3]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == rows
+    s.sql("INSERT INTO src SELECT 5 AS id; REFRESH MATERIALIZED VIEW events; REFRESH MATERIALIZED VIEW a")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [*rows, 5]
 
 
 @pytest.mark.parametrize("source_is_view", [False, True])

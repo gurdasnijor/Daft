@@ -145,6 +145,8 @@ pub(crate) struct PlannerContext {
     external: HashSet<String>,
     /// The relations resolved so far, kept only while a materialized view's query is planned.
     sources: Option<ResolvedSources>,
+    /// Catalog tables the caller of that planning already holds, by alias-qualified name.
+    held: HashMap<String, daft_catalog::TableRef>,
 }
 
 impl PlannerContext {
@@ -158,6 +160,7 @@ impl PlannerContext {
         self.bound_ctes.clear();
         self.external.clear();
         self.sources = None;
+        self.held.clear();
     }
 }
 
@@ -286,13 +289,17 @@ impl SQLPlanner<'_> {
     }
 
     /// Starts recording the relations this planner resolves.
-    pub(crate) fn record_sources(&self) {
-        self.context_mut().sources = Some(ResolvedSources::default());
+    pub(crate) fn record_sources(&self, held: HashMap<String, daft_catalog::TableRef>) {
+        let mut context = self.context_mut();
+        context.sources = Some(ResolvedSources::default());
+        context.held = held;
     }
 
     /// Returns the relations resolved since [`Self::record_sources`], and stops recording.
     pub(crate) fn take_sources(&self) -> ResolvedSources {
-        self.context_mut().sources.take().unwrap_or_default()
+        let mut context = self.context_mut();
+        context.held.clear();
+        context.sources.take().unwrap_or_default()
     }
 
     /// Set `self.current_plan`. Should only be called once per query.
@@ -341,7 +348,11 @@ impl SQLPlanner<'_> {
         if let Some(plan) = self.bound_cte(&name_str) {
             return Ok(plan.alias(name_str));
         }
-        let (table, location) = self.session().locate_table(name)?;
+        // A refresh that already loaded this table plans over the one it holds.
+        let located = self
+            .session()
+            .locate_table_among(name, &self.context.borrow().held);
+        let (table, location) = located?;
         if self.context.borrow().sources.is_some() {
             // Read the version before the scan is planned. A write that lands in
             // between then shows as a changed source, never as an unchanged one.

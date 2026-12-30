@@ -31,13 +31,14 @@ pub(crate) fn execute_statement(
     // statement at a time so views and committed tables are visible immediately.
     let statements = SQLPlanner::parse_statements(statement)?;
     let mut result = None;
-    // REFRESH statements with nothing between them run as one group, so views
-    // that do not read each other refresh at the same time.
+    // A script names the views to refresh one statement at a time. They are
+    // held until a statement of another kind, which may change what a refresh
+    // reads, and then refreshed as one set.
     let mut refreshes = vec![];
     for statement in &statements {
         let refresh = matches!(statement, ParsedStatement::RefreshMaterializedView { .. });
         if !refresh && !refreshes.is_empty() {
-            materialized_view::refresh_consecutive(sess, std::mem::take(&mut refreshes))?;
+            materialized_view::refresh(sess, std::mem::take(&mut refreshes))?;
         }
         let stmt = SQLPlanner::new(sess)
             .with_ctes(&ctes)
@@ -50,7 +51,7 @@ pub(crate) fn execute_statement(
         }
     }
     if !refreshes.is_empty() {
-        materialized_view::refresh_consecutive(sess, refreshes)?;
+        materialized_view::refresh(sess, refreshes)?;
     }
     Ok(result)
 }
@@ -80,7 +81,7 @@ fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame
             Ok(None)
         }
         Statement::RefreshMaterializedView { name, full } => {
-            materialized_view::refresh(sess, &name, full)?;
+            materialized_view::refresh(sess, vec![(name, full)])?;
             Ok(None)
         }
         Statement::DropMaterializedView { names, if_exists } => {

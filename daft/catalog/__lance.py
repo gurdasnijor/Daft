@@ -87,13 +87,12 @@ def _preserves_rows(ds: lance.LanceDataset, version: int, tx: lance.Transaction)
             and MATERIALIZED_VIEW_DEFINITION in op.schema_metadata_updates.updates
             and not op.field_metadata_updates
         )
-    # PyLance 15 returns BaseOperation for ReserveFragments and other operations.
-    # A concurrent append can land after the rewrite read its input. Verify
-    # that the reservation itself kept the fragments and schema unchanged.
-    if type(op) is not lance.LanceOperation.BaseOperation or version <= 1 or version >= ds.version:
-        return False
-    rewrite = _transaction_at(ds, version + 1)
-    if not isinstance(rewrite.operation, lance.LanceOperation.Rewrite):
+    # A compaction commits twice: it reserves fragment IDs, then rewrites. PyLance 15
+    # returns the reservation as a BaseOperation, as it does other operations it has
+    # no class for. A reader can arrive between the two commits, and so can another
+    # writer's commit, so the rewrite is not always the next version. The commit
+    # preserved the rows if it left the fragments and the schema as they were.
+    if type(op) is not lance.LanceOperation.BaseOperation or version <= 1:
         return False
     before = ds.checkout_version(version - 1)
     reserved = ds.checkout_version(version)
