@@ -84,9 +84,11 @@ jobs:
           source .venv/bin/activate
           uv pip install pytest-xdist
           bash .depot/test-wheel.sh uv pip
+      # The publisher sees artifacts across workflows on the same push.
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'push'
         with:
-          name: daft-x86_64
+          name: native-pr-x86_64
           path: dist/
           if-no-files-found: error
           compression-level: 0
