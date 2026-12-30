@@ -416,6 +416,17 @@ Probes on pylance 15.0.0, local disk:
 The memory catalog has no versions, so `ALTER` racing a refresh in another
 thread is not detected there.
 
+Storage requests for one pass over a source, an incremental view, an aggregate
+over that view and a manual view, counted by a local S3-compatible server
+(SeaweedFS 4.59, pylance 15.0.0). This is not a measurement of a remote object
+store. The script and its output are in
+[`benchmarking/lance_refresh_requests`](../../benchmarking/lance_refresh_requests/README.md).
+
+| Pass | Each method opened the table | One open per table |
+| --- | ---: | ---: |
+| Nothing changed | 100 | 49 |
+| One new source row | 240 | 211 |
+
 ## Verification
 
 Tests use real components on the native runner: the memory catalog, and a
