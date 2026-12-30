@@ -173,7 +173,7 @@ view.alter(auto_refresh_interval_seconds=900)
 
 A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check opens each table in the catalog once, compares source versions, and plans a query only when a source has changed. An incremental view also confirms that its source is still the table it read, with one read of that table's history. A view whose sources have not moved is not planned, so a problem that only planning finds, such as a function missing from the session or missing checkpoints, is reported at the first pass after a source changes.
 
-Each view returns a status, elapsed time and a reason for a skip or failure. Daft processes views in dependency order. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
+Each view returns a status, elapsed time and a reason for a skip or failure. Daft refreshes a view as soon as the views it reads have finished, and views that do not read each other at the same time. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
 
 Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for one pass. Incremental views keep their normal refresh mode. The caller must select the same catalog alias and attach the functions used by the views.
 
@@ -186,6 +186,8 @@ Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for
 **The view is read-only.** `INSERT INTO`, `Table.append` and `Table.overwrite` refuse a materialized view. `DROP MATERIALIZED VIEW` refuses a table that is not one.
 
 **The query reads catalog tables.** A temporary table, a session view or a DataFrame bound from Python is rejected, because another session could not find it at the next refresh. A `WITH` clause inside the query is fine. A view can read another materialized view; refresh the one it reads first.
+
+**Refreshes that follow each other in a script run together.** `REFRESH` statements with no other statement between them form a group. Views of the group that do not read each other refresh at the same time, so two views that call models over the same table take as long as the slower one. A view that reads another view of the group starts as soon as that one has finished, whichever statement came first. The script continues when the whole group has finished. If a refresh fails, the views of the group that read it are not refreshed, the others still finish and keep their results, and then the script stops with the first error. A name that is not a materialized view stops the group before any refresh starts.
 
 **Names keep their meaning.** The view stores the query text along with the current catalog and namespace at creation. A refresh resolves unqualified names against those, whatever `USE` is in effect. The refreshing session must attach the same catalogs under the same names, and the same functions. Only function names are stored, so a refresh uses whatever function the session has attached under each name.
 

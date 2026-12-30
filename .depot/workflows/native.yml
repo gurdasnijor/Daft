@@ -13,8 +13,8 @@ on:
       - tests/**
       - pyproject.toml
       - uv.lock
-  # Seed the default-branch cache when its inputs change, so the first
-  # edit on each new PR can reuse it. Ordinary main pushes only build releases.
+  # Refresh the shared build after a Rust merge. Python-only changes do
+  # not invalidate Cargo's output.
   push:
     branches: [main]
     paths:
@@ -23,7 +23,8 @@ on:
       - Cargo.lock
       - Cargo.toml
       - rust-toolchain.toml
-      - src/daft-minhash/build.rs
+      - src/**/*.rs
+      - src/**/Cargo.toml
       - src/daft-dashboard/**
   workflow_dispatch:
 
@@ -54,16 +55,24 @@ jobs:
           version: "0.12.23"
           enable-cache: false
           python-version: "3.12"
+      # Keep the fallback within the same toolchain, dependencies and
+      # build-script inputs. The last prefix also matches the original seed.
+      - id: cache
+        run: echo "prefix=native-v2-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'src/daft-minhash/build.rs', 'src/daft-dashboard/**') }}" >> "$GITHUB_OUTPUT"
       # Leave Cargo home outside the checkout. Otherwise xet-runtime's
       # git_version! tracks this repo's HEAD and invalidates the I/O crates.
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: restore
         with:
-          path: |
+          path: &cargo-paths |
             target
             ~/.cargo/git
             ~/.cargo/registry
             ~/.rustup/toolchains/nightly-*
-          key: native-v2-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'src/daft-minhash/build.rs', 'src/daft-dashboard/**') }}
+          key: ${{ steps.cache.outputs.prefix }}-${{ hashFiles('src/**/*.rs', 'src/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.cache.outputs.prefix }}-
+            ${{ steps.cache.outputs.prefix }}
       - name: Prepare the PR version and toolchain
         run: python .depot/prepare-wheel.py pr
       - name: Compile the native Linux wheel
@@ -84,6 +93,12 @@ jobs:
           source .venv/bin/activate
           uv pip install pytest-xdist
           bash .depot/test-wheel.sh uv pip
+      # Only a successful main build can advance the cache shared by PRs.
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: *cargo-paths
+          key: ${{ steps.restore.outputs.cache-primary-key }}
       # The publisher sees artifacts across workflows on the same push.
       - uses: actions/upload-artifact@v7
         if: github.event_name != 'push'

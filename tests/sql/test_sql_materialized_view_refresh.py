@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 
 import pytest
@@ -21,9 +22,42 @@ def tag(x: int) -> str:
     return f"row-{x}"
 
 
+# A view's function sets its own event and waits for the other view's, so two
+# refreshes get past it only while both are running.
+ARRIVED = {"a": threading.Event(), "b": threading.Event()}
+MEETING = {"on": False, "timeout": 20.0}
+
+
+def meet(name: str, other: str, x: int) -> int:
+    if MEETING["on"]:
+        ARRIVED[name].set()
+        if not ARRIVED[other].wait(timeout=MEETING["timeout"]):
+            raise TimeoutError(f"the refresh of {other} did not start while {name} was running")
+    return x
+
+
+@daft.func
+def meet_a(x: int) -> int:
+    return meet("a", "b", x)
+
+
+@daft.func
+def meet_b(x: int) -> int:
+    return meet("b", "a", x)
+
+
+@daft.func
+def slowly(x: int) -> int:
+    time.sleep(0.2)
+    return x
+
+
 @pytest.fixture(autouse=True)
 def reset_udf_state():
     FAIL_ON.clear()
+    MEETING.update(on=False, timeout=20.0)
+    for event in ARRIVED.values():
+        event.clear()
 
 
 @pytest.fixture(params=["memory", "lance"])
@@ -393,3 +427,94 @@ def test_cycle_from_recreated_view_is_reported_before_evaluation(sess: Session):
         assert result.status == "failed"
         assert "cycle" in result.detail
         assert definition(sess, name) == old
+
+
+# refreshing views together
+
+
+def meeting_views(sess: Session, settings: str = "") -> None:
+    sess.attach_function(meet_a)
+    sess.attach_function(meet_b)
+    sess.sql(f"CREATE MATERIALIZED VIEW a {settings} AS SELECT meet_a(id) AS id FROM src")
+    sess.sql(f"CREATE MATERIALIZED VIEW b {settings} AS SELECT meet_b(id) AS id FROM src")
+    MEETING["on"] = True
+
+
+def test_consecutive_refreshes_of_unrelated_views_run_together(sess: Session):
+    meeting_views(sess)
+    counted = sess.sql("""
+        INSERT INTO src SELECT 3 AS id, 'c' AS s;
+        REFRESH MATERIALIZED VIEW a;
+        REFRESH MATERIALIZED VIEW b;
+        SELECT count(*) AS n FROM a
+    """)
+    assert counted.to_pydict() == {"n": [3]}
+    assert ids(sess, "a") == ids(sess, "b") == [1, 2, 3]
+
+
+def test_refreshes_with_a_statement_between_them_run_one_at_a_time(sess: Session):
+    meeting_views(sess)
+    MEETING["timeout"] = 0.5
+    with pytest.raises(Exception, match="the refresh of b did not start"):
+        sess.sql("REFRESH MATERIALIZED VIEW a; SELECT 1 AS x; REFRESH MATERIALIZED VIEW b")
+
+
+@pytest.mark.parametrize("order", [("lower", "upper"), ("upper", "lower")])
+def test_consecutive_refreshes_keep_a_view_after_the_view_it_reads(sess: Session, order):
+    sess.attach_function(slowly)
+    sess.sql("CREATE MATERIALIZED VIEW lower AS SELECT slowly(id) AS id FROM src")
+    sess.sql("CREATE MATERIALIZED VIEW upper AS SELECT id FROM lower")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    sess.sql(f"REFRESH MATERIALIZED VIEW {order[0]}; REFRESH MATERIALIZED VIEW {order[1]}")
+    assert ids(sess, "upper") == [1, 2, 3]
+
+
+def test_the_same_view_twice_in_a_row_refreshes_twice(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    sess.sql("REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW v")
+    assert ids(sess) == [1, 2, 3]
+
+
+def test_a_failed_refresh_stops_the_script_after_its_group(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW bad AS SELECT id, tag(id) AS t FROM src")
+    sess.sql("CREATE MATERIALIZED VIEW good AS SELECT id FROM src")
+    sess.sql("CREATE MATERIALIZED VIEW later AS SELECT id FROM src")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    FAIL_ON.add(3)
+    with pytest.raises(Exception, match="tag failed on 3"):
+        sess.sql("""
+            REFRESH MATERIALIZED VIEW bad;
+            REFRESH MATERIALIZED VIEW good;
+            SELECT 1 AS x;
+            REFRESH MATERIALIZED VIEW later
+        """)
+    assert ids(sess, "bad") == [1, 2]
+    assert ids(sess, "good") == [1, 2, 3]
+    assert ids(sess, "later") == [1, 2]
+
+
+def test_a_view_is_not_refreshed_over_a_view_whose_refresh_failed(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW lower AS SELECT id, tag(id) AS t FROM src")
+    sess.sql("CREATE MATERIALIZED VIEW upper AS SELECT id, tag(id) AS t FROM lower")
+    before = definition(sess, "upper")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    FAIL_ON.add(3)
+    with pytest.raises(Exception, match="tag failed on 3"):
+        sess.sql("REFRESH MATERIALIZED VIEW upper; REFRESH MATERIALIZED VIEW lower")
+    assert definition(sess, "upper") == before
+
+
+def test_a_missing_view_stops_the_group_before_any_refresh(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    with pytest.raises(Exception, match="nope"):
+        sess.sql("REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW nope")
+    assert ids(sess) == [1, 2]
+
+
+def test_scheduled_pass_refreshes_unrelated_views_together(sess: Session):
+    meeting_views(sess, "WITH (auto_refresh_enabled = true)")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    assert statuses(sess.refresh_materialized_views()) == {"home.a": "refreshed", "home.b": "refreshed"}
+    assert ids(sess, "a") == ids(sess, "b") == [1, 2, 3]

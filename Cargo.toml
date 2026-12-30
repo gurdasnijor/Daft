@@ -339,6 +339,7 @@ opentelemetry_sdk = {version = "0.31", features = ["logs"]}
 parking_lot = "0.12.5"
 parquet = "59.0.0"
 path_macro = "1.0.0"
+petgraph = {version = "0.8", default-features = false, features = ["graphmap", "std"]}
 pretty_assertions = "1.4.1"
 proptest = "1.9.0"
 prost = "0.13.5"

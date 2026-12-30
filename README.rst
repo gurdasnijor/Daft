@@ -23,7 +23,9 @@ Fork builds
 
 For in-repository pull requests, `Native PR <.depot/workflows/native.yml>`_
 compiles on Linux and runs the installed-wheel tests. Push another commit to
-replace an in-flight check. The first run after a cache change can take longer.
+replace an in-flight check. Rust changes on main refresh the shared Cargo cache
+after tests pass. Each refresh can start from the last compatible build.
+A toolchain or dependency change can still require a cold build.
 
 The downloadable Linux wheel is an unoptimized development build without
 dashboard assets. These wheels all use the ``+pr`` suffix so Cargo can reuse

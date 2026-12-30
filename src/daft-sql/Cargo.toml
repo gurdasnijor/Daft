@@ -19,6 +19,7 @@ daft-recordbatch = {path = "../daft-recordbatch"}
 daft-session = {path = "../daft-session"}
 indexmap = {workspace = true}
 itertools = {workspace = true}
+petgraph = {workspace = true}
 pyo3 = {workspace = true, optional = true}
 sqlparser = {workspace = true}
 regex.workspace = true
