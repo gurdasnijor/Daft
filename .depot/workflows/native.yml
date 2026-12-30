@@ -1,0 +1,92 @@
+name: Native PR
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .depot/**
+      - .cargo/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - src/**
+      - daft/**
+      - tests/**
+      - pyproject.toml
+      - uv.lock
+  # Seed the default-branch cache when its inputs change, so the first
+  # edit on each new PR can reuse it. Ordinary main pushes only build releases.
+  push:
+    branches: [main]
+    paths:
+      - .depot/workflows/native.yml
+      - .cargo/config.toml
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - src/daft-minhash/build.rs
+      - src/daft-dashboard/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daft-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: depot-ubuntu-24.04-64
+    timeout-minutes: 6
+    env:
+      DAFT_ANALYTICS_ENABLED: "0"
+      DAFT_DASHBOARD_SKIP_BUILD: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_OPT_LEVEL: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+          python-version: "3.12"
+      # Leave Cargo home outside the checkout. Otherwise xet-runtime's
+      # git_version! tracks this repo's HEAD and invalidates the I/O crates.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target
+            ~/.cargo/git
+            ~/.cargo/registry
+            ~/.rustup/toolchains/nightly-*
+          key: native-v2-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'src/daft-minhash/build.rs', 'src/daft-dashboard/**') }}
+      - name: Prepare the PR version and toolchain
+        run: python .depot/prepare-wheel.py pr
+      - name: Compile the native Linux wheel
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          uv venv
+          uv pip install maturin==1.13.3
+          # Nightly Cargo checks source contents but still checks mtimes for
+          # these two build scripts. Their inputs are in the cache key above.
+          printf '\n[unstable]\nchecksum-freshness = true\ngit = "shallow-deps"\n' >> .cargo/config.toml
+          git ls-files -z src/daft-dashboard src/daft-minhash/build.rs | xargs -0 touch -d @1577836800
+          .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out dist --compression-level 1
+      - name: Test the installed wheel
+        env:
+          PYTEST_ADDOPTS: -n 4
+        run: |
+          source .venv/bin/activate
+          uv pip install pytest-xdist
+          bash .depot/test-wheel.sh uv pip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daft-x86_64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
