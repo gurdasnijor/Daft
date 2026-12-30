@@ -101,6 +101,14 @@ def test_stacked_views(session):
     assert s.sql("SELECT id FROM b ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
 
 
+def test_duplicate_refresh_requests_rebuild_once_if_either_is_full(session):
+    create(session)
+    CALLS.clear()
+    session.sql("REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW home.a FULL")
+    assert sorted(CALLS) == [1, 2]
+    assert session.get_table("a").version() == "2"
+
+
 def test_rebuild_starts_fresh_generation(session):
     s = session
     create(s)
