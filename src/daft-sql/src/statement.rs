@@ -43,11 +43,6 @@ pub enum Statement {
         names: Vec<Identifier>,
         if_exists: bool,
     },
-    /// ALTER MATERIALIZED VIEW <name> SET <option> = <value>, ...
-    AlterMaterializedView {
-        name: Identifier,
-        settings: MaterializedViewSettings,
-    },
 }
 
 /// SELECT ...
@@ -77,81 +72,38 @@ pub struct CreateMaterializedView {
     pub name: Identifier,
     pub if_not_exists: bool,
     pub query: MaterializedViewQuery,
-    pub settings: MaterializedViewSettings,
-}
-
-/// The settings a statement gives for a materialized view. `None` leaves a setting as it is.
-#[derive(Clone, Default, PartialEq, Eq)]
-#[cfg_attr(debug_assertions, derive(Debug))]
-pub struct MaterializedViewSettings {
-    /// Set only on CREATE. Switching generations requires an explicit rebuild.
     pub incremental_key: Option<String>,
-    /// Whether `refresh_materialized_views` refreshes the view when it is due.
-    pub auto_refresh_enabled: Option<bool>,
-    /// The shortest time between two scheduled refreshes.
-    pub auto_refresh_interval_seconds: Option<u64>,
 }
 
-impl MaterializedViewSettings {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Reads `<option> = <value>` pairs, as written after WITH or SET.
-    pub(crate) fn parse(options: &[ast::SqlOption], creating: bool) -> SQLPlannerResult<Self> {
-        let mut settings = Self::default();
-        for option in options {
-            let ast::SqlOption::KeyValue {
-                key,
-                value: ast::Expr::Value(value),
-            } = option
-            else {
-                unsupported_sql_err!(
-                    "Expected <option> = <value> for a materialized view, found {option}"
-                );
-            };
-            let name = key.value.to_ascii_lowercase();
-            let repeated = match (name.as_str(), &value.value) {
-                ("incremental_key", ast::Value::SingleQuotedString(key))
-                    if creating && !key.is_empty() =>
-                {
-                    settings.incremental_key.replace(key.clone()).is_some()
-                }
-                ("incremental_key", _) if creating => unsupported_sql_err!(
-                    "MATERIALIZED VIEW incremental_key needs a nonempty quoted column name"
-                ),
-                ("auto_refresh_enabled", ast::Value::Boolean(enabled)) => {
-                    settings.auto_refresh_enabled.replace(*enabled).is_some()
-                }
-                ("auto_refresh_enabled", _) => {
-                    invalid_operation_err!(
-                        "auto_refresh_enabled must be true or false, found {value}"
-                    )
-                }
-                ("auto_refresh_interval_seconds", ast::Value::Number(seconds, _)) => {
-                    let Ok(seconds) = seconds.parse::<u64>() else {
-                        invalid_operation_err!(
-                            "auto_refresh_interval_seconds must be a whole number of seconds, zero or more, found {seconds}"
-                        );
-                    };
-                    settings
-                        .auto_refresh_interval_seconds
-                        .replace(seconds)
-                        .is_some()
-                }
-                ("auto_refresh_interval_seconds", _) => invalid_operation_err!(
-                    "auto_refresh_interval_seconds must be a whole number of seconds, zero or more, found {value}"
-                ),
-                _ => {
-                    unsupported_sql_err!("MATERIALIZED VIEW has no option {key} in this statement")
-                }
-            };
-            if repeated {
-                invalid_operation_err!("Materialized view option {name} is given more than once");
-            }
+fn parse_incremental_key(options: &[ast::SqlOption]) -> SQLPlannerResult<Option<String>> {
+    let mut incremental_key = None;
+    for option in options {
+        let ast::SqlOption::KeyValue {
+            key,
+            value: ast::Expr::Value(value),
+        } = option
+        else {
+            unsupported_sql_err!(
+                "Expected <option> = <value> for a materialized view, found {option}"
+            );
+        };
+        if !key.value.eq_ignore_ascii_case("incremental_key") {
+            unsupported_sql_err!("MATERIALIZED VIEW has no option {key} in this statement");
         }
-        Ok(settings)
+        match &value.value {
+            ast::Value::SingleQuotedString(column) if !column.is_empty() => {
+                if incremental_key.replace(column.clone()).is_some() {
+                    invalid_operation_err!(
+                        "Materialized view option incremental_key is given more than once"
+                    );
+                }
+            }
+            _ => unsupported_sql_err!(
+                "MATERIALIZED VIEW incremental_key needs a nonempty quoted column name"
+            ),
+        }
     }
+    Ok(incremental_key)
 }
 
 /// A materialized view's query, planned for one run.
@@ -509,11 +461,9 @@ impl SQLPlanner<'_> {
         if !columns.is_empty() || !cluster_by.is_empty() {
             unsupported_sql_err!("CREATE MATERIALIZED VIEW does not support a column list");
         }
-        let settings = match options {
-            ast::CreateTableOptions::None => MaterializedViewSettings::default(),
-            ast::CreateTableOptions::With(options) => {
-                MaterializedViewSettings::parse(options, true)?
-            }
+        let incremental_key = match options {
+            ast::CreateTableOptions::None => None,
+            ast::CreateTableOptions::With(options) => parse_incremental_key(options)?,
             _ => unsupported_sql_err!(
                 "CREATE MATERIALIZED VIEW takes its options as WITH (<option> = <value>, ...)"
             ),
@@ -522,7 +472,7 @@ impl SQLPlanner<'_> {
             name: self.normalize(name)?,
             if_not_exists: *if_not_exists,
             query: self.plan_materialized_view_query(&query.to_string(), HashMap::new())?,
-            settings,
+            incremental_key,
         }))
     }
 
@@ -917,78 +867,10 @@ mod test {
     }
 
     #[test]
-    fn test_alter_materialized_view_in_a_script() -> SQLPlannerResult<()> {
-        let planned = plan_script(
-            "USE cat; alter materialized view cat.ns.v set auto_refresh_enabled = TRUE; \
-             ALTER MATERIALIZED VIEW v SET Auto_Refresh_Interval_Seconds = 300, auto_refresh_enabled = false;",
-        )?;
-        let Statement::AlterMaterializedView { name, settings } = &planned[1] else {
-            panic!("Expected AlterMaterializedView statement");
-        };
-        assert_eq!(name.to_string(), "cat.ns.v");
-        assert_eq!(
-            (
-                settings.auto_refresh_enabled,
-                settings.auto_refresh_interval_seconds
-            ),
-            (Some(true), None)
-        );
-        let Statement::AlterMaterializedView { name, settings } = &planned[2] else {
-            panic!("Expected AlterMaterializedView statement");
-        };
-        assert_eq!(name.to_string(), "v");
-        assert_eq!(
-            (
-                settings.auto_refresh_enabled,
-                settings.auto_refresh_interval_seconds
-            ),
-            (Some(false), Some(300))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_alter_materialized_view_errors() {
-        for (sql, expected) in [
-            ("ALTER MATERIALIZED VIEW v", "SQL error at Line"),
-            ("ALTER MATERIALIZED VIEW v SET", "SQL error at Line"),
-            (
-                "ALTER MATERIALIZED VIEW SET auto_refresh_enabled = true",
-                "SQL error at Line",
-            ),
-            (
-                "ALTER MATERIALIZED VIEW v SET auto_refresh_enabled = true extra",
-                "SQL error at Line",
-            ),
-            (
-                "ALTER MATERIALIZED VIEW v SET auto_refresh_enabled = 2",
-                "true or false",
-            ),
-            (
-                "ALTER MATERIALIZED VIEW v SET auto_refresh_interval_seconds = true",
-                "whole number",
-            ),
-            (
-                "ALTER MATERIALIZED VIEW v SET incremental_key = 'id'",
-                "no option incremental_key",
-            ),
-            // Other ALTER statements still reach sqlparser and stay unsupported.
-            ("ALTER TABLE t ADD COLUMN x INT", "ALTER"),
-        ] {
-            let error = plan_script(sql).err().map(|e| e.to_string());
-            assert!(
-                error.as_deref().is_some_and(|e| e.contains(expected)),
-                "{sql}: {error:?}"
-            );
-        }
-    }
-
-    #[test]
     fn test_create_materialized_view_rejects_unknown_options_before_planning() {
         for sql in [
             "CREATE MATERIALIZED VIEW v WITH (gpu_class = 'a10') AS SELECT x FROM t",
-            "CREATE MATERIALIZED VIEW v WITH (auto_refresh_enabled = 1) AS SELECT x FROM t",
-            "CREATE MATERIALIZED VIEW v OPTIONS (auto_refresh_enabled = true) AS SELECT x FROM t",
+            "CREATE MATERIALIZED VIEW v OPTIONS (incremental_key = 'x') AS SELECT x FROM t",
         ] {
             let error = plan_script(sql).err().map(|e| e.to_string());
             assert!(

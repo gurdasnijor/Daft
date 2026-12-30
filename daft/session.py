@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import platform
 import types
 import warnings
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 __all__ = [
-    "MaterializedView",
     "Session",
     "attach",
     "attach_catalog",
@@ -72,75 +70,6 @@ __all__ = [
 
 
 _current_session: ContextVar[Session | None] = ContextVar("current_session", default=None)
-
-# Table property that marks a materialized view and holds its definition.
-_MATERIALIZED_VIEW_DEFINITION = "daft.mv.definition"
-
-
-class MaterializedView:
-    """A handle on a materialized view: a catalog table that stores the result of a query.
-
-    Get one from `Session.create_materialized_view` or
-    `Session.open_materialized_view`. The handle keeps the name it was given and
-    resolves it on each use, as a SQL statement would.
-    """
-
-    def __init__(self, session: Session, name: str) -> None:
-        self._session = session
-        self._name = name
-
-    @property
-    def name(self) -> str:
-        """The view's name, as written in SQL."""
-        return self._name
-
-    @property
-    def table(self) -> Table:
-        """The table that holds the view's rows. It refuses writes."""
-        return self._session.get_table(self._name)
-
-    @property
-    def definition(self) -> dict[str, Any]:
-        """The stored definition: the query, when it last ran and what it read."""
-        return json.loads(self.table.properties()[_MATERIALIZED_VIEW_DEFINITION])
-
-    def read(self) -> DataFrame:
-        """Returns the view's rows as of its last refresh."""
-        return self.table.read()
-
-    def refresh(self, *, full: bool = False) -> None:
-        """Refresh the view in its configured mode. Use full=True to rebuild all rows."""
-        suffix = " FULL" if full else ""
-        self._session.sql(f"REFRESH MATERIALIZED VIEW {self._name}{suffix}")
-
-    def alter(
-        self,
-        *,
-        auto_refresh_enabled: bool | None = None,
-        auto_refresh_interval_seconds: int | None = None,
-    ) -> None:
-        """Changes the view's refresh settings. It does not refresh the view.
-
-        This runs `ALTER MATERIALIZED VIEW <name> SET ...`. A setting left as
-        None keeps its value.
-        """
-        settings = _settings_sql(auto_refresh_enabled, auto_refresh_interval_seconds)
-        if not settings:
-            raise ValueError("alter needs at least one setting")
-        self._session.sql(f"ALTER MATERIALIZED VIEW {self._name} SET {settings}")
-
-    def __repr__(self) -> str:
-        return f"MaterializedView('{self._name}')"
-
-
-def _settings_sql(auto_refresh_enabled: bool | None, auto_refresh_interval_seconds: int | None) -> str:
-    """Writes the given settings as SQL options, for WITH (...) and SET."""
-    settings = []
-    if auto_refresh_enabled is not None:
-        settings.append(f"auto_refresh_enabled = {'true' if auto_refresh_enabled else 'false'}")
-    if auto_refresh_interval_seconds is not None:
-        settings.append(f"auto_refresh_interval_seconds = {int(auto_refresh_interval_seconds)}")
-    return ", ".join(settings)
 
 
 @dataclass(frozen=True)
@@ -573,69 +502,6 @@ class Session:
             identifier = ns + identifier
 
         return catalog.drop_table(identifier)
-
-    ###
-    # materialized views
-    ###
-
-    def create_materialized_view(
-        self,
-        name: Identifier | str,
-        query: str,
-        *,
-        if_not_exists: bool = False,
-        incremental_key: str | None = None,
-        auto_refresh_enabled: bool | None = None,
-        auto_refresh_interval_seconds: int | None = None,
-    ) -> MaterializedView:
-        """Creates a materialized view: a catalog table that stores the result of `query`.
-
-        The query runs now. Its result changes only when the view is refreshed.
-        This runs `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (...)] AS <query>`.
-
-        Args:
-            name (Identifier | str): the view's name, as written in SQL
-            query (str): a SQL query over catalog tables
-            if_not_exists (bool): keep an existing view of this name instead of raising
-            incremental_key (str | None): unique source column for an append-only Lance view
-            auto_refresh_enabled (bool | None): let `refresh_materialized_views` refresh the view when it is due
-            auto_refresh_interval_seconds (int | None): the shortest time between two such refreshes
-
-        Returns:
-            MaterializedView: a handle on the view
-
-        Examples:
-            >>> view = sess.create_materialized_view("totals", "SELECT kind, count(*) AS n FROM events GROUP BY kind")
-            >>> view.refresh()
-        """
-        clause = "IF NOT EXISTS " if if_not_exists else ""
-        settings = _settings_sql(auto_refresh_enabled, auto_refresh_interval_seconds)
-        if incremental_key is not None:
-            key = incremental_key.replace("'", "''")
-            settings = ", ".join(filter(None, [f"incremental_key = '{key}'", settings]))
-        options = f" WITH ({settings})" if settings else ""
-        self.sql(f"CREATE MATERIALIZED VIEW {clause}{name}{options} AS {query}")
-        return self.open_materialized_view(name)
-
-    def open_materialized_view(self, name: Identifier | str) -> MaterializedView:
-        """Returns a handle on an existing materialized view.
-
-        Raises:
-            ValueError: If the name is a table that is not a materialized view.
-        """
-        view = MaterializedView(self, str(name))
-        if _MATERIALIZED_VIEW_DEFINITION not in view.table.properties():
-            raise ValueError(f"{name} is not a materialized view")
-        return view
-
-    def drop_materialized_view(self, name: Identifier | str, *, if_exists: bool = False) -> None:
-        """Drops a materialized view and its rows.
-
-        This runs `DROP MATERIALIZED VIEW [IF EXISTS] <name>`. A table that is
-        not a materialized view is never dropped.
-        """
-        clause = "IF EXISTS " if if_exists else ""
-        self.sql(f"DROP MATERIALIZED VIEW {clause}{name}")
 
     ###
     # session state

@@ -279,7 +279,6 @@ def test_script_syntax_error_runs_nothing(sess: Session):
         "CREATE MATERIALIZED VIEW v (a) AS SELECT id FROM src",
         "CREATE MATERIALIZED VIEW v AS SELECT id FROM src WITH NO DATA",
         "DROP MATERIALIZED VIEW v CASCADE",
-        "ALTER MATERIALIZED VIEW v RENAME TO w",
     ],
 )
 def test_unsupported_forms_are_rejected(sess: Session, statement: str):
@@ -324,31 +323,6 @@ def test_view_over_several_tables_reads_each_at_its_latest(sess: Session):
     with pytest.raises(Exception, match="sizes"):
         sess.sql("REFRESH MATERIALIZED VIEW v")
     assert rows(sess)["id"] == [1, 2, 3]
-
-
-def test_python_api(sess: Session):
-    view = sess.create_materialized_view("v", "SELECT id, s FROM src")
-    assert view.name == "v"
-    assert view.read().sort("id").to_pydict() == {"id": [1, 2], "s": ["a", "b"]}
-    assert view.definition["query"] == "SELECT id, s FROM src"
-
-    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
-    generation = view.definition["generation"]
-    view.refresh()
-    assert view.read().sort("id").to_pydict() == {"id": [1, 2, 3], "s": ["a", "b", "c"]}
-    assert view.definition["generation"] != generation
-
-    assert sess.open_materialized_view("home.v").definition == view.definition
-    assert sess.create_materialized_view("v", "SELECT 0 AS id", if_not_exists=True).definition == view.definition
-    with pytest.raises(ValueError, match="src is not a materialized view"):
-        sess.open_materialized_view("src")
-    with pytest.raises(Exception, match="already exists"):
-        sess.create_materialized_view("v", "SELECT 0 AS id")
-
-    sess.drop_materialized_view("v")
-    sess.drop_materialized_view("v", if_exists=True)
-    with pytest.raises(Exception, match="not found"):
-        sess.drop_materialized_view("v")
 
 
 def test_newer_definition_format_is_refused(sess: Session):

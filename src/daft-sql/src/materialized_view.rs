@@ -21,7 +21,7 @@ use crate::{
     SQLPlanner,
     error::{PlannerError, SQLPlannerResult},
     invalid_operation_err,
-    statement::{CreateMaterializedView, MaterializedViewQuery, MaterializedViewSettings},
+    statement::{CreateMaterializedView, MaterializedViewQuery},
     view_graph::{ViewGraph, without_interpreter},
 };
 
@@ -31,37 +31,31 @@ const INCREMENTAL_FORMAT: u64 = 2;
 
 /// What a materialized view stores about itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Definition {
-    pub format: u64,
+struct Definition {
+    format: u64,
     /// The query as sqlparser prints it, with names as written.
-    pub query: String,
+    query: String,
     /// The alias of the current catalog when the view was created.
-    pub catalog: Option<String>,
+    catalog: Option<String>,
     /// The current namespace when the view was created.
-    pub namespace: Vec<String>,
-    pub auto_refresh_enabled: bool,
-    pub auto_refresh_interval_seconds: Option<u64>,
+    namespace: Vec<String>,
     /// When the view last advanced, in UTC.
-    pub refreshed_at: String,
+    refreshed_at: String,
     /// Each catalog table the query read, with its version at the last refresh.
-    pub sources: BTreeMap<String, Option<String>>,
+    sources: BTreeMap<String, Option<String>>,
     /// Changes whenever the rows are replaced: on create and on every rebuild.
     /// A reader that follows the view's changes must start over when it changes.
-    pub generation: String,
+    generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incremental_key: Option<String>,
+    incremental_key: Option<String>,
     /// What identifies the one source at its recorded version, when the next
     /// refresh can ask that source for the rows added since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_snapshot: Option<String>,
+    source_snapshot: Option<String>,
 }
 
 impl Definition {
-    fn new(
-        sess: &Session,
-        query: &MaterializedViewQuery,
-        settings: &MaterializedViewSettings,
-    ) -> SQLPlannerResult<Self> {
+    fn new(sess: &Session, query: &MaterializedViewQuery) -> SQLPlannerResult<Self> {
         Ok(Self {
             format: FORMAT,
             incremental_key: None,
@@ -69,8 +63,6 @@ impl Definition {
             query: query.text.clone(),
             catalog: sess.current_catalog_alias(),
             namespace: sess.current_namespace()?.unwrap_or_default(),
-            auto_refresh_enabled: settings.auto_refresh_enabled.unwrap_or(false),
-            auto_refresh_interval_seconds: settings.auto_refresh_interval_seconds,
             refreshed_at: now(),
             sources: query.sources.clone(),
             generation: new_generation(),
@@ -91,21 +83,14 @@ impl Definition {
         serde_json::to_string(self).expect("a definition holds only strings, numbers and lists")
     }
 
-    /// Reads the definition stored with `table`, if it is a materialized view.
-    pub(crate) fn load(name: &Identifier, table: &TableRef) -> SQLPlannerResult<Option<Self>> {
-        let Some(json) = table
-            .properties()?
-            .shift_remove(MATERIALIZED_VIEW_DEFINITION)
-        else {
-            return Ok(None);
-        };
+    fn parse(name: &Identifier, json: &str) -> SQLPlannerResult<Self> {
         let invalid = |reason: String| {
             PlannerError::invalid_operation(format!(
                 "Materialized view {name} has an unreadable definition: {reason}"
             ))
         };
         let value: serde_json::Value =
-            serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
+            serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
         match value.get("format").and_then(serde_json::Value::as_u64) {
             Some(FORMAT | INCREMENTAL_FORMAT) => {}
             Some(format) => invalid_operation_err!(
@@ -120,7 +105,7 @@ impl Definition {
         {
             return Err(invalid("inconsistent incremental view definition".into()));
         }
-        Ok(Some(definition))
+        Ok(definition)
     }
 }
 
@@ -137,6 +122,8 @@ struct Found {
     table: TableRef,
     location: TableLocation,
     definition: Definition,
+    // Compare against the original JSON at commit, including fields from older writers.
+    stored: String,
 }
 
 /// Tables a refresh has already loaded, by alias-qualified name.
@@ -148,19 +135,22 @@ type Loaded = HashMap<String, TableRef>;
 /// Resolves `name` as tables are resolved, and requires a materialized view there.
 fn find(sess: &Session, name: &Identifier) -> SQLPlannerResult<Found> {
     let (table, location) = sess.locate_table(name)?;
-    let definition = match &location {
-        Some(_) => Definition::load(name, &table)?,
+    let Some(location) = location else {
         // A temporary table or session view is never a materialized view.
-        None => None,
+        invalid_operation_err!("{name} is not a materialized view");
     };
-    match (location, definition) {
-        (Some(location), Some(definition)) => Ok(Found {
-            table,
-            location,
-            definition,
-        }),
-        _ => invalid_operation_err!("{name} is not a materialized view"),
-    }
+    let Some(stored) = table
+        .properties()?
+        .shift_remove(MATERIALIZED_VIEW_DEFINITION)
+    else {
+        invalid_operation_err!("{name} is not a materialized view");
+    };
+    Ok(Found {
+        table,
+        location,
+        definition: Definition::parse(name, &stored)?,
+        stored,
+    })
 }
 
 /// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (<options>)] AS <query>
@@ -175,8 +165,8 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
         return Err(CatalogError::obj_already_exists("Table", name).into());
     }
     let mut query = statement.query;
-    let mut definition = Definition::new(sess, &query, &statement.settings)?;
-    if let Some(key) = statement.settings.incremental_key {
+    let mut definition = Definition::new(sess, &query)?;
+    if let Some(key) = statement.incremental_key {
         if !query.plan.schema().has_field(&key) {
             invalid_operation_err!(
                 "incremental_key '{key}' must be a column of the materialized view"
@@ -265,6 +255,7 @@ fn refresh_one(
         table,
         definition,
         location,
+        stored,
     } = found;
     // Planning the query alone would find and open the sources one after
     // another. A refresh that adds nothing when no source has moved compares
@@ -311,7 +302,7 @@ fn refresh_one(
             }
             _ => query.plan,
         };
-        table.publish_incremental(plan.into(), &definition.to_json(), &next.to_json(), full)?;
+        table.publish_incremental(plan.into(), &stored, &next.to_json(), full)?;
         return Ok(());
     }
     // Keep whatever else the table stores, and replace the definition with the rows.
@@ -347,44 +338,6 @@ fn plan_query(
     };
     scope.set_namespace(namespace.as_ref())?;
     SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query, held.clone())
-}
-
-/// ALTER MATERIALIZED VIEW <name> SET <option> = <value>, ...
-///
-/// Changes settings only. The rows, and everything else in the definition, stay as they are.
-pub(crate) fn alter(
-    sess: &Session,
-    name: &Identifier,
-    settings: &MaterializedViewSettings,
-) -> SQLPlannerResult<()> {
-    let Found { table, .. } = find(sess, name)?;
-    // Read the version before the properties: the write is refused if the
-    // table has moved on from it, so a refresh committed in between is kept.
-    let version = table.version()?;
-    let mut properties = table.properties()?;
-    let unreadable = || {
-        PlannerError::invalid_operation(format!(
-            "Materialized view {name} has an unreadable definition"
-        ))
-    };
-    // Edit the stored JSON itself, so fields this build does not know are kept.
-    let mut definition: serde_json::Value = properties
-        .get(MATERIALIZED_VIEW_DEFINITION)
-        .and_then(|json| serde_json::from_str(json).ok())
-        .ok_or_else(unreadable)?;
-    let fields = definition.as_object_mut().ok_or_else(unreadable)?;
-    if let Some(enabled) = settings.auto_refresh_enabled {
-        fields.insert("auto_refresh_enabled".to_string(), enabled.into());
-    }
-    if let Some(seconds) = settings.auto_refresh_interval_seconds {
-        fields.insert("auto_refresh_interval_seconds".to_string(), seconds.into());
-    }
-    properties.insert(
-        MATERIALIZED_VIEW_DEFINITION.to_string(),
-        definition.to_string(),
-    );
-    table.set_properties(properties, version)?;
-    Ok(())
 }
 
 /// Whether `plan` maps each row of one source to its own output rows, so it
