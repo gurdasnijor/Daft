@@ -42,6 +42,7 @@ The rest are cost and consistency findings with an upstream mechanism available 
 | PR 19 | [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), Depot CI wheel `0.7.26+pr` built from `732774cfc`, the merge of its head `68a7f993c` into `main` `b34461199`. `main` `8dd684b2b` is the same merge of the same two commits. |
 | `main` after the fix | `8dd684b2b`, published wheel `0.7.26+sql.1798594267.g8dd684b2b1` from the Depot package index |
 | PR 15, rebased | [gurdasnijor/Daft#15](https://github.com/gurdasnijor/Daft/pull/15) at `133d68eda`, Depot CI wheel built from `f0008da77`, its merge into `main` `8dd684b2b` |
+| PR 15, with the version check before planning | [gurdasnijor/Daft#15](https://github.com/gurdasnijor/Daft/pull/15) at `905ed30b0`, Depot CI wheel built from `c40bb9f0c`, its merge into `main` `2d446a606` (`main` `8dd684b2b` plus CI and README changes) |
 | PR 23 | [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23), Depot CI wheel built from `01c722e03`, its merge into `main` |
 | Connector | `gurdasnijor/daft-lance` `732e89b` (the pinned `eefc4ab` plus CI and README changes only). The refresh trace, the PR 23 races and every R2 run used fork `main` `0600d19`, which adds blob columns. The first line of each output names the checkout: `daft-lance` is `732e89b`, `daft-lance-main` is `0600d19`. |
 | Libraries | PyLance 15.0.0, lance-namespace 0.13.0, PyArrow 25.0.1 |
@@ -60,7 +61,7 @@ export DAFT_RUNNER=native PYTHONPATH=<daft-lance checkout>
 python docs/sql/lance-catalog-audit/probes/<probe>.py [arguments]
 ```
 
-Outputs are next to the probes, named `<probe>.<arguments>.<build>.out`. `main` is the main wheel, `pr15` the PR 15 wheel, `pr19` the PR 19 wheel, `pr15b` the rebased PR 15 wheel, `pr23` the PR 23 wheel. A probe that names no build ran PyLance alone.
+Outputs are next to the probes, named `<probe>.<arguments>.<build>.out`. `main` is the main wheel, `pr15` the PR 15 wheel, `pr19` the PR 19 wheel, `pr15b` the rebased PR 15 wheel, `pr15c` PR 15 at `905ed30b0`, `pr23` the PR 23 wheel. A probe that names no build ran PyLance alone.
 
 `*.r2.out` files ran on R2 with `main`'s published wheel unless the name says otherwise. R2 has no request counter that can be read per prefix, so every request count in those files prints 0 and only the results and wall times are measurements. The account and bucket names are replaced in them. To repeat one, set `AUDIT_S3_ENDPOINT`, `AUDIT_S3_BUCKET`, `AUDIT_S3_PREFIX`, `AUDIT_S3_REGION=auto`, `AUDIT_S3_METRICS=none`, and `AUDIT_S3_KEY_VAR` and `AUDIT_S3_SECRET_VAR` to the names of the environment variables that hold the credentials.
 
@@ -246,14 +247,15 @@ So the mechanism exists upstream and is accepted between refreshes today. On `ma
 | Local, PR 23 | view | 36 | 0 | 0 | 0 | 0 |
 | Local, PR 23 | stacked | 12 | 0 | 0 | 0 | 0 |
 | R2, `main` | view | 22 | 0 | 0 | 0 | 0 |
+| R2, `main` | stacked | 12 | 0 | **1** | 0 | 0 |
 
-Outputs: local [`probe_compaction_race.view.main.out`](lance-catalog-audit/probes/probe_compaction_race.view.main.out), [`.view36.main.out`](lance-catalog-audit/probes/probe_compaction_race.view36.main.out), [`.stacked.main.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.main.out), [`.view.pr23.out`](lance-catalog-audit/probes/probe_compaction_race.view.pr23.out), [`.stacked.pr23.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.pr23.out); R2 [`.view.r2.out`](lance-catalog-audit/probes/probe_compaction_race.view.r2.out), [`.view-short-delays.r2.out`](lance-catalog-audit/probes/probe_compaction_race.view-short-delays.r2.out).
+Outputs: local [`probe_compaction_race.view.main.out`](lance-catalog-audit/probes/probe_compaction_race.view.main.out), [`.view36.main.out`](lance-catalog-audit/probes/probe_compaction_race.view36.main.out), [`.stacked.main.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.main.out), [`.view.pr23.out`](lance-catalog-audit/probes/probe_compaction_race.view.pr23.out), [`.stacked.pr23.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.pr23.out); R2 [`.view.r2.out`](lance-catalog-audit/probes/probe_compaction_race.view.r2.out), [`.view-short-delays.r2.out`](lance-catalog-audit/probes/probe_compaction_race.view-short-delays.r2.out), [`.stacked.r2.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.r2.out).
 
 On the local server a refresh takes 0.3 s and the compaction starts 0 to 0.3 s after it. On R2 a refresh took 9.3 to 12.7 s and a compaction 3 s. In 12 R2 trials the compaction started 0 to 10 s after the refresh, so that it finished before the refresh's commit, around it, and after it. In the other 10 it started within 0.3 s and always finished first; that run was stopped by me after trial 10, when I edited the probe while it was running.
 
 Nobody loses in the usual case. Lance rebases the refresh's insert over the compaction and the compaction's rewrite over the insert, so both commit, in either order, and no row was lost or duplicated in any trial on either store.
 
-The two failures on `main` are refreshes of `v` that ended with "View changed outside incremental refresh, cannot determine progress" (trial 9 of [`probe_compaction_race.view.main.out`](lance-catalog-audit/probes/probe_compaction_race.view.main.out) and one trial of the 36). A compaction commits twice, first a reservation of fragment IDs and then the rewrite, and that refresh opened the view between the two. The catalog accepted a reservation as harmless only when the rewrite was already the next version, so it took the reservation for a write from outside. The error is wrong, nothing was written, and the refresh after it succeeded both times. The same window exists for a view stacked on the compacted table, with "Source is no longer append-only". Draft [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23) accepts a reservation that leaves the fragments and the schema as they were. Its test opens the table at the reservation and fails on `main`'s wheel; on PR 23's wheel the test passes and 36 trials of the race show no failure. In the two 12-trial `main` outputs the compaction worker's times are counted from its own start, not from the refresh's; the probe was corrected afterwards.
+The two failures on `main` are refreshes of `v` that ended with "View changed outside incremental refresh, cannot determine progress" (trial 9 of [`probe_compaction_race.view.main.out`](lance-catalog-audit/probes/probe_compaction_race.view.main.out) and one trial of the 36). A compaction commits twice, first a reservation of fragment IDs and then the rewrite, and that refresh opened the view between the two. The catalog accepted a reservation as harmless only when the rewrite was already the next version, so it took the reservation for a write from outside. The error is wrong, nothing was written, and the refresh after it succeeded both times. The same window exists for a view stacked on the compacted table, and there the error is worse. On R2, in trial 1 of the stacked run, the compaction of `v` started with the refresh of `w` and that refresh failed with "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL". Nothing had been deleted or overwritten, no row was lost, and a plain refresh afterwards worked; a user who follows the message pays for a full rebuild. The local server never showed this in 24 stacked trials: a compaction takes milliseconds there and about 3 s on R2. Draft [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23) accepts a reservation that leaves the fragments and the schema as they were. Its test opens the table at the reservation and fails on `main`'s wheel; on PR 23's wheel the test passes and 36 trials of the race show no failure. In the two 12-trial `main` outputs the compaction worker's times are counted from its own start, not from the refresh's; the probe was corrected afterwards.
 
 **The first refresh after a compaction is not idle.** A compaction moves a table's version by two and adds no rows. A view above it sees a new source version, reads the source's history and its changes, finds no rows, and commits an empty refresh to record the new version. If the view itself was compacted it also reads back over its own compaction commits to find its last refresh, twice. That is 115 requests against 53 for an idle refresh, and 11.7 s against 5.4 s on R2; the second refresh after is back to 53 (finding 11 has the trace). The empty commit moves the view's version, so a view stacked on it does the same once.
 
@@ -273,7 +275,7 @@ The two failures on `main` are refreshes of `v` that ended with "View changed ou
 
 A plain append is 6 requests and 33 to 38 KiB in every row of that table. Without an index the merge reads the whole key column, about 2.4 KiB per thousand keys here, and makes one to three requests per fragment. Compaction removes the second and not the first. Lance's scalar index on the key removes both for the rows it covers. Rows added after the index was built are not covered until the index is updated, which was not measured. The constant-key commit in the [design note](lance-catalog-audit/design-note-no-incremental-key.md) reads nothing from the view.
 
-**Bypasses.** Views of a handful of rows, where a compaction takes less time than a refresh. Two processes. On R2 no trial is known to have landed a refresh's open between the compaction's two commits, and the stacked mode has not finished there.
+**Bypasses.** Views of a handful of rows, where a compaction takes less time than a refresh. Two processes. On R2 one stacked trial landed a refresh's open between the compaction's two commits; no view trial is known to have.
 
 ### 6. Every table method opens the table again, so one statement can see two versions
 
@@ -369,18 +371,20 @@ Two consequences by reading, neither run here:
 
 **Measurement.** `src`, an incremental view `clips` on it and an incremental view `tags` on `clips`, in a child namespace, a handful of rows. Each statement runs in one session with every Lance dataset open, version checkout, transaction read, namespace call, staged merge and commit traced: the catalog line that made it, the requests the server received while it ran, and its wall time ([`probe_refresh_trace.py`](lance-catalog-audit/probes/probe_refresh_trace.py)). Requests are from the local server, wall times from R2. Local: [`probe_refresh_trace.main.out`](lance-catalog-audit/probes/probe_refresh_trace.main.out), [`.pr15b.out`](lance-catalog-audit/probes/probe_refresh_trace.pr15b.out). R2: [`probe_refresh_trace.main.r2.out`](lance-catalog-audit/probes/probe_refresh_trace.main.r2.out), [`.pr15b.r2.out`](lance-catalog-audit/probes/probe_refresh_trace.pr15b.r2.out).
 
-| Statement | Requests, main | Requests, PR 15 | R2 wall, main | R2 wall, PR 15 |
-| --- | ---: | ---: | ---: | ---: |
-| `REFRESH` one view, nothing new | 53 | 48 | **5.4 s** | 5.0 s |
-| `REFRESH` one view, one new row | 83 | 75 | **8.7 s** | 8.2 s |
-| `REFRESH` one view, nothing new, first after compacting it and its source | 115 | 104 | **11.7 s** | 10.3 s |
-| Same, second after | 53 | 48 | 5.2 s | 4.6 s |
-| `ALTER MATERIALIZED VIEW ... SET` on two views | 62 | 34 | 6.7 s | 4.1 s |
-| Scheduled pass, due views only (the default), two views, nothing new | 114 | 34 | **10.8 s** | 3.6 s |
-| Scheduled pass, default, one new row through both views | 173 | 140 | **18.6 s** | 16.3 s |
-| Pass with `due_only=False`, two views, nothing new | 114 | 88 | 11.1 s | 9.0 s |
-| Pass with `due_only=False` after an `ALTER` of the lower view | 151 | 122 | 14.9 s | 12.4 s |
-| `compact_files` on a table of 4 fragments | 21 | 21 | 2.4 s | 2.4 s |
+| Statement | Requests, main | Requests, PR 15 at `133d68eda` | Requests, PR 15 at `905ed30b0` | R2 wall, main | R2 wall, PR 15 at `133d68eda` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `REFRESH` one view, nothing new | 53 | 48 | 21 | **5.4 s** | 5.0 s |
+| `REFRESH` one view, one new row | 83 | 75 | 75 | **8.7 s** | 8.2 s |
+| `REFRESH` one view, nothing new, first after compacting it and its source | 115 | 104 | 104 | **11.7 s** | 10.3 s |
+| Same, second after | 53 | 48 | 21 | 5.2 s | 4.6 s |
+| `ALTER MATERIALIZED VIEW ... SET` on two views | 62 | 34 | 34 | 6.7 s | 4.1 s |
+| Scheduled pass, due views only (the default), two views, nothing new | 114 | 34 | 34 | **10.8 s** | 3.6 s |
+| Scheduled pass, default, one new row through both views | 173 | 140 | 140 | **18.6 s** | 16.3 s |
+| Pass with `due_only=False`, two views, nothing new | 114 | 88 | 34 | 11.1 s | 9.0 s |
+| Pass with `due_only=False` after an `ALTER` of the lower view | 151 | 122 | 95 | 14.9 s | 12.4 s |
+| `compact_files` on a table of 4 fragments | 21 | 21 | 21 | 2.4 s | 2.4 s |
+
+PR 15 was changed after those two columns were measured. At `905ed30b0` a direct `REFRESH` of an incremental view compares the source's version with the recorded one before it plans anything, as the default scheduled pass already did. The third column is that build (Depot CI wheel built from `c40bb9f0c`, the merge of `905ed30b0` into `main` `2d446a606`), on the local server: [`probe_refresh_trace.pr15c.out`](lance-catalog-audit/probes/probe_refresh_trace.pr15c.out). An idle `REFRESH` is 21 requests there: two `table_exists` on the view, one on the source, one describe, one open and one transaction read on each. A refresh that has rows to move, and the first one after a compaction, cost what they did before. The view's rows were right at the end of the run.
 
 Every request of every statement is inside a traced call: on R2, 5.40 of the 5.42 s of the idle `REFRESH` is spent in the calls below and 0.02 s outside them. The requests are made one after another.
 

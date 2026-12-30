@@ -125,6 +125,24 @@ Under the rule that nothing is built on an interface upstream does not define, t
 
 I recommend A. The Lance feature is the documented one LanceDB's own views rely on; what is undocumented is six lines of Python construction, and the test covers them.
 
+## Agreed and open after review (2026-12-30)
+
+The SQL views agent, who owns the SQL surface, agreed to no key option and no mode option. The mode is decided at creation and stored in the definition, and `table.properties()` will say why a view was created full. A, B or C above, the loss of the held-key drop and the claim are with the captain. No mechanism is built until A, B or C is answered.
+
+Kept as it is: an incremental view whose source had a delete or an overwrite fails and names the full refresh; it does not rebuild by itself. A rebuild runs every function again. Snowflake's `REFRESH_MODE = INCREMENTAL` and Databricks' `INCREMENTAL STRICT` are the same choice. The error has to fire only on a real delete or overwrite, which is what [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23) is for.
+
+Two facts from the SQL views agent, measured by them on local disk with the wheel of [gurdasnijor/Daft#24](https://github.com/gurdasnijor/Daft/pull/24); their probe and output are in their worktree and not in this PR, and I have not repeated either:
+
+- A source written with LanceDB's `merge_insert("id").when_not_matched_insert_all()` is accepted by an incremental view. A repeated id is not inserted into the source, and the next refresh evaluates only the new row. So a source that must not hold a request twice can refuse it at the write, with a key on the source, and the view needs none.
+- An incremental view with a generator function already holds several rows per source id within one refresh.
+
+Raised by the Recast agent and not designed here:
+
+- A view straight over the source table has no way to recompute chosen rows short of a full rebuild. A failed call saved as NULL stays, and `DELETE FROM` a view is unsupported.
+- Creating a view over many existing source rows runs every call in one commit, so one failure loses all of them.
+
+Both ask for a refresh that commits in bounded steps. With stable row IDs, progress could be a source version and a last row ID, with at most N source rows per commit. The constant-key commit does not depend on how many source rows one commit covers, so this would change what progress records and not the commit. Nothing about it is measured.
+
 ## Not measured
 
 - Any of this through Daft, under two processes, or with rows written by the connector. The probe stages fragments with `lance.fragment.write_fragments`.

@@ -51,9 +51,9 @@ Part 3. A claim before the work
 Part 4. S3 requests per commit (0 on a store without a counter), and wall time
   view of 1 fragment(s): claim (empty constant-key commit)                      0 requests    0.88 s  committed as v2
   view of 1 fragment(s): write 1 row and commit with the constant key           0 requests    1.88 s  committed as v3
-  view of 1 fragment(s): plain append of 1 row                                  0 requests    1.22 s  
+  view of 1 fragment(s): plain append of 1 row                                  0 requests    1.22 s
   view of 1 fragment(s): today's keyed merge_insert of 1 row, with its open     0 requests    1.22 s  committed as v2
   view of 40 fragment(s): claim (empty constant-key commit)                     0 requests    0.89 s  committed as v41
   view of 40 fragment(s): write 1 row and commit with the constant key          0 requests    1.35 s  committed as v42
-  view of 40 fragment(s): plain append of 1 row                                 0 requests    0.94 s  
+  view of 40 fragment(s): plain append of 1 row                                 0 requests    0.94 s
   view of 40 fragment(s): today's keyed merge_insert of 1 row, with its open    0 requests    1.31 s  committed as v41
