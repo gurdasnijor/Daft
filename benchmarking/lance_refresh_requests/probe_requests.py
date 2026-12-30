@@ -7,7 +7,12 @@ Needs a local SeaweedFS started with its S3 port on 17644, its metrics port on
 17645, a bucket named daft-mine and the public fixture keys minioadmin. The
 wall times are local. They say nothing about a remote object store; the
 request counts are the result.
+
+Usage: probe_requests.py [rounds]. After the steps it appends one row and
+refreshes `rounds` more times (default 15), and prints what a pass with nothing
+to do costs after each.
 """
+
 from __future__ import annotations
 
 import collections
@@ -28,6 +33,7 @@ from daft.io import IOConfig, S3Config
 ENDPOINT = "http://127.0.0.1:17644"
 METRICS = "http://127.0.0.1:17645/metrics"
 BUCKET = "daft-mine"
+ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 15
 
 daft.set_planning_config(
     default_io_config=IOConfig(
@@ -168,3 +174,15 @@ with daft.Session() as s:
     step("single REFRESH v, nothing changed", lambda: s.sql("REFRESH MATERIALIZED VIEW v"))
     step("list tables only", lambda: s.sql("SHOW TABLES").to_pydict())
     step("one bare open of v", lambda: catalog.get_table("v").version())
+
+    # Does a pass with nothing to do cost more as the views age?
+    idle = []
+    for i in range(4, 4 + ROUNDS):
+        s.sql(f"INSERT INTO src SELECT {i} AS id")
+        s.refresh_materialized_views()
+        time.sleep(0.3)
+        before = s3_requests()
+        s.refresh_materialized_views()
+        time.sleep(0.3)
+        idle.append(sum((s3_requests() - before).values()))
+    print(f"\nrequests for a pass with nothing changed, after each of {ROUNDS} more one-row refreshes:\n   {idle}")

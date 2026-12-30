@@ -319,7 +319,8 @@ A view is due when all of these hold:
 - a source's version differs from the recorded one, or a source has no version.
 
 A view over a memory table refreshes every interval. A Lance source at the
-same version can be skipped. Incremental views also check source identity.
+same version can be skipped. An incremental view also compares the source
+transaction it recorded, with one read of the source's history.
 
 Call this from your scheduler to refresh the views that are due.
 
@@ -424,8 +425,12 @@ store. The script and its output are in
 
 | Pass | Each method opened the table | One open per table |
 | --- | ---: | ---: |
-| Nothing changed | 100 | 49 |
-| One new source row | 240 | 211 |
+| Nothing changed | 100 | 37 |
+| Nothing changed, 15 one-row refreshes later | 148 | 37 |
+| One new source row | 238 | 210 |
+
+A pass that does refresh a view still costs more after each refresh. That is
+not addressed here.
 
 ## Verification
 
