@@ -1,0 +1,17 @@
+pylance 15.0.0
+
+enable_stable_row_ids=False  has_stable_row_ids=False
+   _rowid before compaction: {1: 0, 2: 1, 3: 4294967296, 4: 8589934592}
+   _rowid after compaction:  {1: 12884901888, 2: 12884901889, 3: 12884901890, 4: 12884901891}
+   same after compaction: False
+   daft read_lance(default_scan_options={'with_row_id': True}) columns: ['id', '_rowid']
+   delta(1, 3] FAILS: ValueError: Invalid user input: row changes require stable row ids, version 1 does not use them, /home/runner/work/lance/lance/rust/lance/src/dataset/delta.rs:568:28
+   transaction 2: Append fragment ids added: [0]
+
+enable_stable_row_ids=True  has_stable_row_ids=True
+   _rowid before compaction: {1: 0, 2: 1, 3: 2, 4: 3}
+   _rowid after compaction:  {1: 0, 2: 1, 3: 2, 4: 3}
+   same after compaction: True
+   daft read_lance(default_scan_options={'with_row_id': True}) columns: ['id', '_rowid']
+   delta(1, 3] inserted ids: [3, 4]
+   transaction 2: Append fragment ids added: [0]

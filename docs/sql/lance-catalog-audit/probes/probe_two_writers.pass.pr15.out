@@ -1,0 +1,22 @@
+daft 0.7.26+sql.1798589747.gcc74d6a6d2 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-pr15/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+root: s3://audit/twowriters-6b44812b337e
+view: incremental   each writer runs: scheduled pass
+
+trial 1: view has 5 rows, expected 2; copies of duplicated ids {1: 4}; missing ids []  -> WRONG
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.35}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.32}
+trial 2: view has 9 rows, expected 3; copies of duplicated ids {1: 4, 2: 4}; missing ids []  -> WRONG
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.3}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.32}
+trial 3: view has 13 rows, expected 4; copies of duplicated ids {1: 4, 2: 4, 3: 4}; missing ids []  -> WRONG
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.33}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.37}
+trial 4: view has 17 rows, expected 5; copies of duplicated ids {1: 4, 2: 4, 3: 4, 4: 4}; missing ids []  -> WRONG
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.34}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.37}
+trial 5: view has 21 rows, expected 6; copies of duplicated ids {1: 4, 2: 4, 3: 4, 4: 4, 5: 4}; missing ids []  -> WRONG
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.43}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.4}
+
+5 of 5 trials left the view with duplicated or missing rows.
+final view version: 11  rows: 21

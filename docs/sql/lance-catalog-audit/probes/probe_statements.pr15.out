@@ -1,0 +1,207 @@
+daft 0.7.26+sql.1798589747.gcc74d6a6d2 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-pr15/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+root: s3://audit/statements-74e8a224b377
+
+ok   CREATE TABLE src AS SELECT (2 rows): 0.13s local wall  result=
+   S3 requests received: 30  {'GET': 16, 'LIST': 7, 'PUT': 7}
+   namespace calls: 3  {'declare_table': 1, 'describe_table': 1, 'table_exists': 1}
+   dataset opens: 0  {}
+
+ok   SELECT * FROM src: 0.05s local wall  result=[1, 2]
+   S3 requests received: 24  {'GET': 22, 'LIST': 2}
+   namespace calls: 6  {'describe_table': 4, 'table_exists': 2}
+   dataset opens: 3  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 2, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+
+ok   SELECT count(*) FROM src: 0.11s local wall  result=[2]
+   S3 requests received: 20  {'GET': 19, 'LIST': 1}
+   namespace calls: 6  {'describe_table': 4, 'table_exists': 2}
+   dataset opens: 3  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 2, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+
+ok   DESCRIBE src: 0.06s local wall  result={'column_name': ['id'], 'type': ['Int64']}
+   S3 requests received: 10  {'GET': 9, 'LIST': 1}
+   namespace calls: 4  {'describe_table': 2, 'table_exists': 2}
+   dataset opens: 1  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+
+ok   SHOW TABLES: 0.03s local wall  result=['src']
+   S3 requests received: 3  {'GET': 3}
+   namespace calls: 1  {'list_tables': 1}
+   dataset opens: 0  {}
+
+ok   INSERT INTO src (1 row): 0.13s local wall  result=
+   S3 requests received: 25  {'GET': 15, 'LIST': 7, 'PUT': 3}
+   namespace calls: 5  {'describe_table': 3, 'table_exists': 2}
+   dataset opens: 2  {'__lance.py:schema:226': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset:358': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:schema:226  None -> 1
+      daft_lance/lance_data_sink.py:_absorb_existing_dataset:358  None -> 1
+
+ok   CREATE MATERIALIZED VIEW v (incremental): 0.31s local wall  result=
+   S3 requests received: 82  {'GET': 59, 'LIST': 11, 'PUT': 12}
+   namespace calls: 15  {'declare_table': 1, 'describe_table': 10, 'table_exists': 4}
+   dataset opens: 7  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 3, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 2, '__lance.py:version:389': 1, '__lance.py:_incremental_scan:287': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:version:389  None -> 2
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 2
+      __lance.py:_incremental_scan:287  None -> 2
+      daft_lance/utils.py:construct_lance_dataset_handle:213  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+
+ok   CREATE MATERIALIZED VIEW agg (full, reads v): 0.16s local wall  result=
+   S3 requests received: 67  {'GET': 53, 'LIST': 8, 'PUT': 6}
+   namespace calls: 11  {'declare_table': 1, 'describe_table': 7, 'table_exists': 3}
+   dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 3, '__lance.py:version:389': 1, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:version:389  None -> 1
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+
+ok   CREATE MATERIALIZED VIEW m (full, manual): 0.36s local wall  result=
+   S3 requests received: 71  {'GET': 53, 'LIST': 10, 'PUT': 8}
+   namespace calls: 11  {'declare_table': 1, 'describe_table': 7, 'table_exists': 3}
+   dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 3, '__lance.py:version:389': 1, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:version:389  None -> 2
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+
+ok   SELECT * FROM v: 0.09s local wall  result=[1, 2, 3]
+   S3 requests received: 35  {'GET': 33, 'LIST': 2}
+   namespace calls: 7  {'describe_table': 5, 'table_exists': 2}
+   dataset opens: 4  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 3, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  1 -> 1
+
+ok   scheduled pass, nothing changed: 0.14s local wall  result=[('m', 'skipped'), ('v', 'skipped'), ('agg', 'skipped')]
+   S3 requests received: 37  {'GET': 33, 'LIST': 4}
+   namespace calls: 9  {'describe_table': 4, 'list_tables': 1, 'table_exists': 4}
+   dataset opens: 4  {'__lance.py:properties:230': 4}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 1
+      __lance.py:properties:230  None -> 1
+      __lance.py:properties:230  None -> 2
+      __lance.py:properties:230  None -> 1
+
+ok   scheduled pass, nothing changed (repeat): 0.09s local wall  result=[('m', 'skipped'), ('v', 'skipped'), ('agg', 'skipped')]
+   S3 requests received: 37  {'GET': 33, 'LIST': 4}
+   namespace calls: 9  {'describe_table': 4, 'list_tables': 1, 'table_exists': 4}
+   dataset opens: 4  {'__lance.py:properties:230': 4}
+
+ok   INSERT INTO src (1 row): 0.13s local wall  result=
+   S3 requests received: 30  {'GET': 20, 'LIST': 7, 'PUT': 3}
+   namespace calls: 5  {'describe_table': 3, 'table_exists': 2}
+   dataset opens: 2  {'__lance.py:schema:226': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset:358': 1}
+
+ok   scheduled pass, one new source row: 0.56s local wall  result=[('m', 'skipped'), ('v', 'refreshed'), ('agg', 'refreshed')]
+   S3 requests received: 229  {'GET': 180, 'LIST': 35, 'PUT': 14}
+   namespace calls: 34  {'describe_table': 25, 'list_tables': 1, 'table_exists': 8}
+   dataset opens: 20  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 8, '__lance.py:properties:230': 4, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 3, '__lance.py:version:389': 2, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset:358': 2, 'daft_lance/lance_data_sink.py:_finalize_checkpointed:774': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 1
+      __lance.py:properties:230  None -> 1
+      __lance.py:properties:230  None -> 3
+      __lance.py:properties:230  None -> 1
+      __lance.py:version:389  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  3 -> 3
+      daft_lance/lance_data_sink.py:_absorb_existing_dataset:358  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/lance_data_sink.py:_finalize_checkpointed:774  None -> 1
+      __lance.py:version:389  None -> 2
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 2
+      daft_lance/lance_data_sink.py:_absorb_existing_dataset:358  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  2 -> 2
+
+ok   REFRESH MATERIALIZED VIEW v, nothing changed: 0.19s local wall  result=
+   S3 requests received: 55  {'GET': 48, 'LIST': 7}
+   namespace calls: 12  {'describe_table': 7, 'table_exists': 5}
+   dataset opens: 5  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 2, '__lance.py:properties:230': 1, '__lance.py:version:389': 1, '__lance.py:_incremental_scan:287': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 2
+      __lance.py:version:389  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 3
+      __lance.py:_incremental_scan:287  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  3 -> 3
+
+ok   REFRESH MATERIALIZED VIEW m (full rebuild): 0.25s local wall  result=
+   S3 requests received: 82  {'GET': 64, 'LIST': 12, 'PUT': 6}
+   namespace calls: 14  {'describe_table': 10, 'table_exists': 4}
+   dataset opens: 8  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 4, '__lance.py:properties:230': 1, '__lance.py:version:389': 1, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset:358': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 1
+      __lance.py:version:389  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 3
+      daft_lance/lance_data_sink.py:_absorb_existing_dataset:358  None -> 1
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+
+ok   REFRESH MATERIALIZED VIEW v FULL: 0.38s local wall  result=
+   S3 requests received: 113  {'GET': 87, 'LIST': 15, 'PUT': 11}
+   namespace calls: 18  {'describe_table': 13, 'table_exists': 5}
+   dataset opens: 10  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 4, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 2, '__lance.py:properties:230': 1, '__lance.py:version:389': 1, '__lance.py:_incremental_scan:287': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset:358': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 2
+      __lance.py:version:389  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 3
+      __lance.py:_incremental_scan:287  None -> 3
+      daft_lance/utils.py:construct_lance_dataset_handle:213  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/namespace.py:open_dataset_from_open_kwargs:388  3 -> 3
+      daft_lance/lance_data_sink.py:_absorb_existing_dataset:358  None -> 2
+
+ok   ALTER MATERIALIZED VIEW m SET auto_refresh_enabled: 0.10s local wall  result=
+   S3 requests received: 15  {'GET': 10, 'LIST': 3, 'PUT': 2}
+   namespace calls: 3  {'describe_table': 1, 'table_exists': 2}
+   dataset opens: 1  {'__lance.py:properties:230': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 2
+
+ok   DROP MATERIALIZED VIEW m: 0.10s local wall  result=
+   S3 requests received: 35  {'DELETE': 1, 'GET': 28, 'LIST': 4, 'PUT': 2}
+   namespace calls: 6  {'describe_table': 1, 'drop_table': 1, 'table_exists': 4}
+   dataset opens: 1  {'__lance.py:properties:230': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:properties:230  None -> 3
+
+ok   catalog.get_table('v').version() (one bare open): 0.02s local wall  result=3
+   S3 requests received: 8  {'GET': 7, 'LIST': 1}
+   namespace calls: 2  {'describe_table': 1, 'table_exists': 1}
+   dataset opens: 1  {'__lance.py:version:389': 1}
+   opens in order (caller, version asked -> obtained):
+      __lance.py:version:389  None -> 3
+
+ok   final rows of v: 0.16s local wall  result=[1, 2, 3, 4]
+   S3 requests received: 41  {'GET': 39, 'LIST': 2}
+   namespace calls: 8  {'describe_table': 6, 'table_exists': 2}
+   dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 4, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+real	0m17.833s
+user	0m5.060s
+sys	0m1.111s

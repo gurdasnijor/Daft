@@ -1,0 +1,25 @@
+daft 0.7.26+sql.1798594267.g8dd684b2b1 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-main/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-main/daft_lance
+root: s3://audit/latency-2724c0214167
+
+operation                                                  requests  first_s median_s    max_s
+namespace table_exists                                          2.0    0.004    0.003    0.003
+namespace describe_table                                        2.0    0.005    0.004    0.005
+open by URI                                                     2.0    0.013    0.010    0.014
+open by URI, one shared lance.Session                           1.1    0.018    0.009    0.010
+open by URI at a version                                        2.0    0.013    0.010    0.015
+open through the namespace (as LanceTable._dataset)             4.0    0.013    0.019    0.031
+open through the namespace, one shared lance.Session            3.0    0.012    0.012    0.022
+held handle: checkout_latest                                    1.1    0.002    0.001    0.001
+held handle: read_transaction(latest)                           1.0    0.001    0.001    0.002
+held handle: read_transaction(latest - 1)                       2.0    0.002    0.002    0.002
+held handle: checkout_version(latest - 1)                       1.0    0.001    0.001    0.001
+held handle: count_rows                                         0.0    0.000    0.000    0.000
+
+namespace lookups as the namespace gains tables (requests per call):
+tables in the namespace    table_exists describe_table  median_s
+2                                   3.0            3.0     0.004
+3                                   3.0            3.0     0.025
+4                                   3.0            3.0     0.003
+6                                   3.0            3.0     0.008
+8                                   3.0            3.0     0.004
+12                                  3.0            3.0     0.004

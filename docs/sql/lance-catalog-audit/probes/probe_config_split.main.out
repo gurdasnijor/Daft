@@ -1,0 +1,3 @@
+daft 0.7.26+sql.1798587811.gb6c62c75b3 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+storage options the Lance path receives: {'access_key_id': '<set>', 'allow_http': 'true', 'allow_invalid_certificates': 'true', 'connect_timeout': '1234ms', 'endpoint_url': 'http://127.0.0.1:17744', 'region': 'us-east-1', 'secret_access_key': '<set>', 'session_token': '<set>'}
+S3Config fields with no Lance storage option: ['read_timeout_ms', 'num_tries', 'retry_initial_backoff_ms', 'retry_mode', 'max_connections', 'profile_name', 'requester_pays', 'check_hostname_ssl', 'credentials_provider', 'expiry', 'buffer_time']
