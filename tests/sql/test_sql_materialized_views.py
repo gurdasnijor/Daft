@@ -307,6 +307,32 @@ def test_view_over_a_view(sess: Session):
     assert rows(sess) == {"id": [3]}
 
 
+def test_view_over_several_tables_reads_each_at_its_latest(sess: Session):
+    sess.sql("CREATE TABLE names AS SELECT 1 AS id, 'one' AS name UNION ALL SELECT 2 AS id, 'two' AS name")
+    sess.sql("CREATE TABLE sizes AS SELECT 1 AS id, 10 AS size UNION ALL SELECT 2 AS id, 20 AS size")
+    sess.sql(
+        """
+        CREATE MATERIALIZED VIEW v AS
+        SELECT a.id, a.s, n.name, z.size FROM src a JOIN names n ON a.id = n.id JOIN sizes z ON a.id = z.id
+        """
+    )
+    assert sorted(definition(sess)["sources"]) == ["home.names", "home.sizes", "home.src"]
+    assert rows(sess) == {"id": [1, 2], "s": ["a", "b"], "name": ["one", "two"], "size": [10, 20]}
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    sess.sql("INSERT INTO names SELECT 3 AS id, 'three' AS name")
+    sess.sql("INSERT INTO sizes SELECT 3 AS id, 30 AS size")
+    sess.sql("REFRESH MATERIALIZED VIEW v")
+    assert rows(sess) == {"id": [1, 2, 3], "s": ["a", "b", "c"], "name": ["one", "two", "three"], "size": [10, 20, 30]}
+    if is_lance(sess):
+        recorded = definition(sess)["sources"]
+        assert {name: sess.get_table(name.removeprefix("home.")).version() for name in recorded} == recorded
+    # A source that is gone is reported by name, as before.
+    sess.get_catalog("home").drop_table("sizes")
+    with pytest.raises(Exception, match="sizes"):
+        sess.sql("REFRESH MATERIALIZED VIEW v")
+    assert rows(sess)["id"] == [1, 2, 3]
+
+
 def test_python_api(sess: Session):
     view = sess.create_materialized_view("v", "SELECT id, s FROM src")
     assert view.name == "v"
