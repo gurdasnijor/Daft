@@ -1,0 +1,11 @@
+daft 0.7.26+sql.1798594267.g8dd684b2b1 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-main/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-main/daft_lance
+root: s3://<bucket>/daft-audit-c15b45f6b4/fresh-74dc48ae7f43
+view v holds 1 rows before the first measurement
+
+pass in a new process     process_wall_s  import_s  attach_s  pass_s  result
+nothing new                         7.41      0.77      0.28    6.21  [['v', 'skipped', 'no source has changed since the last refresh']]
+one new source row                 11.46      0.82      0.22   10.28  [['v', 'refreshed', '']]
+nothing new                         7.68      0.79      0.27    6.47  [['v', 'skipped', 'no source has changed since the last refresh']]
+one new source row                 12.46      0.79      0.28   11.16  [['v', 'refreshed', '']]
+nothing new                         9.26      0.81      0.33    7.96  [['v', 'skipped', 'no source has changed since the last refresh']]
+one new source row                 12.49      0.80      0.31   11.19  [['v', 'refreshed', '']]

@@ -1,0 +1,41 @@
+daft 0.7.26+sql.1798587811.gb6c62c75b3 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+root: s3://audit/twowriters-fb0e21c587df
+view: incremental   each writer runs: REFRESH MATERIALIZED VIEW v
+
+trial 1: view has 5 rows, expected 2; copies of duplicated ids {1: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.48}
+    writer: {"out": "ok", "wall": 0.46}
+trial 2: view has 9 rows, expected 3; copies of duplicated ids {1: 4, 2: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.34}
+    writer: {"out": "ok", "wall": 0.34}
+trial 3: view has 12 rows, expected 4; copies of duplicated ids {1: 4, 2: 4, 3: 3}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.5}
+    writer: {"out": "ok", "wall": 0.52}
+trial 4: view has 16 rows, expected 5; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.49}
+    writer: {"out": "ok", "wall": 0.5}
+trial 5: view has 20 rows, expected 6; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4, 5: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.47}
+    writer: {"out": "ok", "wall": 0.48}
+trial 6: view has 24 rows, expected 7; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4, 5: 4, 6: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.48}
+    writer: {"out": "ok", "wall": 0.48}
+trial 7: view has 28 rows, expected 8; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4, 5: 4, 6: 4, 7: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.52}
+    writer: {"out": "ok", "wall": 0.54}
+trial 8: view has 32 rows, expected 9; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.41}
+    writer: {"out": "ok", "wall": 0.44}
+trial 9: view has 36 rows, expected 10; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4, 9: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.58}
+    writer: {"out": "ok", "wall": 0.56}
+trial 10: view has 40 rows, expected 11; copies of duplicated ids {1: 4, 2: 4, 3: 3, 4: 4, 5: 4, 6: 4, 7: 4, 8: 4, 9: 4, 10: 4}; missing ids []  -> WRONG
+    writer: {"out": "ok", "wall": 0.77}
+    writer: {"out": "ok", "wall": 0.75}
+
+10 of 10 trials left the view with duplicated or missing rows.
+final view version: 21  rows: 40
+
+real	0m50.793s
+user	0m51.687s
+sys	0m9.302s

@@ -1,0 +1,56 @@
+daft 0.7.26+sql.1798594267.g8dd684b2b1 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-main/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-main/daft_lance
+root: s3://<bucket>/daft-audit-c15b45f6b4/compactrace-358cc4a8e2be
+one process runs REFRESH MATERIALIZED VIEW v, the other compact_files on v
+
+trial 1: compaction starts 0.0 s after the refresh; v had 2 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 10.64}
+     {"ran": "compact", "out": "fragments 2 -> 1", "from": 0.0, "to": 3.08}
+    refresh of v and w afterwards: ok
+    then: v 3 rows, duplicated {}, missing []; w 3 rows, duplicated {}, missing []  -> ok
+trial 2: compaction starts 0.05 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 10.18}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.41}
+    refresh of v and w afterwards: ok
+    then: v 5 rows, duplicated {}, missing []; w 5 rows, duplicated {}, missing []  -> ok
+trial 3: compaction starts 0.1 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 10.86}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.33}
+    refresh of v and w afterwards: ok
+    then: v 7 rows, duplicated {}, missing []; w 7 rows, duplicated {}, missing []  -> ok
+trial 4: compaction starts 0.15 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 11.91}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.03}
+    refresh of v and w afterwards: ok
+    then: v 9 rows, duplicated {}, missing []; w 9 rows, duplicated {}, missing []  -> ok
+trial 5: compaction starts 0.2 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 11.8}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 2.95}
+    refresh of v and w afterwards: ok
+    then: v 11 rows, duplicated {}, missing []; w 11 rows, duplicated {}, missing []  -> ok
+trial 6: compaction starts 0.3 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 10.59}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 2.98}
+    refresh of v and w afterwards: ok
+    then: v 13 rows, duplicated {}, missing []; w 13 rows, duplicated {}, missing []  -> ok
+trial 7: compaction starts 0.0 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 12.21}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 4.3}
+    refresh of v and w afterwards: ok
+    then: v 15 rows, duplicated {}, missing []; w 15 rows, duplicated {}, missing []  -> ok
+trial 8: compaction starts 0.05 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 12.17}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 2.81}
+    refresh of v and w afterwards: ok
+    then: v 17 rows, duplicated {}, missing []; w 17 rows, duplicated {}, missing []  -> ok
+trial 9: compaction starts 0.1 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 10.45}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.32}
+    refresh of v and w afterwards: ok
+    then: v 19 rows, duplicated {}, missing []; w 19 rows, duplicated {}, missing []  -> ok
+trial 10: compaction starts 0.15 s after the refresh; v had 3 fragments, has 2 after the race
+     {"ran": "v", "out": "ok", "from": 0.0, "to": 10.71}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.15}
+    refresh of v and w afterwards: ok
+    then: v 21 rows, duplicated {}, missing []; w 21 rows, duplicated {}, missing []  -> ok
+
+[Run stopped here by the auditor after trial 10. The probe file was edited while this run was in progress, which would have broken the two remaining trials. Trials 1 to 10 are complete. In this file the compaction worker reports its times from its own start, not from the refresh start.]

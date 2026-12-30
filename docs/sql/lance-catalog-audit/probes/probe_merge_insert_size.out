@@ -1,0 +1,30 @@
+pylance 15.0.0
+
+     rows  fragments  index  publish one row          requests    GET  KiB from server  wall s
+    1,000          1   none  merge_insert, new key           7      2             2    0.12
+    1,000          1   none  merge_insert, held key          7      3            35    0.05
+    1,000          1   none  append                          6      1            33    0.06
+  100,000          1   none  merge_insert, new key           9      4           259    0.09
+  100,000          1   none  merge_insert, held key          9      5           291    0.03
+  100,000          1   none  append                          6      1            33    0.04
+1,000,000          1   none  merge_insert, new key           9      4         2,398    0.04
+1,000,000          1   none  merge_insert, held key          9      5         2,431    0.06
+1,000,000          1   none  append                          6      1            33    0.03
+4,000,000          1   none  merge_insert, new key           9      4        10,373    0.05
+4,000,000          1   none  merge_insert, held key          9      5        10,406    0.05
+4,000,000          1   none  append                          6      1            33    0.03
+1,000,000         10   none  merge_insert, new key          36     31         2,983    0.03
+1,000,000         10   none  merge_insert, held key         36     32         3,015    0.03
+1,000,000         10   none  append                          6      1            34    0.03
+1,000,000         40   none  merge_insert, new key          46     41         2,417    0.05
+1,000,000         40   none  merge_insert, held key         46     42         2,449    0.04
+1,000,000         40   none  append                          6      1            37    0.03
+4,000,000         40   none  merge_insert, new key         126    121        12,909    0.10
+4,000,000         40   none  merge_insert, held key        126    122        12,941    0.09
+4,000,000         40   none  append                          6      1            37    0.03
+4,000,000          1  BTREE  merge_insert, new key           7      2             9    0.05
+4,000,000          1  BTREE  merge_insert, held key          7      3            41    0.03
+4,000,000          1  BTREE  append                          6      1            33    0.02
+4,000,000         40  BTREE  merge_insert, new key           7      2            13    0.04
+4,000,000         40  BTREE  merge_insert, held key          7      3            46    0.03
+4,000,000         40  BTREE  append                          6      1            38    0.03

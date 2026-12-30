@@ -1,0 +1,31 @@
+daft 0.7.26+sql.1798589747.gcc74d6a6d2 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-pr15/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+
+===== 1. one table object, held across another writer's commits =====
+held object: version() 1  schema ['id']  rows 1
+after another writer appended a row and added a column:
+   held object:  version() 1  schema() ['id']
+   held object:  read() columns ['id', 'extra']  rows 2
+   fresh object: version() 3  schema() ['id', 'extra']
+   held object agrees with itself (schema() == read() columns): False
+
+===== 2. a view whose query this session cannot plan =====
+scheduled pass, nothing changed, function not attached: [('uses_udf', 'skipped', 'no source has changed since the last refresh')]
+scheduled pass, one new row, function not attached:    [('uses_udf', 'failed', "Unsupported SQL: 'Function `tag` not found'")]
+
+===== 3. a temporary table with the same name as a view's source =====
+scheduled pass, catalog source unchanged, temp table shadows it: [('over_src3', 'skipped', 'no source has changed since the last refresh')]
+   rows of over_src3: {'id': [1]}
+scheduled pass, catalog source has one new row, temp table shadows it: [('over_src3', 'failed', 'Invalid operation: A materialized view can read only catalog tables, because a refresh in another session must find them. Not in a catalog: src3')]
+   rows of over_src3: {'id': [1]}
+
+===== 4. a chain of views refreshed in one scheduled pass =====
+one pass after one new row: [('full1', 'refreshed'), ('full2', 'refreshed'), ('inc', 'refreshed'), ('inc_top', 'refreshed')]
+   full2 rows: {'id': [1, 2]}  inc_top: {'n': [2]}
+second pass, nothing new:   [('full1', 'skipped'), ('full2', 'skipped'), ('inc', 'skipped'), ('inc_top', 'skipped')]
+
+===== 5. an incremental view whose checkpoint files are gone =====
+pass after one new row: [('inc5', 'refreshed')]
+deleted 11 checkpoint objects under .daft-checkpoints/<generation>
+scheduled pass, source unchanged, checkpoints gone: [('inc5', 'skipped', 'no source has changed since the last refresh')]
+scheduled pass, one new row, checkpoints gone:      [('inc5', 'failed', 'Invalid operation: Python error: ValueError: Missing view checkpoints. Use REFRESH MATERIALIZED VIEW ... FULL')]
+   rows of inc5: {'id': [1, 2]}

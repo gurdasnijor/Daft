@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import os
@@ -246,6 +247,11 @@ class LanceTable(Table):
         `schema`, `properties`, `version` and `read` all answer from it, so one
         object never describes two versions. Get the table again to see what
         others have committed since.
+
+        Each call returns its own handle. PyLance refuses a call on a handle
+        that another thread is in the middle of using, and views refreshed
+        together read one source table from several threads. A copy shares the
+        opened table and its caches, and costs no storage request.
         """
         if self._handle is None:
             described = self._describe()
@@ -263,7 +269,7 @@ class LanceTable(Table):
                 table_id=self.table_id,
                 namespace_client_managed_versioning=described.managed_versioning is True,
             )
-        ds = self._handle
+        ds = copy.copy(self._handle)
         return ds if version is None or version == ds.version else ds.checkout_version(version)
 
     def _describe(self) -> ln.DescribeTableResponse:
@@ -278,7 +284,9 @@ class LanceTable(Table):
     def _latest(self) -> lance.LanceDataset:
         """The table as committed now. A write decides from this, never from an earlier look."""
         if self._handle is not None:
-            self._handle.checkout_latest()
+            ds = copy.copy(self._handle)
+            ds.checkout_latest()
+            self._handle = ds
         return self._dataset()
 
     def schema(self) -> Schema:
@@ -473,6 +481,7 @@ class LanceTable(Table):
                     "while its properties were being updated. No settings were written."
                 )
             dataset.update_schema_metadata(dict(properties), replace=True)
+            self._handle = dataset
 
     def read(self, **options: Any) -> DataFrame:
         if self._handle is not None:

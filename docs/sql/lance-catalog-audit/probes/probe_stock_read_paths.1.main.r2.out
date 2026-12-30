@@ -1,0 +1,14 @@
+daft 0.7.26+sql.1798594267.g8dd684b2b1 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-main/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-main/daft_lance
+deltalake not installed: Delta Lake rows skipped
+root: s3://<bucket>/daft-audit-c15b45f6b4/stock-b7d95852ea4b   1 file(s) per table, 1000 rows each
+
+read                                                           requests  first_s median_s    max_s  rows
+Parquet: pyarrow alone, the files by name                           0.0    0.457    0.416    0.446  1000
+Parquet: daft.read_parquet, the files by name                       0.0    0.826    0.723    0.798  1000
+Parquet: daft.read_parquet, the directory                           0.0    0.783    0.701    0.716  1000
+Lance by URI: PyLance alone                                         0.0    0.443    0.346    0.370  1000
+Lance by URI: daft_lance.read_lance                                 0.0    0.543    0.609    0.846  1000
+Lance in a namespace: PyLance alone                                 0.0    0.865    0.490    0.536  1000
+Lance in a namespace: daft_lance.read_lance                         0.0    1.470    1.188    1.342  1000
+Lance catalog (fork): SELECT * FROM t                               0.0    1.889    1.618    1.711  1000
+Lance catalog (fork): catalog.get_table('t').read()                 0.0    1.389    1.390    1.486  1000
