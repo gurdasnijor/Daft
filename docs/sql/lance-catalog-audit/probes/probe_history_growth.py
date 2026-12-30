@@ -157,7 +157,7 @@ with daft.Session() as s:
 
     # What the checkpoint prefix holds, one line per checkpoint, oldest first.
     base = root.removeprefix("s3://") + "/.daft-checkpoints"
-    infos = [i for i in s3.get_file_info(fs.FileSelector(base, recursive=True)) if i.type == fs.FileType.File]
+    infos = [i for i in s3.get_file_info(fs.FileSelector(base, recursive=True, allow_not_found=True)) if i.type == fs.FileType.File]
     per: dict[str, dict[str, int]] = collections.defaultdict(lambda: collections.Counter())
     born: dict[str, int] = {}
     for info in infos:
