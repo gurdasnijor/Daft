@@ -41,8 +41,9 @@ impl ViewGraph {
     /// for views that do not read each other at the same time.
     ///
     /// `run` is told the name of a view it reads whose result `blocks`, when
-    /// there is one. The results come back in the order of `views`. A view on
-    /// a cycle, or that reads one, is never ready and comes back as it went in.
+    /// there is one. The results come back in the order the views finished. A
+    /// view on a cycle, or that reads one, is never ready: those follow, as
+    /// they went in.
     pub fn run<T: Send, R: Send>(
         &self,
         views: IndexMap<String, T>,
@@ -62,10 +63,12 @@ impl ViewGraph {
             })
             .collect();
         let mut results: Vec<Option<R>> = names.iter().map(|_| None).collect();
+        let mut finished_order = vec![];
 
         if let ([name], [0]) = (names.as_slice(), unfinished.as_slice()) {
             // One view needs no other thread.
             results[0] = waiting_views[0].take().map(|view| run(name, view, None));
+            finished_order.push(0);
         } else {
             let in_order = || {
                 std::thread::scope(|scope| {
@@ -101,6 +104,7 @@ impl ViewGraph {
                         let result = result.unwrap_or_else(|panic| resume_unwind(panic));
                         let blocking = blocks(&result);
                         results[view] = Some(result);
+                        finished_order.push(view);
                         for reader in self.reads.neighbors_directed(view, Direction::Outgoing) {
                             if blocking && blocked_by[reader].is_none() {
                                 blocked_by[reader] = Some(view);
@@ -116,13 +120,14 @@ impl ViewGraph {
             without_interpreter(in_order);
         }
 
-        names
+        let mut names: Vec<Option<String>> = names.into_iter().map(Some).collect();
+        let finished = finished_order
             .into_iter()
-            .zip(results.into_iter().zip(waiting_views))
-            .filter_map(|(name, (result, waiting))| {
-                Some((name, result.map(Ok).or_else(|| waiting.map(Err))?))
-            })
-            .collect()
+            .filter_map(|view| Some((names[view].take()?, Ok(results[view].take()?))));
+        let mut in_order: Vec<_> = finished.collect();
+        let not_run = names.into_iter().zip(waiting_views);
+        in_order.extend(not_run.filter_map(|(name, view)| Some((name?, Err(view?)))));
+        in_order
     }
 }
 
@@ -188,9 +193,9 @@ mod tests {
             &[],
         );
         assert_eq!(order, ["base", "mid", "top"]);
-        // Results keep the order the views were given in.
+        // Results come back in the order the views finished.
         let names: Vec<_> = results.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["top", "mid", "base"]);
+        assert_eq!(names, ["base", "mid", "top"]);
         assert!(results.iter().all(|(_, result)| *result == Ok(None)));
     }
 
@@ -215,20 +220,18 @@ mod tests {
             ],
             &["base"],
         );
-        let blocked: Vec<_> = results
+        let blocked: BTreeMap<_, _> = results
             .iter()
-            .map(|(_, result)| result.clone().unwrap())
+            .map(|(name, result)| (name.as_str(), result.clone().unwrap()))
             .collect();
         // `top` is blocked by `mid`, which `base` blocked.
-        assert_eq!(
-            blocked,
-            [
-                Some("base".to_string()),
-                Some("base".to_string()),
-                Some("mid".to_string()),
-                None
-            ]
-        );
+        let expected = [
+            ("base", Some("base".to_string())),
+            ("mid", Some("base".to_string())),
+            ("other", None),
+            ("top", Some("mid".to_string())),
+        ];
+        assert_eq!(blocked, BTreeMap::from(expected));
     }
 
     #[test]
