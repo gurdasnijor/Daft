@@ -1,0 +1,66 @@
+daft 0.7.26+sql.1798594267.g8dd684b2b1 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-main/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-main/daft_lance
+root: s3://<bucket>/daft-audit-c15b45f6b4/compactrace-dbf7a19e33cd
+one process runs REFRESH MATERIALIZED VIEW w, the other compact_files on v
+
+trial 1: compaction starts 0.0 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 9.79}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.04}
+    refresh of v and w afterwards: ok
+    then: v 3 rows, duplicated {}, missing []; w 3 rows, duplicated {}, missing []  -> ok
+trial 2: compaction starts 0.0 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.19}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.07}
+    refresh of v and w afterwards: ok
+    then: v 5 rows, duplicated {}, missing []; w 5 rows, duplicated {}, missing []  -> ok
+trial 3: compaction starts 0.0 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.19}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.41}
+    refresh of v and w afterwards: ok
+    then: v 7 rows, duplicated {}, missing []; w 7 rows, duplicated {}, missing []  -> ok
+trial 4: compaction starts 0.0 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ERROR InvalidSQLException: Invalid operation: Python error: ValueError: Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL", "from": 0.0, "to": 6.67}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.0, "to": 3.0}
+    refresh of v and w afterwards: ok
+    then: v 9 rows, duplicated {}, missing []; w 9 rows, duplicated {}, missing []  -> ok
+trial 5: compaction starts 0.3 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.95}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.3, "to": 3.69}
+    refresh of v and w afterwards: ok
+    then: v 11 rows, duplicated {}, missing []; w 11 rows, duplicated {}, missing []  -> ok
+trial 6: compaction starts 0.3 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 9.64}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.3, "to": 3.37}
+    refresh of v and w afterwards: ok
+    then: v 13 rows, duplicated {}, missing []; w 13 rows, duplicated {}, missing []  -> ok
+trial 7: compaction starts 0.6 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.51}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.6, "to": 3.52}
+    refresh of v and w afterwards: ok
+    then: v 15 rows, duplicated {}, missing []; w 15 rows, duplicated {}, missing []  -> ok
+trial 8: compaction starts 0.6 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.1}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 0.6, "to": 3.82}
+    refresh of v and w afterwards: ok
+    then: v 17 rows, duplicated {}, missing []; w 17 rows, duplicated {}, missing []  -> ok
+trial 9: compaction starts 1.0 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 11.57}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 1.0, "to": 4.18}
+    refresh of v and w afterwards: ok
+    then: v 19 rows, duplicated {}, missing []; w 19 rows, duplicated {}, missing []  -> ok
+trial 10: compaction starts 1.0 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.39}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 1.0, "to": 3.88}
+    refresh of v and w afterwards: ok
+    then: v 21 rows, duplicated {}, missing []; w 21 rows, duplicated {}, missing []  -> ok
+trial 11: compaction starts 1.5 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.82}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 1.5, "to": 4.58}
+    refresh of v and w afterwards: ok
+    then: v 23 rows, duplicated {}, missing []; w 23 rows, duplicated {}, missing []  -> ok
+trial 12: compaction starts 1.5 s after the refresh; v had 3 fragments, has 1 after the race
+     {"ran": "w", "out": "ok", "from": 0.0, "to": 10.61}
+     {"ran": "compact", "out": "fragments 3 -> 1", "from": 1.5, "to": 4.51}
+    refresh of v and w afterwards: ok
+    then: v 25 rows, duplicated {}, missing []; w 25 rows, duplicated {}, missing []  -> ok
+
+0 of 12 trials ended with duplicated or missing rows in v or w. 0 of 12 needed more than one plain refresh afterwards.
