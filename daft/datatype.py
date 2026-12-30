@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from packaging.version import parse
 
-from daft.daft import ImageMode, PyDataType, PyMediaType, PyTimeUnit, UnionMode, sql_datatype
+from daft.daft import ImageMode, PyDataType, PyMediaType, PySeries, PyTimeUnit, UnionMode, sql_datatype
 from daft.dependencies import np, pa
-from daft.runners import get_or_create_runner
+from daft.runners import get_or_infer_runner_type
 
 if TYPE_CHECKING:
     import builtins
@@ -822,7 +822,7 @@ class DataType:
         elif isinstance(arrow_type, pa.BaseExtensionType):
             name = arrow_type.extension_name
 
-            if (get_or_create_runner().name == "ray") and (
+            if (get_or_infer_runner_type() == "ray") and (
                 type(arrow_type).__reduce__ == pa.BaseExtensionType.__reduce__
             ):
                 raise ValueError(
@@ -840,11 +840,18 @@ class DataType:
                 assert metadata is not None
                 return cls._from_pydatatype(PyDataType.from_json(metadata))
             else:
-                return cls.extension(
+                dtype = cls.extension(
                     name,
                     cls.from_arrow_type(arrow_type.storage_type, python_fallback),
                     metadata,
                 )
+                if dtype._dtype.is_arrow():
+                    # Daft returns an extension type to Arrow with the storage type it arrived with,
+                    # which it learns from Arrow data. An empty array teaches it the same for a type
+                    # that arrives without data, such as a table's schema or a function's return type.
+                    storage = pa.array([], type=arrow_type.storage_type)
+                    PySeries.from_arrow(name, pa.ExtensionArray.from_storage(arrow_type, storage))
+                return dtype
         else:
             if python_fallback:
                 # Fall back to a Python object type.

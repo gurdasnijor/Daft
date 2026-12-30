@@ -538,6 +538,10 @@ impl PyDataType {
         self.dtype.is_python()
     }
 
+    pub fn is_arrow(&self) -> bool {
+        self.dtype.is_arrow()
+    }
+
     pub fn is_numeric(&self) -> bool {
         self.dtype.is_numeric()
     }
