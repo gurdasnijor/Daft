@@ -131,12 +131,16 @@ impl ViewGraph {
     }
 }
 
-/// Waits without holding the Python interpreter, which the refreshes being waited for call into.
-fn without_interpreter(wait: impl FnOnce() + Send) {
+/// Waits without holding the Python interpreter, which the work being waited for calls into.
+pub(crate) fn without_interpreter<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
     #[cfg(feature = "python")]
-    pyo3::Python::attach(|py| py.detach(wait));
+    {
+        pyo3::Python::attach(|py| py.detach(wait))
+    }
     #[cfg(not(feature = "python"))]
-    wait();
+    {
+        wait()
+    }
 }
 
 #[cfg(test)]
