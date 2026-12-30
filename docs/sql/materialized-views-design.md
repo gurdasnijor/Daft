@@ -1,31 +1,22 @@
 # Design: materialized views in Daft SQL
 
-[Materialized Views](statements/materialized_view.md) documents the SQL and Python API.
-This design covers manual rebuilds, native incremental refresh on local and S3-backed Lance
-directories and externally triggered scheduled refresh.
+[Materialized Views](statements/materialized_view.md) documents the SQL statements and their use from Python.
+This design covers named refresh groups, regular rebuilds and native incremental
+refresh on local and S3-backed Lance directories.
 
 ## Goal
 
-A materialized view is a catalog table whose rows are the result of a stored
-query and are maintained by refresh, not by writes. Daft runs the query with
-its own engine, so the definition can use Daft UDFs and any attached catalog.
-
-The surface follows LanceDB's
-[materialized views](https://github.com/lancedb/lancedb/blob/main/docs/web/feature-engineering/materialized-views.mdx)
-and
-[auto refresh](https://github.com/lancedb/lancedb/blob/main/docs/web/enterprise/auto-refresh.mdx):
-the same statements, the same two refresh settings and the same Python handle.
-It does not call LanceDB. A Daft view stored in Lance is a plain table to
-LanceDB.
+A materialized view stores the result of a query in a catalog table. Daft
+runs the query on creation and refresh. The query can use Daft UDFs and
+read tables from attached catalogs. LanceDB sees a Daft view stored in
+Lance as a plain table.
 
 ```sql
 CREATE MATERIALIZED VIEW frames_captioned
-WITH (auto_refresh_enabled = true, auto_refresh_interval_seconds = 300)
 AS SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected;
 
 SELECT * FROM frames_captioned;
 REFRESH MATERIALIZED VIEW frames_captioned;
-ALTER MATERIALIZED VIEW frames_captioned SET auto_refresh_enabled = false;
 DROP MATERIALIZED VIEW frames_captioned;
 ```
 
@@ -35,7 +26,7 @@ DROP MATERIALIZED VIEW frames_captioned;
   rows. Those views rebuild in full. See
   [Views that are not map-only](#views-that-are-not-map-only).
 - The Ray runner. The target is the native runner.
-- A scheduler process. Daft is a library; see [Auto refresh](#auto-refresh).
+- Scheduling. The caller chooses when to submit a script and which views to name.
 - Changing a definition in place. Create a view under a new name and move
   readers, as LanceDB advises.
 - Interoperating with LanceDB's own views. LanceDB views stay readable and
@@ -49,14 +40,11 @@ DROP MATERIALIZED VIEW frames_captioned;
 | --- | --- | --- |
 | `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [WITH (...)] AS query` | Parses | Plan and execute |
 | `DROP MATERIALIZED VIEW [IF EXISTS] name` | Parses | Drop only tables marked as materialized views |
-| `SHOW MATERIALIZED VIEWS` | Parses | Plan and execute |
 | `REFRESH MATERIALIZED VIEW name [FULL]` | Does not parse | Recognize in our statement splitter |
-| `ALTER MATERIALIZED VIEW name SET option = value` | Does not parse | Recognize in our statement splitter |
 
-`SQLPlanner::parse_statements` already tokenizes a script and splits it before
-calling sqlparser. The two statements sqlparser lacks are matched there, on
-their leading keywords, and never reach it. `OR REPLACE` and `WITH NO DATA`
-are rejected in the first version.
+`SQLPlanner::parse_statements` recognizes `REFRESH MATERIALIZED VIEW` by
+its leading keywords and delegates the other statements to sqlparser.
+`OR REPLACE` and `WITH NO DATA` are rejected.
 
 `DROP MATERIALIZED VIEW` refuses a table that is not a materialized view.
 `DROP TABLE`, `INSERT` and `CREATE TABLE` refuse a name that is one.
@@ -71,8 +59,6 @@ One JSON value, kept with the table under the key `daft.mv.definition`:
   "query": "SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected",
   "catalog": "home",
   "namespace": ["video"],
-  "auto_refresh_enabled": true,
-  "auto_refresh_interval_seconds": 300,
   "refreshed_at": "2026-12-29T21:04:11Z",
   "sources": {"home.video.frames": "17"},
   "generation": "0b6f0e7c"
@@ -88,15 +74,18 @@ One JSON value, kept with the table under the key `daft.mv.definition`:
   refresh. A source with no version is recorded as `null`.
 - A rebuild stores the definition with the rows in schema metadata. An
   incremental append commits its definition as a transaction property.
-  `ALTER` changes settings in the schema and leaves the row position in
-  the last data transaction. The catalog reads the two together.
+  The catalog combines the schema and the latest data transaction to read
+  the current progress.
 - Incremental definitions use format 2. In addition to `incremental_key`,
   `source_snapshot` identifies the source transaction at the pinned version.
 - `generation` is a random id that changes on create and on every rebuild. A
   rebuild replaces every row, so a reader that follows the view's changes must
-  start over. Incremental appends and settings changes keep the generation.
+  start over. Incremental appends keep the generation.
 
-A reader refuses a `format` newer than it knows.
+A reader refuses a `format` newer than it knows. For known formats, it ignores
+legacy scheduling fields. Incremental publication compares the original stored
+JSON with the current definition so that reading an older view does not look
+like a concurrent change.
 
 ## Catalog hooks
 
@@ -148,7 +137,7 @@ The version of every source is read before its scan is planned, so a write
 that lands in between causes one extra refresh later, never a missed one.
 Incremental views pin the scan to the recorded version with `read_lance(version=)` or a version range.
 
-## Refresh
+## Regular refresh
 
 1. Load the definition. Plan `query` in a planner whose current catalog and
    namespace are the stored ones.
@@ -225,8 +214,8 @@ progress.
 2. For a view over one table of its own catalog, pin the source version and
    read the source's transaction at that version. Check each source commit
    since the recorded version. An append, or the insert-only commit another
-   incremental view publishes, adds rows. An index, a compaction or a settings
-   change keeps them. Anything else (an update, a delete, a rebuild, or a
+   incremental view publishes, adds rows. Index creation and compaction
+   preserve them. Anything else (an update, a delete, a rebuild, or a
    table created again under the same name) means the table cannot say which
    rows were added. A net change between two versions can hide a delete or
    report a rebuild as inserts, so the history is read commit by commit.
@@ -237,7 +226,7 @@ progress.
 5. Stage the results with `merge_insert` on the key and commit them with the
    new definition. A conflict is reported as "Concurrent refresh changed the
    view" and nothing is added. When the source's version moved without adding
-   rows, after a compaction, an index or a settings change, this commit has
+   rows, after compaction or index creation, this commit has
    no rows and only records the new source version, so that later refreshes
    do not read the same history again.
 
@@ -332,13 +321,12 @@ One run on Cloudflare R2 on build `8dd684b2b`, from one machine, one process
 at a time, with 1 MB blobs and tables of at most eight rows, gave the right
 rows at every step:
 a source LanceDB created, a view with a blob column, a view stacked on it, a
-failing call, the retry, a second process, `ALTER`, the scheduled pass and
-compaction. It was slow. A request took 80 to 100 ms there, and a refresh
+failing call, the retry, a second process and compaction. It was slow. A request took 80 to 100 ms there, and a refresh
 makes its requests one after another. On that build a refresh of one view
 with nothing new made 53 of them, and two thirds were namespace lookups
 rather than reads of table data. Later builds open each table once and
 compare versions before planning; their times are under
-[Scheduled refresh as built](#scheduled-refresh-as-built).
+[Earlier object storage measurements](#earlier-object-storage-measurements).
 
 | Statement on R2, build `8dd684b2b` | Wall time |
 | --- | ---: |
@@ -413,7 +401,7 @@ It works in the other order too. When the model needs a row that a window or
 aggregate produced, the lower view computes it, rebuilt in full, and the upper
 view is incremental over it. A rebuild is not an append, so the upper view
 finds its rows by the keys it does not hold. A join needs no lower view: it
-can be written in the incremental view itself. `refresh_materialized_views`
+can be written in the incremental view itself. A [named refresh group](#named-refresh-groups)
 refreshes a view after the views it reads.
 
 Incremental refresh for the other operators is not planned. If stacking
@@ -429,66 +417,33 @@ from reading the code, estimated before the first design was replaced:
 | `GROUP BY` with mergeable aggregates | Large: a state table and an overwrite that commits with the progress |
 | Window functions | Very large |
 
-## Auto refresh
+## Named refresh groups
 
-The settings match LanceDB's. `auto_refresh_enabled` turns scheduled refresh
-on. `auto_refresh_interval_seconds` is the minimum delay between refreshes.
-Initial population always happens. `ALTER MATERIALIZED VIEW ... SET` changes a
-setting immediately and does not itself refresh.
-
-A view is due when all of these hold:
-
-- auto refresh is enabled,
-- the interval has passed since `refreshed_at`,
-- a source's version differs from the recorded one, or a source has no version.
-
-A view over a memory table refreshes every interval. A Lance source at the
-same version can be skipped. An incremental view also compares the source
-transaction it recorded, with one read of the source's history.
-
-Call this from your scheduler to refresh the views that are due.
+A script can refresh several views in one call. For the stacked views above,
+the following script refreshes `frame_captions` first, even though it appears
+second.
 
 ```python
-results = session.refresh_materialized_views(due_only=True)
+session.sql("""
+    REFRESH MATERIALIZED VIEW captions_per_video;
+    REFRESH MATERIALIZED VIEW frame_captions
+""")
 ```
 
-Run it from a scheduler that already exists, such as a Dagster schedule or
-cron. The call lists the views in the current catalog, applies the rule above
-and refreshes the due ones in dependency order, a view after the views it
-reads. It returns a status for each view. Failed dependencies block their
-descendants, independent views continue and cycles are reported. A skipped
-check writes nothing. A view is planned only when a source has moved, so a
-pass validates a view only then: a function missing from the scheduler's
-session, a temporary table shadowing a source or missing checkpoints is
-reported as `failed` at the first pass after new data, and as `skipped` before.
+The executor groups consecutive refresh statements and resolves every name
+before starting the group. It merges duplicate names by qualified table name,
+keeping `FULL` if any request specifies it. The next statement of another kind
+runs only after the group succeeds.
 
-Alternatives considered:
+The dependency graph contains just the named views. Each view opens its
+sources once its named dependencies finish. Other sources supply their stored
+rows. Independent views can run concurrently. A regular view rebuilds even
+when its sources are unchanged. A keyed view can skip an unchanged input
+without blocking its readers.
 
-- A background thread in the session. It stops when the process does and
-  competes with the user's queries. It can be added later as a loop around the
-  same call.
-- Refresh on read. A query against a stale view would stall for the length of
-  a refresh, without warning.
-
-## Python API
-
-Thin wrappers over the statements, named after LanceDB's:
-
-```python
-view = session.create_materialized_view(
-    "frames_captioned",
-    query="SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected",
-    auto_refresh_enabled=True,
-    auto_refresh_interval_seconds=300,
-)
-view.table          # the daft.Table
-view.definition     # query and settings
-view.refresh()
-
-session.open_materialized_view("frames_captioned")
-session.list_materialized_views()
-session.drop_materialized_view("frames_captioned")
-```
+A failure blocks dependent views. Cycles and their dependents never start.
+The executor waits for independent work to finish before reporting the first
+error. Successful commits remain visible.
 
 ## Where the code goes
 
@@ -498,7 +453,7 @@ session.drop_materialized_view("frames_captioned")
 | `src/daft-session` | Planning under a stored catalog and namespace; drop |
 | `src/daft-catalog` | `properties` and `version` on `Table`; memory catalog support |
 | `daft/catalog/__init__.py`, `daft/catalog/__lance.py` | The hooks; Lance overwrite and drop |
-| `daft/session.py` | Python API and `refresh_materialized_views` |
+| `src/daft-sql/src/view_graph.rs` | Dependency ordering and concurrent execution |
 | `docs/sql/statements/` | User documentation |
 
 `daft/sql` in Python is the `read_sql` connector and is not touched.
@@ -510,45 +465,11 @@ materialized views for Lance and memory. [Daft#8](https://github.com/gurdasnijor
 added native incremental refresh on a checkpoint store.
 [Daft#19](https://github.com/gurdasnijor/Daft/pull/19) replaced the store with
 Lance row changes and a primary key. [Daft#24](https://github.com/gurdasnijor/Daft/pull/24)
-made the scheduled pass refresh views that do not read each other at the
-same time.
+introduced concurrent refresh of independent views.
 [Daft#30](https://github.com/gurdasnijor/Daft/pull/30) added refresh by the
 keys a view does not hold. All are on the fork’s [main branch](https://github.com/gurdasnijor/Daft/tree/main).
 
-## Scheduled refresh as built
-
-Implements [Auto refresh](#auto-refresh) with an external scheduler calling
-`session.refresh_materialized_views()`. Differences from that section:
-
-- `ALTER MATERIALIZED VIEW ... SET` goes through a new table hook,
-  `_set_properties(properties, expected_version)`, which writes properties
-  without touching rows. `ALTER` passes the version it read the definition at.
-  The Lance adapter refuses the write if the dataset has moved on from it, and
-  commits with `update_schema_metadata`, one new version with the same
-  fragments.
-- `ALTER` edits the stored JSON and changes only the two settings, so fields
-  written by a newer build are kept.
-- A pass loads each table in the catalog once. The due check compares the
-  versions those tables hold with the versions the view recorded, and plans
-  the view's query only when a source has moved, is not in the current
-  catalog, or has no version. Planning needs the view's functions attached,
-  as a refresh does. A Lance table keeps the dataset it opened, as Daft's
-  other catalog tables keep the table they loaded, and moves it forward after
-  its own writes.
-- With no `auto_refresh_interval_seconds`, the interval is zero.
-- Results carry the wall time of each view's check and refresh.
-- `refresh_materialized_views(due_only=False)` refreshes every view.
-
-Probes on pylance 15.0.0, local disk:
-
-| Question | Result |
-| --- | --- |
-| What does a metadata-only commit change? | One new version, same fragment, same rows. |
-| A refresh commits between `ALTER` opening the dataset and its commit | The commit fails: "UpdateConfig transaction is incompatible with concurrent transaction Overwrite". The refresh's rows and definition stay. |
-| An append commits in that window | Lance can rebase a metadata commit over an append. Incremental refresh and ALTER share an advisory lock on local filesystems. S3 requires one writer per view. |
-
-The memory catalog has no versions, so `ALTER` racing a refresh in another
-thread is not detected there.
+## Earlier object storage measurements
 
 Wall time of a refresh against a remote object store (Cloudflare R2, one
 machine, native runner, a function that sleeps one second per row; `va` reads a
@@ -559,23 +480,21 @@ table and `vc` reads `va`). The script and its output are in
 | --- | ---: | ---: |
 | `REFRESH va`, nothing new | 5.3 s | 1.7 s |
 | `REFRESH va; REFRESH vc`, nothing new | 10.8 s | 3.5 s |
-| Scheduled pass over both, nothing new | 11.7 s | 2.7 s |
 | `REFRESH va`, three new rows | 12.1 s | 9.0 s |
-| Scheduled pass over both, three new rows each | 24.7 s | 17.6 s |
 
-A refresh that adds rows still spends about six seconds on storage requests
-beyond its function calls. Most of the remaining requests are the Lance
-connector opening the source more than once. That is not addressed here.
+In those runs, adding rows took about six seconds beyond the function calls.
+The Lance connector opened the source more than once.
 
 ## Verification
 
-Tests use real components on the native runner: the memory catalog, and a
-Lance directory namespace on local disk read back through PyLance. The cases
-that matter most:
+The native tests use the memory catalog and a local Lance directory namespace.
+PyLance reads back the stored results. The tests cover these cases.
 
 - a refresh whose UDF fails leaves the rows, definition and version unchanged;
 - a refresh in a session with a different `USE` reads the same sources;
-- an unchanged Lance source is skipped, and a changed one is refreshed;
+- keyed views skip unchanged Lance sources and regular views rebuild.
+- grouped refreshes respect dependencies and allow independent work to overlap.
+- legacy definitions still load and refresh.
 - string columns read back with their values after a refresh;
 - of two overlapping rebuilds, one commits and one reports a conflict;
 - `INSERT`, `DROP TABLE` and `CREATE TABLE` refuse a view's name;
@@ -599,11 +518,8 @@ GPU UDFs in a view stay unverified until they are run there.
 
 ## Operational limits
 
-Use one Lance directory catalog. Two refreshes of one view are kept apart by
-Lance: one commits and the other reports a conflict. A settings change
-(`ALTER`) racing a refresh is kept apart by an advisory lock on local POSIX
-directories. On S3-compatible storage that race is untested, so serialize the
-two in the caller.
+Lance rejects conflicting refresh commits. Local POSIX directories also use an
+advisory lock for incremental refreshes.
 Keep each source's versions and transaction history from the view's recorded
 position until its next refresh succeeds.
 The [SQL and UDF fixes](https://github.com/gurdasnijor/Daft/pull/5) and

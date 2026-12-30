@@ -5,7 +5,7 @@
 //! publishes the result and its new definition in one commit.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
@@ -21,7 +21,7 @@ use crate::{
     SQLPlanner,
     error::{PlannerError, SQLPlannerResult},
     invalid_operation_err,
-    statement::{CreateMaterializedView, MaterializedViewQuery, MaterializedViewSettings},
+    statement::{CreateMaterializedView, MaterializedViewQuery},
     view_graph::{ViewGraph, without_interpreter},
 };
 
@@ -31,37 +31,31 @@ const INCREMENTAL_FORMAT: u64 = 2;
 
 /// What a materialized view stores about itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Definition {
-    pub format: u64,
+struct Definition {
+    format: u64,
     /// The query as sqlparser prints it, with names as written.
-    pub query: String,
+    query: String,
     /// The alias of the current catalog when the view was created.
-    pub catalog: Option<String>,
+    catalog: Option<String>,
     /// The current namespace when the view was created.
-    pub namespace: Vec<String>,
-    pub auto_refresh_enabled: bool,
-    pub auto_refresh_interval_seconds: Option<u64>,
+    namespace: Vec<String>,
     /// When the view last advanced, in UTC.
-    pub refreshed_at: String,
+    refreshed_at: String,
     /// Each catalog table the query read, with its version at the last refresh.
-    pub sources: BTreeMap<String, Option<String>>,
+    sources: BTreeMap<String, Option<String>>,
     /// Changes whenever the rows are replaced: on create and on every rebuild.
     /// A reader that follows the view's changes must start over when it changes.
-    pub generation: String,
+    generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incremental_key: Option<String>,
+    incremental_key: Option<String>,
     /// What identifies the one source at its recorded version, when the next
     /// refresh can ask that source for the rows added since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_snapshot: Option<String>,
+    source_snapshot: Option<String>,
 }
 
 impl Definition {
-    fn new(
-        sess: &Session,
-        query: &MaterializedViewQuery,
-        settings: &MaterializedViewSettings,
-    ) -> SQLPlannerResult<Self> {
+    fn new(sess: &Session, query: &MaterializedViewQuery) -> SQLPlannerResult<Self> {
         Ok(Self {
             format: FORMAT,
             incremental_key: None,
@@ -69,8 +63,6 @@ impl Definition {
             query: query.text.clone(),
             catalog: sess.current_catalog_alias(),
             namespace: sess.current_namespace()?.unwrap_or_default(),
-            auto_refresh_enabled: settings.auto_refresh_enabled.unwrap_or(false),
-            auto_refresh_interval_seconds: settings.auto_refresh_interval_seconds,
             refreshed_at: now(),
             sources: query.sources.clone(),
             generation: new_generation(),
@@ -91,21 +83,14 @@ impl Definition {
         serde_json::to_string(self).expect("a definition holds only strings, numbers and lists")
     }
 
-    /// Reads the definition stored with `table`, if it is a materialized view.
-    pub(crate) fn load(name: &Identifier, table: &TableRef) -> SQLPlannerResult<Option<Self>> {
-        let Some(json) = table
-            .properties()?
-            .shift_remove(MATERIALIZED_VIEW_DEFINITION)
-        else {
-            return Ok(None);
-        };
+    fn parse(name: &Identifier, json: &str) -> SQLPlannerResult<Self> {
         let invalid = |reason: String| {
             PlannerError::invalid_operation(format!(
                 "Materialized view {name} has an unreadable definition: {reason}"
             ))
         };
         let value: serde_json::Value =
-            serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
+            serde_json::from_str(json).map_err(|e| invalid(e.to_string()))?;
         match value.get("format").and_then(serde_json::Value::as_u64) {
             Some(FORMAT | INCREMENTAL_FORMAT) => {}
             Some(format) => invalid_operation_err!(
@@ -120,7 +105,7 @@ impl Definition {
         {
             return Err(invalid("inconsistent incremental view definition".into()));
         }
-        Ok(Some(definition))
+        Ok(definition)
     }
 }
 
@@ -137,6 +122,8 @@ struct Found {
     table: TableRef,
     location: TableLocation,
     definition: Definition,
+    // Compare against the original JSON at commit, including fields from older writers.
+    stored: String,
 }
 
 /// Tables a refresh has already loaded, by alias-qualified name.
@@ -148,19 +135,22 @@ type Loaded = HashMap<String, TableRef>;
 /// Resolves `name` as tables are resolved, and requires a materialized view there.
 fn find(sess: &Session, name: &Identifier) -> SQLPlannerResult<Found> {
     let (table, location) = sess.locate_table(name)?;
-    let definition = match &location {
-        Some(_) => Definition::load(name, &table)?,
+    let Some(location) = location else {
         // A temporary table or session view is never a materialized view.
-        None => None,
+        invalid_operation_err!("{name} is not a materialized view");
     };
-    match (location, definition) {
-        (Some(location), Some(definition)) => Ok(Found {
-            table,
-            location,
-            definition,
-        }),
-        _ => invalid_operation_err!("{name} is not a materialized view"),
-    }
+    let Some(stored) = table
+        .properties()?
+        .shift_remove(MATERIALIZED_VIEW_DEFINITION)
+    else {
+        invalid_operation_err!("{name} is not a materialized view");
+    };
+    Ok(Found {
+        table,
+        location,
+        definition: Definition::parse(name, &stored)?,
+        stored,
+    })
 }
 
 /// CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (<options>)] AS <query>
@@ -175,8 +165,8 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
         return Err(CatalogError::obj_already_exists("Table", name).into());
     }
     let mut query = statement.query;
-    let mut definition = Definition::new(sess, &query, &statement.settings)?;
-    if let Some(key) = statement.settings.incremental_key {
+    let mut definition = Definition::new(sess, &query)?;
+    if let Some(key) = statement.incremental_key {
         if !query.plan.schema().has_field(&key) {
             invalid_operation_err!(
                 "incremental_key '{key}' must be a column of the materialized view"
@@ -228,104 +218,54 @@ pub(crate) fn refresh(sess: &Session, statements: Vec<(Identifier, bool)>) -> SQ
             .and_modify(|request: &mut Request| request.full |= full)
             .or_insert(Request { name, found, full });
     }
-    let results = refresh_set(sess, views, false, &BTreeSet::new(), &Loaded::new());
-    let failure = results
-        .into_iter()
-        .find_map(|(_, outcome, _)| outcome.err());
-    failure.map_or(Ok(()), Err)
+    refresh_set(sess, views)
 }
 
-/// Refreshes a set of views, keyed by qualified name: each as soon as the
-/// views of the set it reads have finished, and views that do not read each
-/// other at the same time.
-///
-/// A view is skipped when a view it reads failed or was skipped for that
-/// reason, or is in `unreadable`. Views of the set that read each other in a
-/// cycle fail without being evaluated, and so do the views that read them.
-/// Each view comes back with its outcome and the seconds it took, in the
-/// order the views finished. `loaded` holds tables the caller already opened.
-fn refresh_set(
-    sess: &Session,
-    views: IndexMap<String, Request>,
-    due_only: bool,
-    unreadable: &BTreeSet<String>,
-    loaded: &Loaded,
-) -> Vec<(String, SQLPlannerResult<RefreshOutcome>, f64)> {
+/// Refresh independent views concurrently. Wait for the entire group before
+/// reporting the first error, even when a failed view blocks its readers.
+fn refresh_set(sess: &Session, views: IndexMap<String, Request>) -> SQLPlannerResult<()> {
     let graph = ViewGraph::new(&views, |request| &request.found.definition.sources);
     let outcomes = graph.run(
         views,
         |_, Request { name, found, full }, failed_source| {
-            let started = std::time::Instant::now();
-            let dependency = failed_source.map(str::to_string).or_else(|| {
-                let mut sources = found.definition.sources.keys();
-                sources.find(|source| unreadable.contains(*source)).cloned()
-            });
-            // A view is not refreshed over one that failed, or was skipped for that reason.
-            let (outcome, blocks) = match dependency {
-                Some(source) => {
-                    let reason = format!("Dependency {source} failed or was blocked");
-                    (Ok(RefreshOutcome::Skipped(reason)), true)
-                }
-                None => {
-                    let outcome = refresh_one(sess, &name, found, full, due_only, loaded);
-                    let failed = outcome.is_err();
-                    (outcome, failed)
-                }
-            };
-            (outcome, started.elapsed().as_secs_f64(), blocks)
+            if let Some(source) = failed_source {
+                invalid_operation_err!("Dependency {source} failed or was blocked");
+            }
+            refresh_one(sess, &name, found, full)
         },
-        |(_, _, blocks)| *blocks,
+        Result::is_err,
     );
-    outcomes
-        .into_iter()
-        .map(|(name, outcome)| {
-            // Dropping and recreating a source under the same name can form a cycle.
-            let (outcome, seconds, _) = outcome.unwrap_or_else(|_| {
-                let cycle = "Blocked by a materialized view dependency cycle";
-                (Err(PlannerError::invalid_operation(cycle)), 0.0, true)
-            });
-            (name, outcome, seconds)
-        })
-        .collect()
+    for (_, outcome) in outcomes {
+        // Dropping and recreating a source under the same name can form a cycle.
+        outcome.map_err(|_| {
+            PlannerError::invalid_operation("Blocked by a materialized view dependency cycle")
+        })??;
+    }
+    Ok(())
 }
 
-/// Resolve the inputs after upstream views have finished and use the same
-/// query plan for the due check and execution.
+/// Resolve the inputs after upstream views have finished.
 fn refresh_one(
     sess: &Session,
     name: &Identifier,
     found: Found,
     full: bool,
-    due_only: bool,
-    loaded: &Loaded,
-) -> SQLPlannerResult<RefreshOutcome> {
+) -> SQLPlannerResult<()> {
     let Found {
         table,
         definition,
         location,
+        stored,
     } = found;
-    if due_only && let Some(reason) = not_due(name, &definition)? {
-        return Ok(RefreshOutcome::Skipped(reason));
-    }
     // Planning the query alone would find and open the sources one after
     // another. A refresh that adds nothing when no source has moved compares
     // their versions first and plans only on a change.
-    let held = hold_sources(sess, loaded, &definition);
-    let skips_unchanged = due_only || (definition.incremental_key.is_some() && !full);
-    if skips_unchanged && sources_unchanged(&held, &definition)? {
-        return Ok(RefreshOutcome::Skipped(
-            "no source has changed since the last refresh".into(),
-        ));
+    let held = hold_sources(sess, &definition);
+    if !full && definition.incremental_key.is_some() && sources_unchanged(&held, &definition)? {
+        return Ok(());
     }
     // The query reads the sources this refresh already holds.
     let mut query = plan_query(sess, name, &definition, &held)?;
-    let unchanged =
-        query.sources == definition.sources && query.sources.values().all(Option::is_some);
-    if due_only && unchanged && definition.incremental_key.is_none() {
-        return Ok(RefreshOutcome::Skipped(
-            "no source has changed since the last refresh".into(),
-        ));
-    }
     check_schema(name, table.schema()?.as_ref(), query.plan.schema().as_ref())?;
 
     if definition.incremental_key.is_some() {
@@ -341,10 +281,12 @@ fn refresh_one(
             &held,
         )?;
         // A source dropped and created again can be back at the same version.
-        if !full && unchanged && next.source_snapshot == definition.source_snapshot {
-            return Ok(RefreshOutcome::Skipped(
-                "no source has changed since the last refresh".into(),
-            ));
+        if !full
+            && query.sources == definition.sources
+            && query.sources.values().all(Option::is_some)
+            && next.source_snapshot == definition.source_snapshot
+        {
+            return Ok(());
         }
         let plan = match reads {
             Reads::All { why } if !full => {
@@ -360,8 +302,8 @@ fn refresh_one(
             }
             _ => query.plan,
         };
-        table.publish_incremental(plan.into(), &definition.to_json(), &next.to_json(), full)?;
-        return Ok(RefreshOutcome::Refreshed);
+        table.publish_incremental(plan.into(), &stored, &next.to_json(), full)?;
+        return Ok(());
     }
     // Keep whatever else the table stores, and replace the definition with the rows.
     let mut properties = table.properties()?;
@@ -370,7 +312,7 @@ fn refresh_one(
         definition.rebuilt(&query).to_json(),
     );
     table.replace(query.plan.into(), properties)?;
-    Ok(RefreshOutcome::Refreshed)
+    Ok(())
 }
 
 /// Plans a view's stored query as a refresh runs it, reading each source's current version.
@@ -396,44 +338,6 @@ fn plan_query(
     };
     scope.set_namespace(namespace.as_ref())?;
     SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query, held.clone())
-}
-
-/// ALTER MATERIALIZED VIEW <name> SET <option> = <value>, ...
-///
-/// Changes settings only. The rows, and everything else in the definition, stay as they are.
-pub(crate) fn alter(
-    sess: &Session,
-    name: &Identifier,
-    settings: &MaterializedViewSettings,
-) -> SQLPlannerResult<()> {
-    let Found { table, .. } = find(sess, name)?;
-    // Read the version before the properties: the write is refused if the
-    // table has moved on from it, so a refresh committed in between is kept.
-    let version = table.version()?;
-    let mut properties = table.properties()?;
-    let unreadable = || {
-        PlannerError::invalid_operation(format!(
-            "Materialized view {name} has an unreadable definition"
-        ))
-    };
-    // Edit the stored JSON itself, so fields this build does not know are kept.
-    let mut definition: serde_json::Value = properties
-        .get(MATERIALIZED_VIEW_DEFINITION)
-        .and_then(|json| serde_json::from_str(json).ok())
-        .ok_or_else(unreadable)?;
-    let fields = definition.as_object_mut().ok_or_else(unreadable)?;
-    if let Some(enabled) = settings.auto_refresh_enabled {
-        fields.insert("auto_refresh_enabled".to_string(), enabled.into());
-    }
-    if let Some(seconds) = settings.auto_refresh_interval_seconds {
-        fields.insert("auto_refresh_interval_seconds".to_string(), seconds.into());
-    }
-    properties.insert(
-        MATERIALIZED_VIEW_DEFINITION.to_string(),
-        definition.to_string(),
-    );
-    table.set_properties(properties, version)?;
-    Ok(())
 }
 
 /// Whether `plan` maps each row of one source to its own output rows, so it
@@ -643,39 +547,38 @@ fn without_keys(
     Ok(left.build())
 }
 
-/// A view's sources as tables: those the caller already holds, and the rest looked up now.
+/// Open a view's sources for this refresh.
 ///
 /// Finding a table and opening it are each a round trip to the catalog's store,
 /// so the sources are looked up and opened at the same time. What follows
 /// compares their versions and plans the query over tables that are already open.
 ///
 /// A source that cannot be found is left out, and planning the query reports it.
-fn hold_sources(sess: &Session, loaded: &Loaded, definition: &Definition) -> Loaded {
+fn hold_sources(sess: &Session, definition: &Definition) -> Loaded {
     let hold = |source: &String| {
-        let table = loaded.get(source).cloned().or_else(|| {
-            // The name is the catalog's alias followed by the table's name in it.
-            let name = Identifier::from_sql(source, false).ok()?;
-            let catalog = sess.get_catalog(name.get(0)).ok()?;
-            let table = name.has_qualifier().then(|| name.drop(1))?;
-            catalog.get_table(&table).ok()
-        })?;
+        // The name is the catalog's alias followed by the table's name in it.
+        let name = Identifier::from_sql(source, false).ok()?;
+        let catalog = sess.get_catalog(name.get(0)).ok()?;
+        let table = name.has_qualifier().then(|| name.drop(1))?;
+        let table = catalog.get_table(&table).ok()?;
         // Opens the table. A table that cannot be opened says so when its version is compared
         // or its rows are planned.
         let _ = table.version();
         Some((source.clone(), table))
     };
-    let sources: Vec<&String> = definition.sources.keys().collect();
+    let sources = definition.sources.keys();
     // One source needs no other thread.
-    if let [source] = sources.as_slice() {
-        return hold(*source).into_iter().collect();
+    if sources.len() <= 1 {
+        return sources.filter_map(hold).collect();
     }
     without_interpreter(|| {
         std::thread::scope(|scope| {
             let hold = &hold;
-            let lookups: Vec<_> = sources
-                .into_iter()
-                .map(|source| scope.spawn(move || hold(source)))
-                .collect();
+            // Start all lookups before joining any of them.
+            let mut lookups = Vec::with_capacity(sources.len());
+            for source in sources {
+                lookups.push(scope.spawn(move || hold(source)));
+            }
             lookups
                 .into_iter()
                 .filter_map(|lookup| lookup.join().ok().flatten())
@@ -712,116 +615,6 @@ fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResu
         }
     }
     Ok(true)
-}
-
-/// What `refresh_all` did with one view.
-pub(crate) enum RefreshOutcome {
-    Refreshed,
-    /// Not refreshed, with the reason.
-    Skipped(String),
-    /// The refresh, or the check before it, failed with this error. The view keeps its rows.
-    Failed(String),
-}
-
-pub(crate) struct RefreshResult {
-    /// The view's alias-qualified name.
-    pub name: String,
-    pub outcome: RefreshOutcome,
-    /// How long the check and the refresh took.
-    pub seconds: f64,
-}
-
-/// Refreshes the materialized views of the current catalog, a view after the views it reads.
-///
-/// With `due_only`, a view is refreshed only if auto refresh is enabled for
-/// it, its interval has passed since its last refresh, and a source has
-/// changed since then. One view's failure does not stop the others.
-pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Vec<RefreshResult>> {
-    let (Some(alias), Some(catalog)) = (sess.current_catalog_alias(), sess.current_catalog()?)
-    else {
-        invalid_operation_err!(
-            "No catalog is currently set. Use 'USE <catalog>' to set a catalog."
-        );
-    };
-
-    let mut results = vec![];
-    let mut pending = IndexMap::new();
-    let mut unavailable = BTreeSet::new();
-    let mut loaded = Loaded::new();
-    for ident in catalog.list_tables(None)? {
-        let name = ident.qualify([alias.clone()]);
-        let definition = catalog
-            .get_table(&ident)
-            .map_err(PlannerError::from)
-            .and_then(|table| {
-                loaded.insert(name.to_string(), table.clone());
-                Ok(Definition::load(&name, &table)?.map(|definition| Found {
-                    table,
-                    definition,
-                    location: TableLocation {
-                        alias: alias.clone(),
-                        catalog: catalog.clone(),
-                        ident,
-                    },
-                }))
-            });
-        match definition {
-            Ok(Some(found)) => {
-                let full = false;
-                pending.insert(name.to_string(), Request { name, found, full });
-            }
-            Ok(None) => {}
-            Err(e) => {
-                unavailable.insert(name.to_string());
-                results.push(RefreshResult {
-                    name: name.to_string(),
-                    outcome: RefreshOutcome::Failed(e.to_string()),
-                    seconds: 0.0,
-                });
-            }
-        }
-    }
-
-    // Sources are qualified with the catalog alias used at creation.
-    // Keep independent views moving even if one dependency cannot be read.
-    for (name, outcome, seconds) in refresh_set(sess, pending, due_only, &unavailable, &loaded) {
-        results.push(RefreshResult {
-            name,
-            outcome: outcome.unwrap_or_else(|e| RefreshOutcome::Failed(e.to_string())),
-            seconds,
-        });
-    }
-    Ok(results)
-}
-
-fn not_due(name: &Identifier, definition: &Definition) -> SQLPlannerResult<Option<String>> {
-    if !definition.auto_refresh_enabled {
-        return Ok(Some("auto refresh is disabled".to_string()));
-    }
-    let interval = definition.auto_refresh_interval_seconds.unwrap_or(0);
-    let Ok(refreshed_at) = chrono::DateTime::parse_from_rfc3339(&definition.refreshed_at) else {
-        invalid_operation_err!(
-            "Materialized view {name} has an unreadable refresh time: {}",
-            definition.refreshed_at
-        );
-    };
-    let due_at = i64::try_from(interval)
-        .ok()
-        .and_then(chrono::TimeDelta::try_seconds)
-        .and_then(|duration| refreshed_at.checked_add_signed(duration))
-        .ok_or_else(|| {
-            PlannerError::invalid_operation("Refresh interval exceeds the supported date range")
-        })?;
-    if chrono::Utc::now() < due_at {
-        return Ok(Some(format!(
-            "refreshed at {}; the {interval} second interval ends at {}",
-            definition.refreshed_at,
-            due_at
-                .with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        )));
-    }
-    Ok(None)
 }
 
 /// A refresh must produce the columns the view already has.

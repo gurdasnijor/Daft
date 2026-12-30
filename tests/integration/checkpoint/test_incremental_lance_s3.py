@@ -34,20 +34,15 @@ def test_s3_incremental_refresh_in_child_namespace(minio_io_config):
             session.attach_catalog(catalog, alias="store")
             session.sql("""
                 CREATE TABLE src AS SELECT 1 AS id;
-                CREATE MATERIALIZED VIEW v WITH (incremental_key = 'id', auto_refresh_enabled = true)
+                CREATE MATERIALIZED VIEW v WITH (incremental_key = 'id')
                 AS SELECT id FROM store.src WHERE id > 0;
                 INSERT INTO src SELECT 2 AS id
             """)
-            view = session.open_materialized_view("v")
-            generation = view.definition["generation"]
-            (first,) = session.refresh_materialized_views()
-            assert first.status == "refreshed", first.detail
-            view.alter(auto_refresh_interval_seconds=0)
-            session.sql("INSERT INTO src SELECT 3 AS id")
-            (second,) = session.refresh_materialized_views()
-            assert second.status == "refreshed", second.detail
+            generation = json.loads(session.get_table("v").properties()["daft.mv.definition"])["generation"]
+            session.sql("REFRESH MATERIALIZED VIEW v")
+            session.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW v")
             session.sql("INSERT INTO src SELECT -1 AS id; REFRESH MATERIALIZED VIEW v")
-            before = view.definition
+            before = json.loads(session.get_table("v").properties()["daft.mv.definition"])
             assert before["sources"] == {"store.src": "4"}
             assert before["generation"] == generation
             assert config.key_id not in json.dumps(before)
@@ -57,7 +52,9 @@ def test_s3_incremental_refresh_in_child_namespace(minio_io_config):
         with daft.Session() as reopened:
             with daft.planning_config_ctx(default_io_config=minio_io_config):
                 reopened.attach_catalog(daft.Catalog.from_lance("dir", props, ns), alias="store")
-            assert reopened.open_materialized_view("v").definition == before
-            (unchanged,) = reopened.refresh_materialized_views()
-            assert unchanged.status == "skipped", unchanged.detail
+            table = reopened.get_table("v")
+            assert json.loads(table.properties()["daft.mv.definition"]) == before
+            version = table.version()
+            reopened.sql("REFRESH MATERIALIZED VIEW v")
+            assert reopened.get_table("v").version() == version
             assert reopened.sql("SELECT id FROM v ORDER BY id").to_pydict()["id"] == [1, 2, 3]

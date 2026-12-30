@@ -164,15 +164,6 @@ impl PyTable {
         Ok(self.0.replace(plan.builder, properties)?)
     }
 
-    #[pyo3(signature = (properties, expected_version=None))]
-    fn set_properties(
-        &self,
-        properties: IndexMap<String, String>,
-        expected_version: Option<String>,
-    ) -> PyResult<()> {
-        Ok(self.0.set_properties(properties, expected_version)?)
-    }
-
     #[pyo3(signature = (plan, **options))]
     fn append(&self, plan: PyLogicalPlanBuilder, options: Option<&Bound<PyDict>>) -> PyResult<()> {
         let options = Self::pydict_to_options(options)?;

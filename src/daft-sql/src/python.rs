@@ -59,30 +59,6 @@ pub fn sql_exec(
     }
 }
 
-/// One view's `(name, status, detail, seconds)`, where status is `refreshed`,
-/// `skipped` or `failed`.
-type RefreshRow = (String, &'static str, Option<String>, f64);
-
-/// Refreshes the materialized views of the session's current catalog.
-#[pyfunction]
-pub fn sql_refresh_materialized_views(
-    session: &PySession,
-    due_only: bool,
-) -> PyResult<Vec<RefreshRow>> {
-    use crate::materialized_view::{RefreshOutcome, refresh_all};
-    Ok(refresh_all(session.session(), due_only)?
-        .into_iter()
-        .map(|result| {
-            let (status, detail) = match result.outcome {
-                RefreshOutcome::Refreshed => ("refreshed", None),
-                RefreshOutcome::Skipped(reason) => ("skipped", Some(reason)),
-                RefreshOutcome::Failed(error) => ("failed", Some(error)),
-            };
-            (result.name, status, detail, result.seconds)
-        })
-        .collect())
-}
-
 #[pyfunction]
 pub fn sql_expr(sql: &str) -> PyResult<PyExpr> {
     let expr = crate::planner::sql_expr(sql)?;
