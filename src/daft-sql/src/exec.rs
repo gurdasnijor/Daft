@@ -8,6 +8,11 @@ use daft_logical_plan::{LogicalPlan, LogicalPlanBuilder};
 use daft_micropartition::MicroPartition;
 use daft_recordbatch::RecordBatch;
 use daft_session::Session;
+#[cfg(feature = "python")]
+use pyo3::Python;
+
+#[cfg(feature = "python")]
+pyo3::import_exception!(daft.catalog, TableAlreadyExistsError);
 
 use crate::{
     SQLPlanner,
@@ -166,17 +171,36 @@ fn execute_create_table(
         return Err(CatalogError::obj_already_exists("Table", name).into());
     }
 
-    match create_table.source {
-        TableSource::Schema(schema) => {
-            catalog.create_table(&ident, schema)?;
-        }
-        TableSource::View(plan) => {
-            // The catalog evaluates the query before it publishes the table.
-            catalog.create_table_as(&ident, plan.into(), Default::default())?;
-        }
+    let created = match create_table.source {
+        TableSource::Schema(schema) => catalog.create_table(&ident, schema).map(|_| ()),
+        // The catalog evaluates the query before it publishes the table.
+        TableSource::View(plan) => catalog
+            .create_table_as(&ident, plan.into(), Default::default())
+            .map(|_| ()),
+    };
+    match created {
+        Ok(()) => Ok(None),
+        // Another caller created the table after the check above. That table
+        // satisfies IF NOT EXISTS.
+        Err(e) if create_table.if_not_exists && is_table_already_exists_error(&e) => Ok(None),
+        Err(e) => Err(e.into()),
     }
+}
 
-    Ok(None)
+/// Returns true if the error indicates the table already exists.
+///
+/// Daft-native catalogs surface this as CatalogError::ObjectAlreadyExists
+/// (PyCatalogWrapper translates the typed TableAlreadyExistsError back into
+/// this variant).
+fn is_table_already_exists_error(e: &CatalogError) -> bool {
+    match e {
+        CatalogError::ObjectAlreadyExists { .. } => true,
+        #[cfg(feature = "python")]
+        CatalogError::PythonError { source } => {
+            Python::attach(|py| source.is_instance_of::<TableAlreadyExistsError>(py))
+        }
+        _ => false,
+    }
 }
 
 fn execute_show_tables(
