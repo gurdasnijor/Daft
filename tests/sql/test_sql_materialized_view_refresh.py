@@ -494,6 +494,17 @@ def test_a_failed_refresh_stops_the_script_after_its_group(sess: Session):
     assert ids(sess, "later") == [1, 2]
 
 
+def test_a_view_is_not_refreshed_over_a_view_whose_refresh_failed(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW lower AS SELECT id, tag(id) AS t FROM src")
+    sess.sql("CREATE MATERIALIZED VIEW upper AS SELECT id, tag(id) AS t FROM lower")
+    before = definition(sess, "upper")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
+    FAIL_ON.add(3)
+    with pytest.raises(Exception, match="tag failed on 3"):
+        sess.sql("REFRESH MATERIALIZED VIEW upper; REFRESH MATERIALIZED VIEW lower")
+    assert definition(sess, "upper") == before
+
+
 def test_a_missing_view_stops_the_group_before_any_refresh(sess: Session):
     sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
     sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")

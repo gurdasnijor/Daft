@@ -21,6 +21,7 @@ use crate::{
     error::{PlannerError, SQLPlannerResult},
     invalid_operation_err,
     statement::{CreateMaterializedView, MaterializedViewQuery, MaterializedViewSettings},
+    view_graph::ViewGraph,
 };
 
 /// Old readers must refuse incremental definitions instead of rebuilding them.
@@ -190,7 +191,8 @@ pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlann
 ///
 /// Views that do not read each other refresh at the same time. A view that
 /// reads another view of the group waits for it, whichever statement came
-/// first. Every view is resolved before any refresh starts.
+/// first, and is not refreshed if that refresh fails. Every view is resolved
+/// before any refresh starts.
 pub(crate) fn refresh_consecutive(
     sess: &Session,
     statements: Vec<(Identifier, bool)>,
@@ -210,73 +212,38 @@ pub(crate) fn refresh_consecutive(
 
 fn refresh_in_order(
     sess: &Session,
-    mut pending: IndexMap<String, (Identifier, Found, bool)>,
+    pending: IndexMap<String, (Identifier, Found, bool)>,
 ) -> SQLPlannerResult<()> {
-    while !pending.is_empty() {
-        let mut ready = ready_views(&pending, |(_, found, _)| &found.definition);
-        if ready.is_empty() {
-            // A cycle, which dropping and recreating a source can form. Keep the statements' order.
-            ready.extend(pending.keys().next().cloned());
+    let graph = ViewGraph::new(&pending, |(_, found, _)| &found.definition.sources);
+    let outcomes = graph.run(
+        pending,
+        |_, (name, found, full), failed_source| {
+            // A view is not refreshed over a view whose refresh just failed.
+            failed_source
+                .is_none()
+                .then(|| refresh_one(sess, &name, found, full, false))
+        },
+        |outcome| !matches!(outcome, Some(Ok(_))),
+    );
+    // Every refresh of the group has finished before the script stops on a failure.
+    let mut on_a_cycle = vec![];
+    let mut failure = None;
+    for (_, outcome) in outcomes {
+        match outcome {
+            Ok(Some(Err(error))) if failure.is_none() => failure = Some(error),
+            Ok(_) => {}
+            Err(view) => on_a_cycle.push(view),
         }
-        let together = ready
-            .iter()
-            .filter_map(|name| pending.shift_remove(name))
-            .collect();
-        // Every refresh of the group finishes before the script stops on a failure.
-        for outcome in run_together(together, |(name, found, full)| {
-            refresh_one(sess, &name, found, full, false)
-        }) {
-            outcome?;
-        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    // Dropping and recreating a source can make views read each other in a
+    // circle. Those keep the statements' order.
+    for (name, found, full) in on_a_cycle {
+        refresh_one(sess, &name, found, full, false)?;
     }
     Ok(())
-}
-
-/// The pending views that read no other pending view.
-fn ready_views<T>(
-    pending: &IndexMap<String, T>,
-    definition: impl Fn(&T) -> &Definition,
-) -> Vec<String> {
-    pending
-        .iter()
-        .filter(|(_, view)| {
-            !definition(view)
-                .sources
-                .keys()
-                .any(|source| pending.contains_key(source))
-        })
-        .map(|(name, _)| name.clone())
-        .collect()
-}
-
-/// Runs `run` on each item, at the same time when there is more than one.
-fn run_together<T: Send, R: Send>(items: Vec<T>, run: impl Fn(T) -> R + Sync) -> Vec<R> {
-    if items.len() < 2 {
-        return items.into_iter().map(run).collect();
-    }
-    let run = &run;
-    let together = move || {
-        std::thread::scope(|scope| {
-            let running: Vec<_> = items
-                .into_iter()
-                .map(|item| scope.spawn(move || run(item)))
-                .collect();
-            running
-                .into_iter()
-                .map(|refresh| {
-                    refresh
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Vec<R>>()
-        })
-    };
-    // A refresh calls Python, so this thread lets go of the interpreter while it waits.
-    #[cfg(feature = "python")]
-    let results = pyo3::Python::attach(|py| py.detach(together));
-    #[cfg(not(feature = "python"))]
-    let results = together();
-    results
 }
 
 /// Resolve the inputs after upstream views have finished and use the same
@@ -540,59 +507,41 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
 
     // Sources are qualified with the catalog alias used at creation.
     // Keep independent views moving even if one dependency cannot be read.
-    while !pending.is_empty() {
-        let ready = ready_views(&pending, |(_, found)| &found.definition);
-        if ready.is_empty() {
-            // Dropping and recreating a source under the same name can form a cycle.
-            results.extend(pending.into_keys().map(|name| RefreshResult {
-                name,
-                outcome: RefreshOutcome::Failed(
-                    "Blocked by a materialized view dependency cycle".into(),
-                ),
-                seconds: 0.0,
-            }));
-            break;
-        }
-        // Views that read no pending view do not read each other, so they refresh together.
-        let mut together = vec![];
-        for name in ready {
-            let Some((ident, found)) = pending.shift_remove(&name) else {
-                continue;
-            };
-            let blocked = found
-                .definition
-                .sources
-                .keys()
-                .find(|source| unavailable.contains(*source));
-            if let Some(source) = blocked {
-                results.push(RefreshResult {
-                    outcome: RefreshOutcome::Skipped(format!(
-                        "Dependency {source} failed or was blocked"
-                    )),
-                    name: name.clone(),
-                    seconds: 0.0,
-                });
-                unavailable.insert(name);
-            } else {
-                together.push((name, ident, found));
-            }
-        }
-        let refreshed = run_together(together, |(name, ident, found)| {
+    let graph = ViewGraph::new(&pending, |(_, found)| &found.definition.sources);
+    let unreadable = &unavailable;
+    let outcomes = graph.run(
+        pending,
+        |_, (ident, found), failed_source| {
             let started = std::time::Instant::now();
-            let outcome = refresh_one(sess, &ident, found, false, due_only)
-                .unwrap_or_else(|e| RefreshOutcome::Failed(e.to_string()));
-            RefreshResult {
-                name,
-                outcome,
-                seconds: started.elapsed().as_secs_f64(),
-            }
+            let dependency = failed_source.map(str::to_string).or_else(|| {
+                let mut sources = found.definition.sources.keys();
+                sources.find(|source| unreadable.contains(*source)).cloned()
+            });
+            let (outcome, blocks) = match dependency {
+                Some(source) => (
+                    RefreshOutcome::Skipped(format!("Dependency {source} failed or was blocked")),
+                    true,
+                ),
+                None => match refresh_one(sess, &ident, found, false, due_only) {
+                    Ok(outcome) => (outcome, false),
+                    Err(e) => (RefreshOutcome::Failed(e.to_string()), true),
+                },
+            };
+            (outcome, started.elapsed().as_secs_f64(), blocks)
+        },
+        |(_, _, blocks)| *blocks,
+    );
+    for (name, outcome) in outcomes {
+        // Dropping and recreating a source under the same name can form a cycle.
+        let (outcome, seconds, _) = outcome.unwrap_or_else(|_| {
+            let cycle = "Blocked by a materialized view dependency cycle";
+            (RefreshOutcome::Failed(cycle.into()), 0.0, true)
         });
-        for result in refreshed {
-            if matches!(result.outcome, RefreshOutcome::Failed(_)) {
-                unavailable.insert(result.name.clone());
-            }
-            results.push(result);
-        }
+        results.push(RefreshResult {
+            name,
+            outcome,
+            seconds,
+        });
     }
     Ok(results)
 }

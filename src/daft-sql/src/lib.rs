@@ -8,6 +8,7 @@ mod planner;
 mod schema;
 mod statement;
 mod table_provider;
+mod view_graph;
 
 pub use planner::*;
 #[cfg(feature = "python")]
