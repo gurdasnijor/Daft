@@ -702,10 +702,18 @@ def test_refresh_with_nothing_new_opens_no_table_the_catalog_holds(session, monk
 
 def test_select_asks_the_namespace_about_a_table_once(session, monkeypatch):
     s = session
-    _, lookups = count_lookups(s, monkeypatch)
-    assert s.sql("SELECT id FROM src ORDER BY id").to_pydict() == {"id": [1, 2]}
+    s.sql("CREATE TABLE other AS SELECT 5 AS id")
+    opened, lookups = count_lookups(s, monkeypatch)
+    assert s.sql("SELECT id FROM other").to_pydict() == {"id": [5]}
     # Naming the table finds it, and the read goes to the location that lookup returned.
-    assert lookups == [("describe_table", "src")]
+    assert lookups == [("describe_table", "other")]
+    # The catalog remembers where the table is, and a later statement opens it there.
+    assert s.sql("SELECT id FROM other").to_pydict() == {"id": [5]}
+    assert s.sql("SELECT count(*) AS n FROM other").to_pydict() == {"n": [1]}
+    assert lookups == [("describe_table", "other")]
+    # Counting the lookups found `src`.
+    assert s.sql("SELECT id FROM src ORDER BY id").to_pydict() == {"id": [1, 2]}
+    assert lookups == [("describe_table", "other")]
 
 
 def test_a_missing_table_is_reported_as_not_found(session):
