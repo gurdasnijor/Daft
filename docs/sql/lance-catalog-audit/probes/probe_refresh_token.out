@@ -1,0 +1,59 @@
+daft 0.7.26+sql.1798594267.g8dd684b2b1 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-main/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-main/daft_lance
+root: s3://audit/token-d321c5dd7648
+
+Part 1. Two refresh commits staged from the same view version, committed one after the other
+  A adds [3], B adds [3]: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v2
+  A adds [3], B adds [4]: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v2
+  A adds [3], B adds nothing: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v2
+  A adds nothing, B adds [3]: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2]; row ids [0, 1]; added since v1 []; last progress A; v2
+  A adds nothing, B adds nothing: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2]; row ids [0, 1]; added since v1 []; last progress A; v2
+  A adds [3, 3], two rows for one source key, B adds nothing: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2, 3, 3]; row ids [0, 1, 2, 3]; added since v1 [3, 3]; last progress A; v2
+
+Part 2. One refresh commit, after another writer committed since the version it read
+  after compaction (two commits), max_retries=20: committed as v5
+      rows [1, 2, 3, 9]; row ids [0, 1, 2, 3]; added since v2 [3]; last progress A; v5
+  after compaction (two commits), max_retries=0: committed as v5
+      rows [1, 2, 3, 9]; row ids [0, 1, 2, 3]; added since v2 [3]; last progress A; v5
+  after plain append, max_retries=20: REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Appen
+      rows [1, 2, 9]; row ids [0, 1, 2]; added since v1 [9]; last progress None; v2
+  after plain append, max_retries=0: REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Appen
+      rows [1, 2, 9]; row ids [0, 1, 2]; added since v1 [9]; last progress None; v2
+  after schema metadata change, as ALTER MATERIALIZED VIEW makes, max_retries=20: committed as v3
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v3
+  after schema metadata change, as ALTER MATERIALIZED VIEW makes, max_retries=0: committed as v3
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v3
+  after index creation, max_retries=20: committed as v3
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v3
+  after index creation, max_retries=0: committed as v3
+      rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A; v3
+  after overwrite, as REFRESH ... FULL makes, max_retries=20: REFUSED CommitConflictError: Incompatible transaction: This Update transaction is incompatible with concurrent transaction Overwrite at ver
+      rows [7]; row ids [2]; added since v1 [7]; last progress None; v2
+  after overwrite, as REFRESH ... FULL makes, max_retries=0: REFUSED CommitConflictError: Incompatible transaction: This Update transaction is incompatible with concurrent transaction Overwrite at ver
+      rows [7]; row ids [2]; added since v1 [7]; last progress None; v2
+  after merge_insert by another writer, no constant key, max_retries=20: REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2, 8]; row ids [0, 1, 2]; added since v1 [8]; last progress None; v2
+  after merge_insert by another writer, no constant key, max_retries=0: REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      rows [1, 2, 8]; row ids [0, 1, 2]; added since v1 [8]; last progress None; v2
+
+Part 3. A claim before the work
+  empty constant-key commit as a claim: A committed as v2; B REFUSED CommitConflictError: Retryable commit conflict for version 2: This Update transaction was preempted by concurrent transaction Updat
+      what a third refresher reads at v2: {'claim': 'A, source versions 4..7'}
+      A then publishes from its claim: committed as v3; rows [1, 2, 3]; row ids [0, 1, 2]; added since v1 [3]; last progress A published; v3
+  update_config of one key from two handles at v1: A committed as v2; B REFUSED OSError: Incompatible transaction: This UpdateConfig transaction is incompatible with concurrent transaction UpdateConf; config now {'refresh.claim': 'A'}
+  tags.create of one name by two writers, one after the other: A created the tag; B REFUSED ValueError: Ref conflict error: tag refresh-claim already exists
+
+Part 4. S3 requests per commit (0 on a store without a counter), and wall time
+  view of 1 fragment(s): claim (empty constant-key commit)                      5 requests    0.02 s  committed as v2
+  view of 1 fragment(s): write 1 row and commit with the constant key           8 requests    0.04 s  committed as v3
+  view of 1 fragment(s): plain append of 1 row                                  6 requests    0.03 s
+  view of 1 fragment(s): today's keyed merge_insert of 1 row, with its open     7 requests    0.02 s  committed as v2
+  view of 40 fragment(s): claim (empty constant-key commit)                     5 requests    0.02 s  committed as v41
+  view of 40 fragment(s): write 1 row and commit with the constant key          8 requests    0.04 s  committed as v42
+  view of 40 fragment(s): plain append of 1 row                                 6 requests    0.04 s
+  view of 40 fragment(s): today's keyed merge_insert of 1 row, with its open   46 requests    0.06 s  committed as v41

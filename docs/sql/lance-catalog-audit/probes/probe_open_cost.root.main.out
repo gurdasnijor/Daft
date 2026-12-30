@@ -1,0 +1,191 @@
+daft 0.7.26+sql.1798587811.gb6c62c75b3 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+layout: root  root: s3://audit/opencost-root-811c9805a531
+namespace property names: ['root', 'storage.access_key_id', 'storage.allow_http', 'storage.allow_invalid_certificates', 'storage.connect_timeout', 'storage.endpoint_url', 'storage.region', 'storage.secret_access_key']
+table uri: s3://audit/opencost-root-811c9805a531/one.lance
+
+===== 1. primitives, table with 1 fragment =====
+
+ok   namespace table_exists: 0.01s local wall  result=context=None
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 1  {'table_exists': 1}
+   dataset opens: 0  {}
+
+ok   namespace describe_table: 0.00s local wall  result=s3://audit/opencost-root-811c9805a531/one.lance
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 1  {'describe_table': 1}
+   dataset opens: 0  {}
+
+ok   lance.dataset(uri) latest, no namespace: 0.05s local wall  result=1
+   S3 requests received: 2  {'GET': 1, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+
+ok   lance.dataset(uri, version=1) pinned, no namespace: 0.03s local wall  result=1
+   S3 requests received: 2  {'GET': 2}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+
+ok   lance.dataset(namespace_client=, table_id=) latest: 0.03s local wall  result=1
+   S3 requests received: 3  {'GET': 1, 'LIST': 2}
+   namespace calls: 1  {'describe_table': 1}
+   dataset opens: 1  {'probe': 1}
+
+ok   LanceCatalog._has_table: 0.01s local wall  result=True
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 1  {'table_exists': 1}
+   dataset opens: 0  {}
+
+ok   LanceCatalog.get_table (no table method called): 0.01s local wall  result=one
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 1  {'table_exists': 1}
+   dataset opens: 0  {}
+
+ok   LanceCatalog.get_table(...).version(): 0.05s local wall  result=1
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 1, 'table_exists': 1}
+   dataset opens: 1  {'__lance.py:version:371': 1}
+
+ok   LanceCatalog.get_table(...).schema(): 0.06s local wall  result=['id']
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 1, 'table_exists': 1}
+   dataset opens: 1  {'__lance.py:schema:214': 1}
+
+ok   LanceCatalog.get_table(...).properties(): 0.03s local wall  result={}
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 1, 'table_exists': 1}
+   dataset opens: 1  {'__lance.py:properties:218': 1}
+
+===== 2. an existing handle =====
+
+ok   handle.version: 0.00s local wall  result=1
+   S3 requests received: 0  {}
+   namespace calls: 0  {}
+   dataset opens: 0  {}
+
+ok   handle.schema: 0.00s local wall  result=['id']
+   S3 requests received: 0  {}
+   namespace calls: 0  {}
+   dataset opens: 0  {}
+
+ok   handle.latest_version: 0.01s local wall  result=1
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 0  {}
+
+ok   handle.checkout_latest(): 0.01s local wall  result=
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 0  {}
+
+ok   handle.read_transaction(handle.version): 0.01s local wall  result=dbe80a56-ae13-4618-8e5d-96ffb9b2deb1
+   S3 requests received: 1  {'GET': 1}
+   namespace calls: 0  {}
+   dataset opens: 0  {}
+
+ok   handle.count_rows(): 0.00s local wall  result=10
+   S3 requests received: 0  {}
+   namespace calls: 0  {}
+   dataset opens: 0  {}
+
+===== 3. upstream daft-lance #86: one shared lance.Session per process =====
+
+ok   first open with shared session (latest): 0.02s local wall  result=1
+   S3 requests received: 2  {'GET': 1, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+
+ok   second open with shared session (latest): 0.02s local wall  result=1
+   S3 requests received: 1  {'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+
+ok   third open with shared session (pinned v1): 0.02s local wall  result=1
+   S3 requests received: 1  {'GET': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+
+ok   namespace open with shared session (latest): 0.05s local wall  result=1
+   S3 requests received: 2  {'LIST': 2}
+   namespace calls: 1  {'describe_table': 1}
+   dataset opens: 1  {'probe': 1}
+
+===== 4. the connector's open: is the table described twice? =====
+
+ok   construct_lance_dataset_handle(namespace triple): 0.06s local wall  result=1
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 2}
+   dataset opens: 1  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+
+ok   construct_lance_dataset_handle(uri): 0.02s local wall  result=1
+   S3 requests received: 2  {'GET': 1, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+   opens in order (caller, version asked -> obtained):
+      daft_lance/utils.py:construct_lance_dataset_handle:213  None -> 1
+
+===== 5. a full scan, by fragment count =====
+
+ok   read_lance(namespace).collect(), 1 fragments: 0.14s local wall  result=10
+   S3 requests received: 8  {'GET': 4, 'LIST': 4}
+   namespace calls: 3  {'describe_table': 3}
+   dataset opens: 2  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1, 'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 1}
+
+ok   read_lance(uri).collect(), 1 fragments: 0.06s local wall  result=10
+   S3 requests received: 5  {'GET': 4, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 2  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1, 'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 1}
+
+ok   read_lance(namespace) planned, not run, 1 fragments: 0.05s local wall  result=['id']
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 2}
+   dataset opens: 1  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   lance.dataset(uri).to_table(), 1 fragments (PyLance alone): 0.03s local wall  result=10
+   S3 requests received: 3  {'GET': 2, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+   SUMMARY fragments=1: namespace scan 8 requests / 2 opens / 3 describes; uri scan 5 / 2 opens; plan only 4; PyLance alone 3
+
+ok   read_lance(namespace).collect(), 4 fragments: 0.07s local wall  result=40
+   S3 requests received: 20  {'GET': 13, 'LIST': 7}
+   namespace calls: 6  {'describe_table': 6}
+   dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 4, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   read_lance(uri).collect(), 4 fragments: 0.03s local wall  result=40
+   S3 requests received: 14  {'GET': 13, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 4, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   read_lance(namespace) planned, not run, 4 fragments: 0.01s local wall  result=['id']
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 2}
+   dataset opens: 1  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   lance.dataset(uri).to_table(), 4 fragments (PyLance alone): 0.02s local wall  result=40
+   S3 requests received: 6  {'GET': 5, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+   SUMMARY fragments=4: namespace scan 20 requests / 5 opens / 6 describes; uri scan 14 / 5 opens; plan only 4; PyLance alone 6
+
+ok   read_lance(namespace).collect(), 16 fragments: 0.17s local wall  result=160
+   S3 requests received: 68  {'GET': 49, 'LIST': 19}
+   namespace calls: 18  {'describe_table': 18}
+   dataset opens: 17  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 16, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   read_lance(uri).collect(), 16 fragments: 0.07s local wall  result=160
+   S3 requests received: 50  {'GET': 49, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 17  {'daft_lance/namespace.py:open_dataset_from_open_kwargs:388': 16, 'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   read_lance(namespace) planned, not run, 16 fragments: 0.04s local wall  result=['id']
+   S3 requests received: 4  {'GET': 1, 'LIST': 3}
+   namespace calls: 2  {'describe_table': 2}
+   dataset opens: 1  {'daft_lance/utils.py:construct_lance_dataset_handle:213': 1}
+
+ok   lance.dataset(uri).to_table(), 16 fragments (PyLance alone): 0.03s local wall  result=160
+   S3 requests received: 18  {'GET': 17, 'LIST': 1}
+   namespace calls: 0  {}
+   dataset opens: 1  {'probe': 1}
+   SUMMARY fragments=16: namespace scan 68 requests / 17 opens / 18 describes; uri scan 50 / 17 opens; plan only 4; PyLance alone 18

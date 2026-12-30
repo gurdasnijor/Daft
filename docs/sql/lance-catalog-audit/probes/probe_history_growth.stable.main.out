@@ -1,0 +1,37 @@
+daft 0.7.26+sql.1798587811.gb6c62c75b3 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+root: s3://audit/growth-ffd832b32210
+source created by: stable   source.has_stable_row_ids: True
+
+round  insert  pass(1 new row)  opens  describes  pass(unchanged)  select_v  view_version  view_fragments  ckpt_objects  ckpt_bytes  pass_wall_s
+    1      36              151     13         17               68        26             2               2             5        2744         0.55
+    2      33              168     13         17               71        32             3               3             8        4772         0.65
+    3      33              184     13         17               74        38             4               4            11        6800         0.48
+    4      33              201     13         17               77        44             5               5            14        8828         0.37
+    5      33              218     13         17               80        50             6               6            17       10856         0.54
+   10      33              303     13         17               95        80            11              11            32       20996         0.67
+   15      33              388     13         17              110       110            16              16            47       31136         1.05
+   20      33              473     13         17              125       140            21              21            62       41276         0.75
+   25      33              558     13         17              140       170            26              26            77       51416         0.78
+   30      33              643     13         17              155       200            31              31            92       61556         0.78
+   35      33              728     13         17              170       230            36              36           107       71696         0.97
+   40      33              813     13         17              185       260            41              41           122       81836          0.9
+
+GROWTH per round over 39 rounds: pass with one new row +16.97 requests, unchanged pass +3.00, SELECT +6.00, INSERT -0.08, checkpoint objects +3.00
+Round 1: pass 151 requests. Round 40: pass 813 requests.
+
+Last pass with one new row, by request type: {'GET': 624, 'LIST': 182, 'PUT': 7}
+Last pass, namespace calls: {'describe_table': 17, 'list_tables': 1, 'table_exists': 5}
+Last pass, dataset opens by caller:
+     3  __lance.py:properties:218
+     3  daft_lance/utils.py:construct_lance_dataset_handle:213
+     1  __lance.py:version:371
+     1  __lance.py:schema:214
+     1  __lance.py:_incremental_scan:271
+     1  __lance.py:_publish_incremental:352
+     1  daft_lance/lance_data_sink.py:_absorb_existing_dataset:358
+     1  daft_lance/namespace.py:open_dataset_from_open_kwargs:388
+     1  daft_lance/lance_data_sink.py:_finalize_checkpointed:774
+
+Checkpoint prefix: 122 objects in 41 checkpoints. Key files per checkpoint, oldest first:
+   [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+   staged-file objects per checkpoint: [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
