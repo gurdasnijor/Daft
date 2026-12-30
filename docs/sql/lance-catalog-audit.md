@@ -15,7 +15,7 @@ A third is an error path that hangs: when the S3 endpoint accepts connections an
 
 The rest are cost and consistency findings with an upstream mechanism available for each.
 
-**Status.** Findings 1 and 2 have a fix in draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), measured below under each finding on the same local server. It also removes the checkpoint-store cause of finding 8. It is not merged and not run against a real object store. Findings 3 to 7, 9 and 10 are open.
+**Status.** Findings 1 and 2 are fixed by [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), merged into `main` at `8dd684b2b` on the captain's instruction, and measured below under each finding on the same local server. It also removes the checkpoint-store cause of finding 8. It has not been run against a real object store. Findings 3 to 7, 9 and 10 are open.
 
 | # | Finding | Severity |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ The rest are cost and consistency findings with an upstream mechanism available 
 | --- | --- |
 | Daft fork | `main` `b6c62c75b` (current `main` `09708a8b1` differs only in CI files and the README), Depot CI wheel `0.7.26+sql.1798587811.gb6c62c75b3`, Python sources from this worktree |
 | PR 15 | [gurdasnijor/Daft#15](https://github.com/gurdasnijor/Daft/pull/15), Depot CI wheel `0.7.26+sql.1798589747.gcc74d6a6d2` (code at `651647c55`) |
-| PR 19 | [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), Depot CI wheel `0.7.26+pr` built from `653a9611f`, the merge of `f3d428220` into `main` `09708a8b1` |
+| PR 19 | [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), Depot CI wheel `0.7.26+pr` built from `732774cfc`, the merge of its head `68a7f993c` into `main` `b34461199`. `main` `8dd684b2b` is the same merge of the same two commits. |
 | Connector | `gurdasnijor/daft-lance` `732e89b` (the pinned `eefc4ab` plus CI and README changes only) |
 | Libraries | PyLance 15.0.0, lance-namespace 0.13.0, PyArrow 25.0.1 |
 | Upstream Daft | fork point `50b3f1208` (2026-09-11) and `origin/main` `865feff8c` (2026-11-08). Each reference says which. |
@@ -93,7 +93,7 @@ So with the view's key column declared as its Lance primary key and the refresh 
 
 **What the primary key does not cover.** Lance refuses the second commit only when both add the same key ([`probe_merge_insert_races.out`](lance-catalog-audit/probes/probe_merge_insert_races.out), PyLance alone, local disk). Two `merge_insert` commits from the same version that add different keys, or of which one adds nothing, both commit, with `max_retries=0` as with the default. For a refresh this means: a refresher with no rows to add does not conflict with another, and when the one that read the older source version commits last, the view records the older version. The next refresh evaluates the source rows between the two versions again and adds none of them twice. A full replacement after a concurrent `merge_insert` is refused at `max_retries=0` and replaces the table at the default; a `merge_insert` after a concurrent replacement is refused either way.
 
-**Fix: draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19).** The view's `incremental_key` column is declared as its Lance primary key and a refresh publishes with `merge_insert`, its rows and its new source version in one commit. Same probe, same server, PR 19 wheel:
+**Fix: [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), merged.** The view's `incremental_key` column is declared as its Lance primary key and a refresh publishes with `merge_insert`, its rows and its new source version in one commit. Same probe, same server, PR 19 wheel:
 
 | Each writer runs | View | Trials with wrong rows | What the writers reported |
 | --- | --- | --- | --- |
@@ -101,7 +101,7 @@ So with the view's key column declared as its Lance primary key and the refresh 
 | scheduled pass | incremental | **0 of 10** | one `refreshed`, one `failed` with the same message |
 | `REFRESH MATERIALIZED VIEW v` | full | 0 of 10 | one `ok`, one `CommitConflictError` |
 
-Outputs: [`probe_two_writers.refresh.pr19.out`](lance-catalog-audit/probes/probe_two_writers.refresh.pr19.out), [`.pass.pr19.out`](lance-catalog-audit/probes/probe_two_writers.pass.pr19.out), [`.full.pr19.out`](lance-catalog-audit/probes/probe_two_writers.full.pr19.out). The fix changes what `incremental_key` means: it must be a non-null column of the view, the view keeps one row per key, and a later source row whose key the view holds is evaluated and then not added.
+Outputs: [`probe_two_writers.refresh.pr19.out`](lance-catalog-audit/probes/probe_two_writers.refresh.pr19.out), [`.pass.pr19.out`](lance-catalog-audit/probes/probe_two_writers.pass.pr19.out), [`.full.pr19.out`](lance-catalog-audit/probes/probe_two_writers.full.pr19.out). The fix changes what `incremental_key` means: it must be a non-null column of the view, and a later source row whose key the view holds is evaluated and then not added. The key is not otherwise enforced: creating the view and `REFRESH ... FULL` store every row the query yields, duplicates included, and two rows with the same new key in one refresh are both added.
 
 LanceDB's own materialized view refresh (commit `738d02a`, `rust/lancedb/src/materialized_view/refresh.rs`) uses the same Lance conflict check with one constant key per view in the commit's inserted-rows filter, which needs no key column in the data. PyLance 15.0.0 exposes that filter read-only (`lance.InsertedRowsFilter` has only a private constructor), so it is not available to this catalog without private API or Rust.
 
@@ -144,7 +144,7 @@ The remaining +17 per refresh on the stable curve is not separated by cause here
 
 **Decided by the captain on 2026-12-30** (relayed by the SQL views agent): create every table with stable row IDs; take progress from the source version the view's commit already records, not from the key store; require a stable key and do not keep a slower path for sources without stable row IDs.
 
-**Fix: draft [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19).** Every table is created with stable row IDs, a refresh reads Lance `delta` rows since the recorded source version, and the checkpoint store is no longer used by views. Same probe, same server, PR 19 wheel, source from `CREATE TABLE AS` ([`probe_history_growth.sql.pr19.out`](lance-catalog-audit/probes/probe_history_growth.sql.pr19.out)):
+**Fix: [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), merged.** Every table is created with stable row IDs, a refresh reads Lance `delta` rows since the recorded source version, and the checkpoint store is no longer used by views. Same probe, same server, PR 19 wheel, source from `CREATE TABLE AS` ([`probe_history_growth.sql.pr19.out`](lance-catalog-audit/probes/probe_history_growth.sql.pr19.out)):
 
 | | Round 1 | Round 10 | Round 20 | Round 40 | Per round |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -300,6 +300,8 @@ Two consequences by reading, neither run here:
 **Upstream.** Daft's pattern for table creation options is `properties` on `create_table`; `PaimonCatalog._create_table` takes `primary_keys` that way (`daft/catalog/__paimon.py:90-97` at `origin/main`). With every table created with stable row IDs (finding 2) no user-facing property is needed for that flag. A view's key column would be declared through the same route if finding 1 is fixed with a Lance primary key.
 
 ## Checked and found sound
+
+- **A source table created by LanceDB.** Recast's upload tables are to be declared as LanceDB pydantic models and created by LanceDB. With `lancedb` 0.43.0b18 (Lance 17.0.0-beta.7) creating, appending to, compacting (`optimize()`) and deleting from the source, and Daft on PyLance 15.0.0 reading it, the PR 19 wheel creates an incremental view, picks up each append with a direct `REFRESH` and with a scheduled pass, follows the source through LanceDB's compaction, does not add a source row whose key the view holds, and after a delete in the source refuses with "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL". LanceDB writes its own primary key as `lance-schema:unenforced-primary-key:position`, which this path does not read. Local disk, a few rows, one process at a time: [`probe_lancedb_source.pr19.out`](lance-catalog-audit/probes/probe_lancedb_source.pr19.out).
 
 - Two concurrent refreshes of a **full** view: Lance refuses the second commit, the view is correct (finding 1, row 4).
 - Views chained in one scheduled pass (full over full over source; full over incremental over source) refresh every link in that pass, on main and on PR 15.

@@ -1,0 +1,29 @@
+daft 0.7.26+pr  pylance 15.0.0  root lancedbsource_xite3vuh
+
+lancedb 0.43.0b18  create     source version 3, 2 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  create     ok
+        source: version 3, stable row IDs True, 1 fragments. view: version 1, ids [1, 2], recorded {'home.uploads': '3'}
+lancedb 0.43.0b18  add:3      source version 4, 3 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  refresh    ok
+        source: version 4, stable row IDs True, 2 fragments. view: version 2, ids [1, 2, 3], recorded {'home.uploads': '4'}
+daft    0.7.26+pr  refresh    ok
+        source: version 4, stable row IDs True, 2 fragments. view: version 2, ids [1, 2, 3], recorded {'home.uploads': '4'}
+lancedb 0.43.0b18  add:4,5    source version 5, 5 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+lancedb 0.43.0b18  optimize   source version 7, 5 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  refresh    ok
+        source: version 7, stable row IDs True, 1 fragments. view: version 3, ids [1, 2, 3, 4, 5], recorded {'home.uploads': '7'}
+lancedb 0.43.0b18  add:6      source version 8, 6 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  pass       [('home.v', 'refreshed', None)]
+        source: version 8, stable row IDs True, 2 fragments. view: version 4, ids [1, 2, 3, 4, 5, 6], recorded {'home.uploads': '8'}
+lancedb 0.43.0b18  add:2      source version 9, 7 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  refresh    ok
+        source: version 9, stable row IDs True, 3 fragments. view: version 5, ids [1, 2, 3, 4, 5, 6], recorded {'home.uploads': '9'}
+lancedb 0.43.0b18  delete:1   source version 10, 6 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+lancedb 0.43.0b18  add:7      source version 11, 7 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  refresh    FAILED InvalidSQLException: Invalid operation: Python error: ValueError: Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL
+        source: version 11, stable row IDs True, 4 fragments. view: version 5, ids [1, 2, 3, 4, 5, 6], recorded {'home.uploads': '9'}
+daft    0.7.26+pr  full       ok
+        source: version 11, stable row IDs True, 4 fragments. view: version 6, ids [2, 2, 3, 4, 5, 6, 7], recorded {'home.uploads': '11'}
+lancedb 0.43.0b18  add:8      source version 12, 8 rows, id metadata {b'lance-schema:unenforced-primary-key:position': b'1'}
+daft    0.7.26+pr  refresh    ok
+        source: version 12, stable row IDs True, 5 fragments. view: version 7, ids [2, 2, 3, 4, 5, 6, 7, 8], recorded {'home.uploads': '12'}
