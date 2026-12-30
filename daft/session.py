@@ -110,7 +110,12 @@ class MaterializedView:
         return self.table.read()
 
     def refresh(self, *, full: bool = False) -> None:
-        """Refresh the view in its configured mode. Use full=True to rebuild all rows."""
+        """Refreshes the view if a source table has changed since its last refresh.
+
+        A view whose sources are unchanged is left as it is. Use full=True to
+        rebuild all rows whatever the sources say, for example after changing a
+        function the query calls.
+        """
         suffix = " FULL" if full else ""
         self._session.sql(f"REFRESH MATERIALIZED VIEW {self._name}{suffix}")
 
@@ -673,15 +678,18 @@ class Session:
 
         With `due_only`, a view is refreshed only when all of these hold:
         auto refresh is enabled for it, its interval has passed since its last
-        refresh, and a source has changed version since then. A source that
-        has no versions, such as a memory table, always counts as changed. A
-        view that is skipped is not written to.
+        refresh, and a source has changed since then. A source that has no
+        versions, such as a memory table, always counts as changed. A view
+        that is skipped is not written to.
+
+        Without `due_only`, each view is refreshed as `REFRESH MATERIALIZED
+        VIEW` refreshes it: a view whose sources are unchanged is still skipped.
 
         If a refresh fails, its dependents are skipped and independent views
         continue. Check the status and detail on each result.
 
         Args:
-            due_only (bool): refresh only the views that are due. False refreshes every view.
+            due_only (bool): refresh only the views that are due. False ignores the schedule settings.
 
         Returns:
             list[MaterializedViewRefresh]: one result per view, in the order they were handled

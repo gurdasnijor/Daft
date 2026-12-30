@@ -90,8 +90,14 @@ One JSON value, kept with the table under the key `daft.mv.definition`:
   incremental append commits its definition as a transaction property.
   `ALTER` changes settings in the schema and leaves the row position in
   the last data transaction. The catalog reads the two together.
-- Incremental definitions use format 2. In addition to `incremental_key`,
-  `source_snapshot` identifies the source transaction at the pinned version.
+- `source_snapshots` maps each source that reports one to what identifies its
+  history at the recorded version: in Lance, the transaction that wrote that
+  version. A refresh skips a view only while each source is at its recorded
+  version and snapshot, so a table dropped and created again counts as
+  changed. An incremental view also starts its read of the added rows there.
+- Incremental definitions use format 2 and hold `incremental_key`. One written
+  before `source_snapshots` holds its one source's snapshot as
+  `source_snapshot` until its next refresh.
 - `generation` is a random id that changes on create and on every rebuild. A
   rebuild replaces every row, so a reader that follows the view's changes must
   start over. Incremental appends and settings changes keep the generation.
@@ -376,6 +382,9 @@ They rebuild in full. A view has one of two refresh modes:
 | --- | --- | --- |
 | Incremental | `incremental_key` is set, and the query maps the rows of its tables, joined or not | Add results for the keys the view does not hold |
 | Rebuild | Everything else Daft can plan, including `GROUP BY` and windows | Run the whole query and overwrite |
+
+In either mode a refresh does nothing while every source is at the version and
+snapshot the view recorded. `FULL` runs the whole query whatever the sources say.
 
 LanceDB's open-source module draws the same line, more tightly. Read at commit
 `6f56438`, `rust/lancedb/src/materialized_view`:

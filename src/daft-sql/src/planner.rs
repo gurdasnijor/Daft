@@ -171,6 +171,8 @@ pub(crate) struct ResolvedSources {
     /// Catalog tables by alias-qualified name, each with the version it had
     /// before its scan was planned.
     pub tables: BTreeMap<String, Option<String>>,
+    /// Those tables as the query read them, by the same names.
+    pub read: HashMap<String, daft_catalog::TableRef>,
     pub locations: Vec<daft_session::TableLocation>,
     /// Temporary tables, session views and bound DataFrames, which a later
     /// refresh in another session cannot read.
@@ -364,6 +366,9 @@ impl SQLPlanner<'_> {
                 match location {
                     Some(location) => {
                         sources.tables.insert(location.qualified_name(), version);
+                        sources
+                            .read
+                            .insert(location.qualified_name(), table.clone());
                         sources.locations.push(location);
                     }
                     None => sources.session_only.push(name_str),

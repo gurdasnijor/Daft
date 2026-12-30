@@ -56,6 +56,72 @@ def definition(s: Session, name: str = "v") -> dict:
     return json.loads(s.get_table(name).properties()[DEFINITION])
 
 
+def test_refresh_leaves_a_view_whose_sources_have_not_changed(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id, tag(id) AS t FROM src")
+    created = definition(sess)
+    CALLS.clear()
+    sess.sql("REFRESH MATERIALIZED VIEW v")
+    if not is_lance(sess):
+        # A memory table has no versions, so the view cannot tell and rebuilds.
+        assert sorted(CALLS) == [1, 2]
+        return
+    assert CALLS == []
+    assert definition(sess) == created
+    assert sess.get_table("v").version() == "1"
+
+    sess.sql("REFRESH MATERIALIZED VIEW v FULL")
+    assert sorted(CALLS) == [1, 2]
+    assert definition(sess)["generation"] != created["generation"]
+
+    CALLS.clear()
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s; REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW v")
+    assert sorted(CALLS) == [1, 2, 3]
+    assert rows(sess)["t"] == ["row-1", "row-2", "row-3"]
+
+
+def test_refresh_leaves_the_views_that_read_an_unchanged_view(sess: Session):
+    sess.sql("""
+        CREATE TABLE other AS SELECT 1 AS id;
+        CREATE MATERIALIZED VIEW v AS SELECT id FROM src;
+        CREATE MATERIALIZED VIEW above AS SELECT v.id, tag(v.id) AS t FROM v JOIN other o ON o.id = v.id
+    """)
+    CALLS.clear()
+    sess.sql("REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW above")
+    if is_lance(sess):
+        assert CALLS == []
+        assert [sess.get_table(name).version() for name in ("v", "above")] == ["1", "1"]
+    # A change to either table the upper view reads, directly or through the lower view, refreshes it.
+    sess.sql("INSERT INTO other SELECT 2 AS id; REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW above")
+    assert rows(sess, "above") == {"id": [1, 2], "t": ["row-1", "row-2"]}
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s; INSERT INTO other SELECT 3 AS id")
+    sess.sql("REFRESH MATERIALIZED VIEW above; REFRESH MATERIALIZED VIEW v")
+    assert rows(sess, "above") == {"id": [1, 2, 3], "t": ["row-1", "row-2", "row-3"]}
+
+
+def test_refresh_rebuilds_over_a_source_created_again_at_the_same_version(sess: Session):
+    sess.sql("""
+        CREATE TABLE one AS SELECT 1 AS id;
+        CREATE TABLE two AS SELECT 1 AS id, 'a' AS s;
+        CREATE MATERIALIZED VIEW v AS SELECT one.id, two.s FROM one JOIN two ON one.id = two.id
+    """)
+    if is_lance(sess):
+        assert definition(sess)["sources"] == {"home.one": "1", "home.two": "1"}
+        assert sorted(definition(sess)["source_snapshots"]) == ["home.one", "home.two"]
+    sess.sql("DROP TABLE two; CREATE TABLE two AS SELECT 1 AS id, 'b' AS s")
+    sess.sql("REFRESH MATERIALIZED VIEW v")
+    assert rows(sess) == {"id": [1], "s": ["b"]}
+    if is_lance(sess):
+        assert definition(sess)["sources"] == {"home.one": "1", "home.two": "1"}
+
+
+def test_refresh_rebuilds_a_view_that_reads_no_table(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT 1 AS id")
+    created = definition(sess)
+    assert created["sources"] == {}
+    sess.sql("REFRESH MATERIALIZED VIEW v")
+    assert definition(sess)["generation"] != created["generation"]
+
+
 def test_create_is_stale_until_refresh(sess: Session):
     assert sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id, upper(s) AS s FROM src WHERE id > 0") is None
     assert rows(sess) == {"id": [1, 2], "s": ["A", "B"]}

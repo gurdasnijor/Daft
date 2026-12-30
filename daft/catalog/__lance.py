@@ -310,9 +310,11 @@ class LanceTable(Table):
                 progress = json.loads(raw) if raw else {}
                 if progress.get("generation") != header["generation"]:
                     raise ValueError("View changed outside incremental refresh, cannot determine progress")
-                # A view records a source snapshot only while one table reports the rows added to it.
+                # The schema holds what the last rebuild read. A refresh records only
+                # the snapshots its sources report, so none of the rebuild's carry over.
+                header.pop("source_snapshots", None)
                 header.pop("source_snapshot", None)
-                for field in ("sources", "source_snapshot", "refreshed_at"):
+                for field in ("sources", "source_snapshots", "source_snapshot", "refreshed_at"):
                     if field in progress:
                         header[field] = progress[field]
                 result[MATERIALIZED_VIEW_DEFINITION] = json.dumps(header)

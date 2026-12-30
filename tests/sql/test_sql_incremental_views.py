@@ -177,7 +177,8 @@ def test_view_over_a_join_calls_its_function_for_new_keys_only(session):
         SELECT s.id, track_id(s.id) AS seen, l.label FROM src s JOIN labels l ON s.id = l.id
     """)
     assert sorted(CALLS) == [1, 2]
-    assert "source_snapshot" not in definition(s)
+    # Each source's identity is recorded, so the view can tell when one is created again.
+    assert sorted(definition(s)["source_snapshots"]) == ["home.labels", "home.src"]
     CALLS.clear()
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == []

@@ -6,7 +6,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    panic::resume_unwind,
+    sync::{Arc, Mutex},
 };
 
 use daft_catalog::{Identifier, MATERIALIZED_VIEW_DEFINITION, TableRef, error::CatalogError};
@@ -50,8 +51,13 @@ pub(crate) struct Definition {
     pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_key: Option<String>,
-    /// What identifies the one source at its recorded version, when the next
-    /// refresh can ask that source for the rows added since.
+    /// What identifies each source's history at its recorded version, for the
+    /// tables that report it. A table dropped and created again can be back at
+    /// the same version, and differs here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_snapshots: BTreeMap<String, String>,
+    /// Where an incremental view over one table kept that table's snapshot
+    /// before `source_snapshots`. Read from such a view until its next refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot: Option<String>,
 }
@@ -65,6 +71,7 @@ impl Definition {
         Ok(Self {
             format: FORMAT,
             incremental_key: None,
+            source_snapshots: BTreeMap::new(),
             source_snapshot: None,
             query: query.text.clone(),
             catalog: sess.current_catalog_alias(),
@@ -78,13 +85,48 @@ impl Definition {
     }
 
     /// The definition after a refresh that replaced the rows with the result of `query`.
+    ///
+    /// It holds no source snapshots yet: see [`Self::record_snapshots`].
     fn rebuilt(&self, query: &MaterializedViewQuery) -> Self {
         Self {
             refreshed_at: now(),
             sources: query.sources.clone(),
+            source_snapshots: BTreeMap::new(),
+            source_snapshot: None,
             generation: new_generation(),
             ..self.clone()
         }
+    }
+
+    /// The snapshot recorded for `source` at its recorded version.
+    fn snapshot_of(&self, source: &str) -> Option<&str> {
+        let recorded = self.source_snapshots.get(source).map(String::as_str);
+        recorded.or_else(|| match self.sources.len() {
+            1 => self.source_snapshot.as_deref(),
+            _ => None,
+        })
+    }
+
+    /// Records what identifies each source `query` read, at the version it was
+    /// read, for the sources that have no snapshot here yet.
+    ///
+    /// A table that cannot report one is left out, and a later refresh compares
+    /// its version alone.
+    fn record_snapshots(&mut self, query: &MaterializedViewQuery) {
+        let unrecorded: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(source, _)| !self.source_snapshots.contains_key(*source))
+            .filter_map(|(source, version)| {
+                Some((source.clone(), query.read.get(source)?, version.as_deref()?))
+            })
+            .collect();
+        // Each snapshot is a read of the table's history.
+        let snapshots = at_once(unrecorded, |(source, table, version)| {
+            Some((source, table.snapshot(version).ok()??))
+        });
+        self.source_snapshots
+            .extend(snapshots.into_iter().flatten());
     }
 
     fn to_json(&self) -> String {
@@ -145,6 +187,42 @@ struct Found {
 /// version or schema costs no further round trip to storage.
 type Loaded = HashMap<String, TableRef>;
 
+/// At most this many round trips to a catalog's store wait at the same time.
+const AT_ONCE: usize = 16;
+
+/// Runs `work` on every item, several at the same time, and returns the results
+/// in the order of the items.
+///
+/// For work that waits on a catalog's store, where finding a table, opening it
+/// and reading its history are each a round trip.
+fn at_once<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    // One item needs no other thread.
+    if items.len() < 2 {
+        return items.into_iter().map(work).collect();
+    }
+    let workers = items.len().min(AT_ONCE);
+    let waiting = Mutex::new(items.into_iter().enumerate());
+    let take = || waiting.lock().ok()?.next();
+    let mut results: Vec<(usize, R)> = without_interpreter(|| {
+        std::thread::scope(|scope| {
+            let run = || {
+                let mut finished = vec![];
+                while let Some((position, item)) = take() {
+                    finished.push((position, work(item)));
+                }
+                finished
+            };
+            let running: Vec<_> = (0..workers).map(|_| scope.spawn(run)).collect();
+            running
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap_or_else(|panic| resume_unwind(panic)))
+                .collect()
+        })
+    });
+    results.sort_by_key(|(position, _)| *position);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Resolves `name` as tables are resolved, and requires a materialized view there.
 fn find(sess: &Session, name: &Identifier) -> SQLPlannerResult<Found> {
     let (table, location) = sess.locate_table(name)?;
@@ -196,6 +274,7 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
             );
         }
     }
+    definition.record_snapshots(&query);
     let properties = IndexMap::from([(
         MATERIALIZED_VIEW_DEFINITION.to_string(),
         definition.to_json(),
@@ -308,28 +387,29 @@ fn refresh_one(
         return Ok(RefreshOutcome::Skipped(reason));
     }
     // Planning the query alone would find and open the sources one after
-    // another. A refresh that adds nothing when no source has moved compares
-    // their versions first and plans only on a change.
+    // another. A view is up to date while every source is the table the view
+    // last read, at the version it read, so a refresh compares those first, and
+    // plans and writes only on a change. FULL rebuilds the view whatever its
+    // sources say.
     let held = hold_sources(sess, loaded, &definition);
-    let skips_unchanged = due_only || (definition.incremental_key.is_some() && !full);
-    if skips_unchanged && sources_unchanged(&held, &definition)? {
+    let unchanged = if definition.sources.is_empty() {
+        // A view that reads no table cannot tell. A scheduled pass leaves it
+        // as it is, and REFRESH rebuilds it.
+        due_only
+    } else {
+        sources_unchanged(&held, &definition)?
+    };
+    if !full && unchanged {
         return Ok(RefreshOutcome::Skipped(
             "no source has changed since the last refresh".into(),
         ));
     }
     // The query reads the sources this refresh already holds.
     let mut query = plan_query(sess, name, &definition, &held)?;
-    let unchanged =
-        query.sources == definition.sources && query.sources.values().all(Option::is_some);
-    if due_only && unchanged && definition.incremental_key.is_none() {
-        return Ok(RefreshOutcome::Skipped(
-            "no source has changed since the last refresh".into(),
-        ));
-    }
     check_schema(name, table.schema()?.as_ref(), query.plan.schema().as_ref())?;
+    let mut next = definition.rebuilt(&query);
 
     if definition.incremental_key.is_some() {
-        let mut next = definition.rebuilt(&query);
         if !full {
             next.generation.clone_from(&definition.generation);
         }
@@ -340,12 +420,7 @@ fn refresh_one(
             (!full).then_some(&definition),
             &held,
         )?;
-        // A source dropped and created again can be back at the same version.
-        if !full && unchanged && next.source_snapshot == definition.source_snapshot {
-            return Ok(RefreshOutcome::Skipped(
-                "no source has changed since the last refresh".into(),
-            ));
-        }
+        next.record_snapshots(&query);
         let plan = match reads {
             Reads::All { why } if !full => {
                 let key = next.incremental_key.as_deref().expect("checked above");
@@ -363,12 +438,10 @@ fn refresh_one(
         table.publish_incremental(plan.into(), &definition.to_json(), &next.to_json(), full)?;
         return Ok(RefreshOutcome::Refreshed);
     }
+    next.record_snapshots(&query);
     // Keep whatever else the table stores, and replace the definition with the rows.
     let mut properties = table.properties()?;
-    properties.insert(
-        MATERIALIZED_VIEW_DEFINITION.to_string(),
-        definition.rebuilt(&query).to_json(),
-    );
+    properties.insert(MATERIALIZED_VIEW_DEFINITION.to_string(), next.to_json());
     table.replace(query.plan.into(), properties)?;
     Ok(RefreshOutcome::Refreshed)
 }
@@ -523,7 +596,6 @@ fn bind_incremental_source(
     previous: Option<&Definition>,
     loaded: &Loaded,
 ) -> SQLPlannerResult<Reads> {
-    next.source_snapshot = None;
     let all = |why: &str| Ok(Reads::All { why: why.into() });
     let maps_one_source = maps_rows_of_one_source(&query.plan)?;
     let [source] = query.locations.as_slice() else {
@@ -541,18 +613,18 @@ fn bind_incremental_source(
     };
     let prior = previous.and_then(|old| {
         let start = old.sources.get(&name)?.as_deref()?;
-        Some((start, old.source_snapshot.as_deref()?))
+        Some((start, old.snapshot_of(&name)?))
     });
     let key = next
         .incremental_key
         .as_deref()
         .expect("incremental key checked by caller");
-    let table = match loaded.get(&name) {
+    let table = match query.read.get(&name).or_else(|| loaded.get(&name)) {
         Some(table) => table.clone(),
         None => source.catalog.get_table(&source.ident)?,
     };
     let (added, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
-    next.source_snapshot = Some(snapshot);
+    next.source_snapshots.insert(name, snapshot);
     match added {
         // Without a prior read the table returns every row, which is what a
         // new or rebuilt view evaluates and not what a refresh adds.
@@ -664,36 +736,20 @@ fn hold_sources(sess: &Session, loaded: &Loaded, definition: &Definition) -> Loa
         let _ = table.version();
         Some((source.clone(), table))
     };
-    let sources: Vec<&String> = definition.sources.keys().collect();
-    // One source needs no other thread.
-    if let [source] = sources.as_slice() {
-        return hold(*source).into_iter().collect();
-    }
-    without_interpreter(|| {
-        std::thread::scope(|scope| {
-            let hold = &hold;
-            let lookups: Vec<_> = sources
-                .into_iter()
-                .map(|source| scope.spawn(move || hold(source)))
-                .collect();
-            lookups
-                .into_iter()
-                .filter_map(|lookup| lookup.join().ok().flatten())
-                .collect()
-        })
-    })
+    let held = at_once(definition.sources.keys().collect(), hold);
+    held.into_iter().flatten().collect()
 }
 
-/// Whether every source of a view is loaded and still at the version the view last read.
+/// Whether every source of a view is loaded, at the version the view last read,
+/// and the table the view read.
 ///
-/// False whenever that cannot be told from `loaded`, which leaves the decision
-/// to planning the query. A view that recorded its source's snapshot compares
-/// that too: a source dropped and created again can reach the same version
-/// number.
+/// False whenever that cannot be told from `loaded`: a source was not found,
+/// or has no versions. A source dropped and created again can reach the same
+/// version number, so each source whose snapshot the view recorded is compared
+/// by that too. A view written before snapshots were recorded compares
+/// versions alone until its next refresh.
 fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResult<bool> {
-    if definition.sources.is_empty() {
-        return Ok(false);
-    }
+    let mut recorded_snapshots = vec![];
     for (source, recorded) in &definition.sources {
         let (Some(table), Some(recorded)) = (loaded.get(source), recorded) else {
             return Ok(false);
@@ -701,13 +757,16 @@ fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResu
         if table.version()?.as_deref() != Some(recorded.as_str()) {
             return Ok(false);
         }
+        if let Some(snapshot) = definition.snapshot_of(source) {
+            recorded_snapshots.push((table, recorded.as_str(), snapshot));
+        }
     }
-    if definition.source_snapshot.is_some() {
-        let mut sources = definition.sources.iter();
-        let (Some((source, Some(version))), None) = (sources.next(), sources.next()) else {
-            return Ok(false);
-        };
-        if loaded[source].snapshot(version)? != definition.source_snapshot {
+    // Each snapshot is a read of the table's history.
+    let compare = |(table, version, snapshot): (&TableRef, &str, &str)| -> SQLPlannerResult<bool> {
+        Ok(table.snapshot(version)?.as_deref() == Some(snapshot))
+    };
+    for same in at_once(recorded_snapshots, compare) {
+        if !same? {
             return Ok(false);
         }
     }

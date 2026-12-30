@@ -166,6 +166,8 @@ pub struct MaterializedViewQuery {
     pub plan: Select,
     /// Catalog tables the query read, by alias-qualified name, with their versions.
     pub sources: std::collections::BTreeMap<String, Option<String>>,
+    /// Those tables as the query read them, by the same names.
+    pub read: HashMap<String, daft_catalog::TableRef>,
     pub locations: Vec<daft_session::TableLocation>,
 }
 
@@ -558,6 +560,7 @@ impl SQLPlanner<'_> {
         let plan = self.plan_select(&query);
         let ResolvedSources {
             tables,
+            read,
             locations,
             session_only,
         } = self.take_sources();
@@ -572,6 +575,7 @@ impl SQLPlanner<'_> {
             text: text.to_string(),
             plan,
             sources: tables,
+            read,
             locations,
         })
     }

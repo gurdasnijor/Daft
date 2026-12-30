@@ -23,6 +23,7 @@ SHOW MATERIALIZED VIEWS [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
 | `<name>`  | The view's name. It is resolved like a table name in `CREATE TABLE`, so an unqualified name goes to the current catalog and namespace. |
 | `<query>` | A `SELECT` over catalog tables. It can call functions attached to the session. |
 | `<setting>` | `incremental_key` on creation, plus `auto_refresh_enabled` (default `false`) and `auto_refresh_interval_seconds` (a nonnegative whole number). |
+| `FULL` | Rebuild the view even if no source has changed. Without it, a refresh leaves a view alone while its sources are unchanged. |
 
 ## Examples
 
@@ -39,10 +40,16 @@ Read it like any table.
 SELECT * FROM frame_captions WHERE caption LIKE '%dog%';
 ```
 
-Rows added to `frames` do not appear until the view is refreshed.
+Rows added to `frames` do not appear until the view is refreshed. A refresh of a view whose source tables have not changed does nothing.
 
 ```sql
 REFRESH MATERIALIZED VIEW frame_captions;
+```
+
+Rebuild the view whatever its sources say, for example after changing a function the query calls.
+
+```sql
+REFRESH MATERIALIZED VIEW frame_captions FULL;
 ```
 
 List the views in the current catalog and namespace, then drop one.
@@ -105,7 +112,7 @@ A key whose rows the query leaves out after calling a function has no row in the
 
 Aggregation, ordering, limits, windows and subqueries in an incremental view are refused, because their values change as rows arrive. Put them in a regular view or table that the incremental view reads.
 
-An unchanged source skips the write: the refresh compares each source's version with the one the view recorded before it plans the query, so it calls no function and does not check the query against the session. When a source advances but the refresh has no rows to add, Daft commits the new source position with no new data fragments.
+An unchanged source skips the write, as it does for every materialized view: see [Behavior](#behavior). When a source advances but the refresh has no rows to add, Daft commits the new source position with no new data fragments.
 
 A refresh adds its rows and its progress to the view in one Lance commit. The first population and `FULL` collect the result before publication and start a new generation. An incremental refresh keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest refresh.
 
@@ -189,17 +196,25 @@ view.alter(auto_refresh_interval_seconds=900)
 
 - `auto_refresh_enabled` is true,
 - `auto_refresh_interval_seconds` have passed since the view's `refreshed_at`. With no interval set, this always holds,
-- a source table's version differs from the one recorded at the last refresh.
+- a source table has changed since the last refresh, as for `REFRESH`: see [Behavior](#behavior).
 
-A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check opens each table in the catalog once, compares source versions, and plans a query only when a source has changed. An incremental view also confirms that its source is still the table it read, with one read of that table's history. A view whose sources have not moved is not planned, so a problem that only planning finds, such as a function missing from the session or missing checkpoints, is reported at the first pass after a source changes.
+A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view whose query reads no table is left as it is: refresh it with `REFRESH`. A view that is skipped is not written to. The check opens each table in the catalog once.
 
 Each view returns a status, elapsed time and a reason for a skip or failure. Daft refreshes a view as soon as the views it reads have finished, and views that do not read each other at the same time. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
 
-Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for one pass. Incremental views keep their normal refresh mode. The caller must select the same catalog alias and attach the functions used by the views.
+Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for one pass. It refreshes each view as `REFRESH` does: a view whose sources have not changed is still skipped, and an incremental view adds only its new rows. The caller must select the same catalog alias and attach the functions used by the views.
 
 ## Behavior
 
-**A regular refresh runs the whole query again** and replaces every row of the view. A query that calls a model calls it for every source row on each rebuild.
+**A refresh does nothing while the sources are unchanged.** The view records the version of each catalog table its query read. A refresh opens those tables, at the same time, and compares their versions with the recorded ones before it plans the query. If none has moved, the view is not written to, no function is called and the query is not checked against the session, so a problem that only planning finds, such as a function missing from the session, is reported at the first refresh after a source changes. Databricks, Snowflake and BigQuery refresh the same way. Three cases always run the query:
+
+- `REFRESH ... FULL`. Use it when something other than a source table changed: a function the query calls, a model behind it, or files the query reads directly.
+- A source with no versions, such as a memory table, because the view cannot tell.
+- `REFRESH` of a view whose query reads no catalog table.
+
+A source table that was dropped and created again can be back at the version the view recorded. In Lance the view also records which transaction wrote each source version, and a refresh compares that with one read of the table's history, so such a table counts as changed. A view last refreshed before Daft recorded this compares versions alone until its next rebuild.
+
+**A regular refresh that runs replaces every row.** It runs the whole query again, so a query that calls a model calls it for every source row on each rebuild. Use `incremental_key` for a view that computes each row once.
 
 **A failed refresh changes nothing.** If the query fails, the view keeps the rows and definition it had. In Lance, the rows and the definition are replaced in one commit, so a reader sees the old result or the new one.
 
@@ -213,7 +228,7 @@ Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for
 
 **The columns are fixed.** If the query would now produce different columns or types, for example because a source table changed, the refresh fails and names the columns. Create a view under a new name to change them.
 
-**Each rebuild is a new generation.** The definition holds a `generation` id that changes on create and on every rebuild. It also records `refreshed_at` and the version each source table had when it was read, for catalogs that have versions.
+**Each rebuild is a new generation.** The definition holds a `generation` id that changes on create and on every rebuild. It also records `refreshed_at` and, for catalogs that have versions, the version each source table had when it was read (`sources`) and what identifies the table's history at that version (`source_snapshots`).
 
 ## Catalog support
 
@@ -223,7 +238,7 @@ Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for
 | Lance (`Catalog.from_lance`) | Yes | Rebuilds store the definition in schema metadata. Incremental appends store it in transaction properties. LanceDB sees a plain table. |
 | Others | No | `CREATE MATERIALIZED VIEW` fails, because the catalog cannot store the definition. |
 
-A catalog adds support by implementing `Table.properties`, `Table._replace`, `Table._set_properties` (for `ALTER`) and the `properties` argument of `Catalog._create_table_as`. Scheduled refresh skips unchanged sources only for tables that implement `Table.version`.
+A catalog adds support by implementing `Table.properties`, `Table._replace`, `Table._set_properties` (for `ALTER`) and the `properties` argument of `Catalog._create_table_as`. A refresh skips unchanged sources only for tables that implement `Table.version`. A table that also implements `Table._snapshot` is recognized when it was dropped and created again.
 
 ## Limitations
 
