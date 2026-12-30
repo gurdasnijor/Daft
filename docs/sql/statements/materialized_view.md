@@ -173,7 +173,7 @@ view.alter(auto_refresh_interval_seconds=900)
 
 A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check reads table properties and plans eligible queries. Incremental views also verify source identity and checkpoint availability.
 
-Each view returns a status, elapsed time and a reason for a skip or failure. Daft processes views in dependency order. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
+Each view returns a status, elapsed time and a reason for a skip or failure. Daft refreshes a view as soon as the views it reads have finished, and views that do not read each other at the same time. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
 
 Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for one pass. Incremental views keep their normal refresh mode. The caller must select the same catalog alias and attach the functions used by the views.
 
@@ -186,6 +186,8 @@ Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for
 **The view is read-only.** `INSERT INTO`, `Table.append` and `Table.overwrite` refuse a materialized view. `DROP MATERIALIZED VIEW` refuses a table that is not one.
 
 **The query reads catalog tables.** A temporary table, a session view or a DataFrame bound from Python is rejected, because another session could not find it at the next refresh. A `WITH` clause inside the query is fine. A view can read another materialized view; refresh the one it reads first.
+
+**A script's `REFRESH` statements are one set of views.** Daft collects the views a script names until its next statement of another kind, then refreshes them by what they read: a view starts as soon as the views of the set it reads have finished, and views that do not read each other refresh at the same time, so two views that call models over the same table take as long as the slower one. The order of the statements does not matter, and a view named twice is refreshed once (rebuilt if either statement says `FULL`). A statement of another kind, such as an `INSERT`, ends the set, because it can change what a later refresh reads. The script continues when every view of the set has finished. If a refresh fails, the views of the set that read it are not refreshed, the others still finish and keep their results, and then the script stops with the first error. A name that is not a materialized view stops the script before any refresh starts. Views of the set that read each other in a cycle, which dropping and recreating a view can produce, fail without being evaluated. The scheduled pass orders the views of the catalog the same way.
 
 **Names keep their meaning.** The view stores the query text along with the current catalog and namespace at creation. A refresh resolves unqualified names against those, whatever `USE` is in effect. The refreshing session must attach the same catalogs under the same names, and the same functions. Only function names are stored, so a refresh uses whatever function the session has attached under each name.
 

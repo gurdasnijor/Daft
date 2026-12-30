@@ -21,6 +21,7 @@ use crate::{
     error::{PlannerError, SQLPlannerResult},
     invalid_operation_err,
     statement::{CreateMaterializedView, MaterializedViewQuery, MaterializedViewSettings},
+    view_graph::ViewGraph,
 };
 
 /// Old readers must refuse incremental definitions instead of rebuilding them.
@@ -180,10 +181,87 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
     Ok(())
 }
 
-/// REFRESH MATERIALIZED VIEW <name> [FULL]
-pub(crate) fn refresh(sess: &Session, name: &Identifier, full: bool) -> SQLPlannerResult<()> {
-    refresh_one(sess, name, find(sess, name)?, full, false)?;
-    Ok(())
+/// A view to refresh, and whether to rebuild it.
+struct Request {
+    name: Identifier,
+    found: Found,
+    full: bool,
+}
+
+/// REFRESH MATERIALIZED VIEW <name> [FULL], for the views a script names before
+/// its next statement of another kind.
+///
+/// The views are refreshed as one set: see [`refresh_set`]. A view named twice
+/// is refreshed once, in full if either statement asks for it. Every view is
+/// resolved before any refresh starts, and every refresh has finished before
+/// the first failure is returned.
+pub(crate) fn refresh(sess: &Session, statements: Vec<(Identifier, bool)>) -> SQLPlannerResult<()> {
+    let mut views = IndexMap::new();
+    for (name, full) in statements {
+        let found = find(sess, &name)?;
+        views
+            .entry(found.location.qualified_name())
+            .and_modify(|request: &mut Request| request.full |= full)
+            .or_insert(Request { name, found, full });
+    }
+    let results = refresh_set(sess, views, false, &BTreeSet::new());
+    let failure = results
+        .into_iter()
+        .find_map(|(_, outcome, _)| outcome.err());
+    failure.map_or(Ok(()), Err)
+}
+
+/// Refreshes a set of views, keyed by qualified name: each as soon as the
+/// views of the set it reads have finished, and views that do not read each
+/// other at the same time.
+///
+/// A view is skipped when a view it reads failed or was skipped for that
+/// reason, or is in `unreadable`. Views of the set that read each other in a
+/// cycle fail without being evaluated, and so do the views that read them.
+/// Each view comes back with its outcome and the seconds it took, in the
+/// order the views finished.
+fn refresh_set(
+    sess: &Session,
+    views: IndexMap<String, Request>,
+    due_only: bool,
+    unreadable: &BTreeSet<String>,
+) -> Vec<(String, SQLPlannerResult<RefreshOutcome>, f64)> {
+    let graph = ViewGraph::new(&views, |request| &request.found.definition.sources);
+    let outcomes = graph.run(
+        views,
+        |_, Request { name, found, full }, failed_source| {
+            let started = std::time::Instant::now();
+            let dependency = failed_source.map(str::to_string).or_else(|| {
+                let mut sources = found.definition.sources.keys();
+                sources.find(|source| unreadable.contains(*source)).cloned()
+            });
+            // A view is not refreshed over one that failed, or was skipped for that reason.
+            let (outcome, blocks) = match dependency {
+                Some(source) => {
+                    let reason = format!("Dependency {source} failed or was blocked");
+                    (Ok(RefreshOutcome::Skipped(reason)), true)
+                }
+                None => {
+                    let outcome = refresh_one(sess, &name, found, full, due_only);
+                    let failed = outcome.is_err();
+                    (outcome, failed)
+                }
+            };
+            (outcome, started.elapsed().as_secs_f64(), blocks)
+        },
+        |(_, _, blocks)| *blocks,
+    );
+    outcomes
+        .into_iter()
+        .map(|(name, outcome)| {
+            // Dropping and recreating a source under the same name can form a cycle.
+            let (outcome, seconds, _) = outcome.unwrap_or_else(|_| {
+                let cycle = "Blocked by a materialized view dependency cycle";
+                (Err(PlannerError::invalid_operation(cycle)), 0.0, true)
+            });
+            (name, outcome, seconds)
+        })
+        .collect()
 }
 
 /// Resolve the inputs after upstream views have finished and use the same
@@ -431,7 +509,8 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
             });
         match definition {
             Ok(Some(found)) => {
-                pending.insert(name.to_string(), (name, found));
+                let full = false;
+                pending.insert(name.to_string(), Request { name, found, full });
             }
             Ok(None) => {}
             Err(e) => {
@@ -447,47 +526,11 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
 
     // Sources are qualified with the catalog alias used at creation.
     // Keep independent views moving even if one dependency cannot be read.
-    while !pending.is_empty() {
-        let ready = pending.values().position(|(_, found)| {
-            !found
-                .definition
-                .sources
-                .keys()
-                .any(|source| pending.contains_key(source))
-        });
-        let Some((name, (ident, found))) = ready.and_then(|i| pending.shift_remove_index(i)) else {
-            // Dropping and recreating a source under the same name can form a cycle.
-            results.extend(pending.into_keys().map(|name| RefreshResult {
-                name,
-                outcome: RefreshOutcome::Failed(
-                    "Blocked by a materialized view dependency cycle".into(),
-                ),
-                seconds: 0.0,
-            }));
-            break;
-        };
-        let started = std::time::Instant::now();
-        let outcome = if let Some(source) = found
-            .definition
-            .sources
-            .keys()
-            .find(|s| unavailable.contains(*s))
-        {
-            unavailable.insert(name.clone());
-            RefreshOutcome::Skipped(format!("Dependency {source} failed or was blocked"))
-        } else {
-            match refresh_one(sess, &ident, found, false, due_only) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    unavailable.insert(name.clone());
-                    RefreshOutcome::Failed(e.to_string())
-                }
-            }
-        };
+    for (name, outcome, seconds) in refresh_set(sess, pending, due_only, &unavailable) {
         results.push(RefreshResult {
             name,
-            outcome,
-            seconds: started.elapsed().as_secs_f64(),
+            outcome: outcome.unwrap_or_else(|e| RefreshOutcome::Failed(e.to_string())),
+            seconds,
         });
     }
     Ok(results)
