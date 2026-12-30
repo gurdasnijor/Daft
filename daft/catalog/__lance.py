@@ -206,7 +206,12 @@ class LanceTable(Table):
         return self.table_id[-1]
 
     def _dataset(self, version: int | None = None) -> lance.LanceDataset:
-        """The table as this object first saw it, or as its own last write left it."""
+        """The table as this object first saw it, or as its own last write left it.
+
+        `schema`, `properties`, `version` and `read` all answer from it, so one
+        object never describes two versions. Get the table again to see what
+        others have committed since.
+        """
         if self._handle is None:
             self._handle = lance.dataset(
                 namespace_client=self.catalog.client,
@@ -429,6 +434,9 @@ class LanceTable(Table):
             dataset.update_schema_metadata(dict(properties), replace=True)
 
     def read(self, **options: Any) -> DataFrame:
+        if self._handle is not None:
+            # The version this object reports is the version it reads.
+            options.setdefault("version", self._handle.version)
         return read_lance(
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,

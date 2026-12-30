@@ -302,6 +302,25 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
 
 
+def test_held_table_reads_the_version_it_reports(session):
+    s = session
+    held = s.get_table("src")
+    assert held.version() == "1"
+    other = s.get_table("src")._dataset()
+    other.insert(daft.from_pydict({"id": [3]}).to_arrow().cast(other.schema))
+    other.add_columns({"extra": "id + 1"})
+
+    assert held.version() == "1"
+    assert held.schema().column_names() == ["id"]
+    assert held.read().to_pydict() == {"id": [1, 2]}
+    # A statement looks the table up again.
+    assert s.sql("SELECT * FROM src ORDER BY id").to_pydict() == {"id": [1, 2, 3], "extra": [2, 3, 4]}
+    # The object's own write moves it forward.
+    held.append(daft.from_pydict({"id": [4], "extra": [5]}))
+    assert held.version() == "4"
+    assert sorted(held.read().to_pydict()["id"]) == [1, 2, 3, 4]
+
+
 def test_oversized_interval_never_panics(session):
     session.sql("""
         CREATE MATERIALIZED VIEW a WITH (

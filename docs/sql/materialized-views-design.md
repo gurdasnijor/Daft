@@ -333,7 +333,10 @@ cron. The call lists the views in the current catalog, applies the rule above
 and refreshes the due ones in dependency order, a view after the views it
 reads. It returns a status for each view. Failed dependencies block their
 descendants, independent views continue and cycles are reported. A skipped
-check writes nothing. The check plans queries and can read transaction history.
+check writes nothing. A view is planned only when a source has moved, so a
+pass validates a view only then: a function missing from the scheduler's
+session, a temporary table shadowing a source or missing checkpoints is
+reported as `failed` at the first pass after new data, and as `skipped` before.
 
 Alternatives considered:
 
