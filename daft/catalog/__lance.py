@@ -479,7 +479,11 @@ class LanceTable(Table):
 
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
-        self._write(df, "overwrite", properties)
+        try:
+            self._write(df, "overwrite", properties)
+        except lance.commit.CommitConflictError as exc:
+            # Lance refuses an overwrite when another has replaced the table since this one read it.
+            raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
 
     def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
         definition = json.loads(properties.get(MATERIALIZED_VIEW_DEFINITION, "{}"))
