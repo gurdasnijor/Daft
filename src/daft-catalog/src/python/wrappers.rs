@@ -355,7 +355,7 @@ impl Table for PyTableWrapper {
         generation: &str,
         version: &str,
         previous: Option<(&str, &str)>,
-    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+    ) -> CatalogResult<(Option<LogicalPlanBuilder>, String)> {
         Python::attach(|py| {
             let table = self.0.bind(py);
             if !table.hasattr(intern!(py, "_incremental_scan"))? {
@@ -367,12 +367,15 @@ impl Table for PyTableWrapper {
                 intern!(py, "_incremental_scan"),
                 (key, generation, version, previous),
             )?;
-            let (df, snapshot): (Bound<PyAny>, String) = result.extract()?;
+            let (df, snapshot): (Option<Bound<PyAny>>, String) = result.extract()?;
+            let Some(df) = df else {
+                return Ok((None, snapshot));
+            };
             let builder = df
                 .getattr(intern!(py, "_builder"))?
                 .getattr(intern!(py, "_builder"))?;
             let builder: PyRef<PyLogicalPlanBuilder> = builder.extract().map_err(PyErr::from)?;
-            Ok((builder.builder.clone(), snapshot))
+            Ok((Some(builder.builder.clone()), snapshot))
         })
     }
 

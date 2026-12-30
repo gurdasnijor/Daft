@@ -12,7 +12,7 @@ use std::{
 use daft_catalog::{Identifier, MATERIALIZED_VIEW_DEFINITION, TableRef, error::CatalogError};
 use daft_core::prelude::Schema;
 use daft_dsl::{Expr, ExprRef};
-use daft_logical_plan::{LogicalPlan, LogicalPlanRef};
+use daft_logical_plan::{JoinOptions, JoinType, LogicalPlan, LogicalPlanBuilder, LogicalPlanRef};
 use daft_session::{Session, TableLocation};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,8 @@ pub(crate) struct Definition {
     pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_key: Option<String>,
+    /// What identifies the one source at its recorded version, when the next
+    /// refresh can ask that source for the rows added since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot: Option<String>,
 }
@@ -114,7 +116,7 @@ impl Definition {
         let definition: Self = serde_json::from_value(value).map_err(|e| invalid(e.to_string()))?;
         let incremental = definition.format == INCREMENTAL_FORMAT;
         if incremental != definition.incremental_key.is_some()
-            || incremental != definition.source_snapshot.is_some()
+            || (!incremental && definition.source_snapshot.is_some())
         {
             return Err(invalid("inconsistent incremental view definition".into()));
         }
@@ -320,25 +322,26 @@ fn refresh_one(
         if !full {
             next.generation.clone_from(&definition.generation);
         }
-        bind_incremental_source(
+        let added_only = bind_incremental_source(
             &location.catalog,
             &mut query,
             &mut next,
             (!full).then_some(&definition),
             &held,
         )?;
-        // Validate the source transaction UUID even when the version is unchanged.
-        if !full && unchanged {
+        // A source dropped and created again can be back at the same version.
+        if !full && unchanged && next.source_snapshot == definition.source_snapshot {
             return Ok(RefreshOutcome::Skipped(
                 "no source has changed since the last refresh".into(),
             ));
         }
-        table.publish_incremental(
-            query.plan.into(),
-            &definition.to_json(),
-            &next.to_json(),
-            full,
-        )?;
+        let plan = if full || added_only {
+            LogicalPlanBuilder::from(query.plan)
+        } else {
+            let key = next.incremental_key.as_deref().expect("checked above");
+            without_held_keys(query.plan, &table, key)?
+        };
+        table.publish_incremental(plan, &definition.to_json(), &next.to_json(), full)?;
         return Ok(RefreshOutcome::Refreshed);
     }
     // Keep whatever else the table stores, and replace the definition with the rows.
@@ -414,15 +417,16 @@ pub(crate) fn alter(
     Ok(())
 }
 
-/// Only unary row transformations can run on a subset of the source.
-fn with_scan(plan: &LogicalPlan, scan: &LogicalPlanRef) -> SQLPlannerResult<LogicalPlanRef> {
+/// Whether `plan` maps each row of one source to its own output rows, so it
+/// can run on the rows added to that source alone.
+///
+/// A join computes each output row from the rows it matches and no others, so
+/// an incremental view accepts it, and evaluates it over its sources in full.
+/// Anything else that reads other rows is refused: the view computes a key's
+/// row once, and such a value would change as rows arrive.
+fn maps_rows_of_one_source(plan: &LogicalPlan) -> SQLPlannerResult<bool> {
     match plan {
-        LogicalPlan::Source(_) => {
-            if plan.schema() != scan.schema() {
-                invalid_operation_err!("Incremental source schema changed while planning");
-            }
-            Ok(scan.clone())
-        }
+        LogicalPlan::Source(_) => Ok(true),
         LogicalPlan::Project(project) if project.projection.iter().any(reads_other_rows) => {
             invalid_operation_err!(
                 "Incremental MATERIALIZED VIEW requires a map-only query, found a window function, aggregate or subquery"
@@ -439,15 +443,30 @@ fn with_scan(plan: &LogicalPlan, scan: &LogicalPlanRef) -> SQLPlannerResult<Logi
         | LogicalPlan::UDFProject(_)
         | LogicalPlan::Explode(_)
         | LogicalPlan::Unpivot(_)
-        | LogicalPlan::IntoBatches(_) => {
-            let input = with_scan(plan.children()[0], scan)?;
-            Ok(Arc::new(plan.with_new_children(&[input])))
+        | LogicalPlan::IntoBatches(_) => maps_rows_of_one_source(plan.children()[0]),
+        LogicalPlan::Join(_) => {
+            for input in plan.children() {
+                maps_rows_of_one_source(input)?;
+            }
+            Ok(false)
         }
         _ => invalid_operation_err!(
             "Incremental MATERIALIZED VIEW requires a map-only query, found {}",
             plan.name()
         ),
     }
+}
+
+/// `plan`, reading `scan` in place of its one source.
+fn with_scan(plan: &LogicalPlan, scan: &LogicalPlanRef) -> SQLPlannerResult<LogicalPlanRef> {
+    if let LogicalPlan::Source(_) = plan {
+        if plan.schema() != scan.schema() {
+            invalid_operation_err!("Incremental source schema changed while planning");
+        }
+        return Ok(scan.clone());
+    }
+    let input = with_scan(plan.children()[0], scan)?;
+    Ok(Arc::new(plan.with_new_children(&[input])))
 }
 
 /// Whether an expression's value depends on rows other than the one it is evaluated on.
@@ -464,40 +483,36 @@ fn reads_other_rows(expr: &ExprRef) -> bool {
     ) || expr.children().iter().any(reads_other_rows)
 }
 
+/// Chooses the rows an incremental refresh evaluates, and records in `next`
+/// where its source stands.
+///
+/// Returns true when `query` was left reading only rows the view has not seen:
+/// the rows one source reports as added since `previous`. Otherwise the query
+/// reads its sources in full, and the caller leaves out the keys the view holds.
 fn bind_incremental_source(
     catalog: &daft_catalog::CatalogRef,
     query: &mut MaterializedViewQuery,
     next: &mut Definition,
     previous: Option<&Definition>,
     loaded: &Loaded,
-) -> SQLPlannerResult<()> {
+) -> SQLPlannerResult<bool> {
+    next.source_snapshot = None;
+    let maps_one_source = maps_rows_of_one_source(&query.plan)?;
     let [source] = query.locations.as_slice() else {
-        invalid_operation_err!("Incremental MATERIALIZED VIEW requires one catalog source");
+        return Ok(false);
     };
-    if !Arc::ptr_eq(catalog, &source.catalog) {
-        invalid_operation_err!("Incremental source and view must share a catalog");
+    // Only a table of the view's own catalog is asked for the rows added to it.
+    if !maps_one_source || !Arc::ptr_eq(catalog, &source.catalog) {
+        return Ok(false);
     }
     let name = source.qualified_name();
-    let version = query
-        .sources
-        .get(&name)
-        .and_then(Option::as_deref)
-        .ok_or_else(|| {
-            PlannerError::invalid_operation("Incremental refresh needs a versioned source")
-        })?;
-    let prior = if let Some(old) = previous {
-        let Some(Some(start)) = old.sources.get(&name) else {
-            invalid_operation_err!(
-                "Incremental source changed. Use REFRESH MATERIALIZED VIEW ... FULL"
-            );
-        };
-        Some((
-            start.as_str(),
-            old.source_snapshot.as_deref().unwrap_or_default(),
-        ))
-    } else {
-        None
+    let Some(version) = query.sources.get(&name).and_then(Option::as_deref) else {
+        return Ok(false);
     };
+    let prior = previous.and_then(|old| {
+        let start = old.sources.get(&name)?.as_deref()?;
+        Some((start, old.source_snapshot.as_deref()?))
+    });
     let key = next
         .incremental_key
         .as_deref()
@@ -506,10 +521,35 @@ fn bind_incremental_source(
         Some(table) => table.clone(),
         None => source.catalog.get_table(&source.ident)?,
     };
-    let (scan, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
+    let (added, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
     next.source_snapshot = Some(snapshot);
-    query.plan = with_scan(&query.plan, &scan.build())?;
-    Ok(())
+    let Some(added) = added else {
+        return Ok(false);
+    };
+    query.plan = with_scan(&query.plan, &added.build())?;
+    Ok(true)
+}
+
+/// `plan` without the rows whose `key` the view `table` already holds.
+///
+/// The optimizer moves this below a function that passes the key through, so
+/// the function runs only for the keys that are left.
+fn without_held_keys(
+    plan: LogicalPlanRef,
+    table: &TableRef,
+    key: &str,
+) -> SQLPlannerResult<LogicalPlanBuilder> {
+    let held = table
+        .to_logical_plan()?
+        .select(vec![daft_dsl::resolved_col(key)])?;
+    Ok(LogicalPlanBuilder::from(plan).join(
+        held,
+        None,
+        vec![key.to_string()],
+        JoinType::Anti,
+        None,
+        JoinOptions::default(),
+    )?)
 }
 
 /// A view's sources as tables: those the caller already holds, and the rest looked up now.
@@ -535,9 +575,9 @@ fn hold_sources(sess: &Session, loaded: &Loaded, definition: &Definition) -> Loa
 /// Whether every source of a view is loaded and still at the version the view last read.
 ///
 /// False whenever that cannot be told from `loaded`, which leaves the decision
-/// to planning the query. An incremental view also compares the snapshot it
-/// recorded: a source dropped and created again can reach the same version
-/// number, and the refresh is what reports that.
+/// to planning the query. A view that recorded its source's snapshot compares
+/// that too: a source dropped and created again can reach the same version
+/// number.
 fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResult<bool> {
     if definition.sources.is_empty() {
         return Ok(false);
@@ -550,13 +590,12 @@ fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResu
             return Ok(false);
         }
     }
-    if definition.incremental_key.is_some() {
+    if definition.source_snapshot.is_some() {
         let mut sources = definition.sources.iter();
         let (Some((source, Some(version))), None) = (sources.next(), sources.next()) else {
             return Ok(false);
         };
-        let snapshot = loaded[source].snapshot(version)?;
-        if snapshot.is_none() || snapshot != definition.source_snapshot {
+        if loaded[source].snapshot(version)? != definition.source_snapshot {
             return Ok(false);
         }
     }
