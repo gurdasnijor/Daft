@@ -307,8 +307,11 @@ class LanceTable(Table):
                 progress = json.loads(raw) if raw else {}
                 if progress.get("generation") != header["generation"]:
                     raise ValueError("View changed outside incremental refresh, cannot determine progress")
+                # A view records a source snapshot only while one table reports the rows added to it.
+                header.pop("source_snapshot", None)
                 for field in ("sources", "source_snapshot", "refreshed_at"):
-                    header[field] = progress[field]
+                    if field in progress:
+                        header[field] = progress[field]
                 result[MATERIALIZED_VIEW_DEFINITION] = json.dumps(header)
         return result
 
@@ -318,41 +321,51 @@ class LanceTable(Table):
 
     def _incremental_scan(
         self, key: str, generation: str, version: str, previous: tuple[str, str] | None
-    ) -> tuple[DataFrame, str]:
-        """The rows a refresh has to evaluate, and what identifies this table at `version`.
+    ) -> tuple[DataFrame | None, str, str | None]:
+        """The rows added since a view last read this table, and what identifies the table at `version`.
 
         `previous` is the version and identity the view last read. Without it
         every row is returned. With it, only the rows Lance reports as added
         since, after checking that nothing else happened to the table.
+
+        The rows are None, followed by the reason, when the table cannot tell
+        which were added. The view then reads the table in full and leaves out
+        the keys it holds.
         """
         end = int(version)
         ds = self._dataset(version=end)
-        if key not in ds.schema.names:
-            raise ValueError(f"Unknown incremental_key {key!r} on {self.name}")
-        if not ds.has_stable_row_ids:
-            raise ValueError(
-                f"Incremental refresh needs a source with Lance stable row IDs, and {self.name!r} does not have "
-                "them. Create the table with enable_stable_row_ids=True, as this catalog does for every table "
-                "it creates, or define the view without incremental_key"
-            )
         current = _transaction_at(ds, end)
+        if not ds.has_stable_row_ids:
+            return (
+                None,
+                current.uuid,
+                f"Lance reports the rows added to a table only if it has stable row IDs, and {self.name!r} does not "
+                "have them. Create the table with enable_stable_row_ids=True, as this catalog does for every table "
+                "it creates",
+            )
         if previous is None:
-            return self.read(version=end), current.uuid
+            return self.read(version=end), current.uuid, None
         start, token = int(previous[0]), previous[1]
-        error = "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL"
-        if start > end:
-            raise ValueError(error)
-        old = current if start == end else _transaction_at(ds, start)
-        if old.uuid != token:
-            raise ValueError(error)
-        # Net changes can hide a delete or report a rebuild as inserts.
-        for v in range(start + 1, end + 1):
-            tx = current if v == end else _transaction_at(ds, v)
-            if not _only_adds_rows(tx) and not _preserves_rows(ds, v, tx):
-                raise ValueError(error)
-        if start == end:
-            # Nothing was added. The caller compares versions and does not run this.
-            return self.read(version=end), current.uuid
+        changed = "Source is no longer append-only or its history changed"
+        if start >= end:
+            # At the same version nothing was added, and the caller does not ask
+            # unless the table was created again.
+            return None, current.uuid, changed
+        try:
+            if _transaction_at(ds, start).uuid != token:
+                return None, current.uuid, changed
+            # Net changes can hide a delete or report a rebuild as inserts.
+            for v in range(start + 1, end + 1):
+                tx = current if v == end else _transaction_at(ds, v)
+                if not _only_adds_rows(tx) and not _preserves_rows(ds, v, tx):
+                    return None, current.uuid, changed
+        except ValueError as exc:
+            # History that cannot be read cannot show that only rows were added.
+            return (
+                None,
+                current.uuid,
+                f"Cannot read the history of {self.name!r} back to version {start}: {exc.__cause__ or exc}",
+            )
         from daft_lance import read_lance_changes
 
         changes = read_lance_changes(
@@ -363,7 +376,7 @@ class LanceTable(Table):
             begin_version=start,
             end_version=end,
         )
-        return changes.select(*ds.schema.names), current.uuid
+        return changes.select(*ds.schema.names), current.uuid, None
 
     @contextmanager
     def _view_lock(self) -> Iterator[None]:

@@ -140,7 +140,6 @@ def test_source_delete_stops_before_udf(session):
     [
         "SELECT id FROM src LIMIT 1",
         "SELECT id, count(*) FROM src GROUP BY id",
-        "SELECT a.id FROM src a JOIN src b ON a.id=b.id",
         # A refresh evaluates only the new rows, so these would count or compare within them.
         "SELECT id, count(id) OVER (PARTITION BY id) AS n FROM src",
         "SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM src) WHERE rn = 1",
@@ -150,6 +149,207 @@ def test_source_delete_stops_before_udf(session):
 def test_unsafe_queries_do_not_create_view(session, query):
     with pytest.raises(Exception, match="map-only|one catalog source"):
         session.sql(f"CREATE MATERIALIZED VIEW a WITH (incremental_key='id') AS {query}")
+    assert not session.has_table("a")
+
+
+# views that leave out the keys they hold
+
+
+def keyed(s, name="a", src="src"):
+    """A view whose key is a column of its source, so a refresh can leave out held keys there."""
+    s.sql(
+        f"CREATE MATERIALIZED VIEW {name} WITH (incremental_key = 'id') AS SELECT id, track_id(id) AS seen FROM {src}"
+    )
+
+
+def view_ids(s, name="a"):
+    return s.sql(f"SELECT id FROM {name} ORDER BY id").to_pydict()["id"]
+
+
+def test_view_over_a_join_calls_its_function_for_new_keys_only(session):
+    s = session
+    s.sql("CREATE TABLE labels AS SELECT 1 AS id, 'a' AS label UNION ALL SELECT 2 AS id, 'b' AS label")
+    s.sql("""
+        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+        SELECT s.id, track_id(s.id) AS seen, l.label FROM src s JOIN labels l ON s.id = l.id
+    """)
+    assert sorted(CALLS) == [1, 2]
+    assert "source_snapshot" not in definition(s)
+    CALLS.clear()
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+    # A row of one table alone does not join, so it adds nothing.
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+    assert definition(s)["sources"] == {"home.labels": "1", "home.src": "2"}
+    s.sql("INSERT INTO labels SELECT 3 AS id, 'c' AS label; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert s.sql("SELECT id, seen, label FROM a ORDER BY id").to_pydict() == {
+        "id": [1, 2, 3],
+        "seen": [1, 2, 3],
+        "label": ["a", "b", "c"],
+    }
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert sorted(CALLS) == [1, 2, 3, 3]
+
+
+def test_view_keeps_what_it_computed_when_its_source_is_rebuilt(session, monkeypatch):
+    s = session
+    keyed(s)
+    CALLS.clear()
+    # Lance is asked for the rows added to the source only while appends are all that happened to it.
+    added = []
+    read_lance_changes = daft_lance.read_lance_changes
+
+    def counted(**options):
+        added.append((options["begin_version"], options["end_version"]))
+        return read_lance_changes(**options)
+
+    monkeypatch.setattr(daft_lance, "read_lance_changes", counted)
+    s.drop_table("src")
+    s.sql("CREATE TABLE src AS SELECT 2 AS id UNION ALL SELECT 3 AS id")
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    # A refresh only adds rows: 1 is no longer in the source and stays.
+    assert view_ids(s) == [1, 2, 3]
+    s.get_table("src")._dataset().delete("id = 2")
+    s.sql("INSERT INTO src SELECT 4 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3, 4]
+    assert view_ids(s) == [1, 2, 3, 4]
+    assert added == []
+    s.sql("INSERT INTO src SELECT 5 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3, 4, 5]
+    assert added == [(3, 4)]
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert view_ids(s) == [3, 4, 5]
+
+
+def test_view_over_a_rebuilt_view_calls_its_function_for_new_keys_only(session):
+    s = session
+    s.sql("CREATE MATERIALIZED VIEW ranked AS SELECT id, row_number() OVER (ORDER BY id) AS place FROM src")
+    keyed(s, src="ranked")
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW ranked; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert view_ids(s) == [1, 2, 3]
+
+
+def test_key_computed_in_a_regular_view_below(session):
+    s = session
+    s.sql(
+        "CREATE MATERIALIZED VIEW parts AS SELECT id * 10 + row_number() OVER (PARTITION BY id ORDER BY id) AS id FROM src"
+    )
+    keyed(s, src="parts")
+    assert sorted(CALLS) == [11, 21]
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW parts; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [31]
+    assert view_ids(s) == [11, 21, 31]
+
+
+@daft.func
+def pair(i: int) -> list[int]:
+    CALLS.append(i)
+    return [i, -i]
+
+
+def test_rows_of_one_key_are_added_together_and_once(session):
+    s = session
+    s.attach_function(pair)
+    s.sql("""
+        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+        WITH paired AS (SELECT id, pair(id) AS items FROM src)
+        SELECT id, unnest(items) AS item FROM paired
+    """)
+    CALLS.clear()
+    s.get_table("src")._dataset().delete("id = 1")
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert s.sql("SELECT id, item FROM a ORDER BY id, item").to_pydict() == {
+        "id": [1, 1, 2, 2, 3, 3],
+        "item": [-1, 1, -2, 2, -3, 3],
+    }
+
+
+DOWN: set[int] = set()
+
+
+@daft.func(on_error="ignore")
+def flaky(i: int) -> int:
+    CALLS.append(i)
+    if i in DOWN:
+        raise RuntimeError("model down")
+    return i
+
+
+def test_key_whose_row_the_query_left_out_is_computed_again_when_keys_are_compared(session):
+    s = session
+    s.attach_function(flaky)
+    DOWN.update({2, 3})
+    try:
+        s.sql("""
+            CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+            SELECT id, seen FROM (SELECT id, flaky(id) AS seen FROM src) WHERE seen IS NOT NULL
+        """)
+        assert view_ids(s) == [1]
+        CALLS.clear()
+        # A row that was added before is not new, so the rows added to the source do not bring 2 back.
+        s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+        assert CALLS == [3]
+    finally:
+        DOWN.clear()
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    # Once the source is no longer append-only the refresh compares keys, and calls for the two it lacks.
+    s.get_table("src")._dataset().delete("id = 1")
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert sorted(CALLS) == [2, 3, 3]
+    assert view_ids(s) == [1, 2, 3]
+
+
+def test_view_over_a_table_without_stable_row_ids(session, tmp_path):
+    import pyarrow as pa
+
+    lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path / "plain.lance")
+    keyed(session, src="plain")
+    CALLS.clear()
+    lance.write_dataset(pa.table({"id": [3]}), tmp_path / "plain.lance", mode="append")
+    session.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert view_ids(session) == [1, 2, 3]
+
+
+def test_scheduled_pass_adds_new_keys_of_a_join(session):
+    s = session
+    s.sql("CREATE TABLE labels AS SELECT 1 AS id, 'a' AS label UNION ALL SELECT 2 AS id, 'b' AS label")
+    s.sql("""
+        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id', auto_refresh_enabled = true) AS
+        SELECT s.id, track_id(s.id) AS seen, l.label FROM src s JOIN labels l ON s.id = l.id
+    """)
+    CALLS.clear()
+    assert [(r.name, r.status) for r in s.refresh_materialized_views()] == [("home.a", "skipped")]
+    s.sql("INSERT INTO src SELECT 3 AS id; INSERT INTO labels SELECT 3 AS id, 'c' AS label")
+    assert [(r.name, r.status, r.detail) for r in s.refresh_materialized_views()] == [("home.a", "refreshed", None)]
+    assert [(r.name, r.status) for r in s.refresh_materialized_views()] == [("home.a", "skipped")]
+    assert CALLS == [3]
+    assert view_ids(s) == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # The key is computed, so no table holds it.
+        "SELECT track_id(s.id) AS id FROM src s JOIN labels l ON s.id = l.lid",
+        # A left join returns a row with a null key for each row of src it does not match.
+        "SELECT l.lid AS id FROM src s LEFT JOIN labels l ON s.id = l.lid",
+    ],
+)
+def test_join_whose_key_is_not_a_column_of_a_table_does_not_create_view(session, query):
+    session.sql("CREATE TABLE labels AS SELECT 1 AS lid")
+    CALLS.clear()
+    with pytest.raises(Exception, match="Select incremental_key 'id' from a table unchanged"):
+        session.sql(f"CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS {query}")
+    assert CALLS == []
     assert not session.has_table("a")
 
 
