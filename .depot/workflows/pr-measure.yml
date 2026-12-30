@@ -1,0 +1,88 @@
+name: Measure Linux PR feedback
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: depot-ubuntu-24.04-64
+    timeout-minutes: 6
+    env:
+      DAFT_RUNNER: native
+      DAFT_ANALYTICS_ENABLED: "0"
+      DAFT_DASHBOARD_SKIP_BUILD: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_OPT_LEVEL: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: ${{ github.workspace }}/.wheel-cargo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+          python-version: "3.12"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target
+            .wheel-cargo/git/db
+            .wheel-cargo/registry/index
+            .wheel-cargo/registry/cache
+            ~/.rustup/toolchains/nightly-*
+          key: native-v1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+      - name: Prepare native toolchain
+        run: |
+          git rev-parse HEAD
+          command -v rustup
+          command -v ld.lld || true
+          python - <<'PY'
+          import os, pathlib, tomllib
+          def load(name):
+              return tomllib.loads(pathlib.Path(name).read_text())
+          toolchain = load("rust-toolchain.toml")["toolchain"]["channel"]
+          old = load("Cargo.toml")["workspace"]["package"]["version"]
+          version = old.split("+")[0] + "+pr"
+          for path in map(pathlib.Path, ("Cargo.toml", "Cargo.lock")):
+              path.write_text(path.read_text().replace(f'version = "{old}"', f'version = "{version}"'))
+          (url,) = (p["source"]["git"] for p in load("uv.lock")["package"] if p["name"] == "daft-lance" and "git" in p["source"])
+          repo, revision = url.split("#")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"CONNECTOR=git+{repo.split('?')[0]}@{revision}", file=env)
+              print(f"VERSION={version}", file=env)
+              print(f"RUSTUP_TOOLCHAIN={toolchain}", file=env)
+          PY
+          printf '\n[unstable]\nchecksum-freshness = true\ngit = ["shallow-deps"]\n' >> .cargo/config.toml
+          toolchain=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          uv venv
+          uv pip install maturin==1.13.3
+      - name: Compile Rust and build the Linux wheel
+        run: |
+          cargo --version
+          .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out dist --compression-level 1
+      - name: Test the installed wheel
+        run: |
+          uv pip install dist/*.whl "daft-lance @ $CONNECTOR" pylance==15.0.0 pyarrow==25.0.1 lance-namespace==0.13.0 pandas pytest cloudpickle
+          cp -R tests "$RUNNER_TEMP/"
+          cp tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          py="$GITHUB_WORKSPACE/.venv/bin/python"
+          "$py" -I -c 'import daft, os; from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS; assert daft.__version__ == os.environ["VERSION"]'
+          "$py" -I -m pytest -q -rs -o markers=integration test_checkpoint_lance.py tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py \
+            tests/sql/test_sql_incremental_views.py tests/sql/test_sql_materialized_view_refresh.py \
+            tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/udf/test_udf_column_names.py \
+            tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native
+          path: dist/*.whl
+          compression-level: 0
+          retention-days: 1
