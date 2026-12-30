@@ -175,33 +175,10 @@ A definition names catalogs by their session alias. A view written under alias
 
 ## Incremental refresh
 
-> **Superseded in part.** This section describes the first design, which kept
-> the keys a view had processed in a Daft checkpoint store under
-> `.daft-checkpoints/<generation>`. That store is no longer used. A refresh now
-> reads the rows Lance reports as added since the source version the view last
-> read (the source must have stable row IDs), and adds them to the view with
-> `merge_insert` on the view's Lance primary key, in one commit that also
-> records the new source version. See
-> [the statement reference](statements/materialized_view.md#incremental-refresh-on-lance-tables)
-> for the behaviour and [the audit](https://github.com/gurdasnijor/Daft/pull/18) for the
-> measurements behind the change. The text below is kept for its reasoning.
->
-> **Added since.** A refresh has a second route for when no table can report
-> the rows added to it: a join, a table of another catalog or without stable
-> row IDs, or a source that was rebuilt, deleted from or created again. The
-> query reads its sources in full, and an anti-join on the key, placed directly
-> above the scan of the table the key is read from, leaves out the keys the
-> view holds before any function runs. Daft's checkpoints skip processed keys
-> at the source the same way (`rewrite_checkpoint_source.rs`). The key has to
-> be a column of a table, selected unchanged, and through an outer join it has
-> to come from the side whose rows the join keeps. A view on this route only
-> adds rows: a row deleted or changed in a source stays as it was computed.
-
 A full rebuild re-runs every UDF over every source row. For a view that
 captions or embeds rows with a model, that cost is the reason to have the view
-at all. Daft's checkpoint support (`daft.CheckpointStore`, already in this
-branch) removes it for the common case: the refresh skips source rows whose key
-was processed before, and appends only the new rows' results.
+at all. An incremental view computes each key once: a refresh evaluates the
+query for the keys the view does not hold and adds their results to the view.
 
 ```sql
 CREATE MATERIALIZED VIEW frames_captioned
@@ -209,63 +186,187 @@ WITH (incremental_key = 'frame_id')
 AS SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected;
 ```
 
-`incremental_key` identifies inputs to a single map-only query. The planner
-binds the source to the recorded version. Create and FULL collect a baseline
-and seal the keys in a private store under `.daft-checkpoints/<generation>`
-under the Lance catalog root. They publish that generation only with a
-successful write. A failed rebuild leaves the old generation usable.
+The query maps the rows of its tables, joined or not. Aggregates, windows,
+ordering, limits and subqueries are rejected at creation. The view is in a
+Lance catalog.
 
-Only append-only sources qualify. The key must uniquely identify an immutable
-input. Keys are staged before predicates run. A filter that removes all new
-rows still advances the source position, with no new data fragments.
-Aggregates, windows, joins and limits are rejected at creation.
+A refresh finds the rows to add by one of two routes, chosen each time it
+runs:
 
-### Baseline and commit identity
+| Route | When | Reads |
+| --- | --- | --- |
+| Rows added to one table | The view maps one table of its own catalog, that table has stable row IDs, and only appends have happened to it since the last refresh | The rows Lance reports as added since the version the view last read |
+| Keys the view does not hold | Everything else: a join, a table of another catalog or without stable row IDs, or a source that was rebuilt, updated, deleted from or created again | The sources in full, without the keys the view holds |
 
-An [upstream review](https://github.com/gurdasnijor/paseo-stack/blob/21f92291c84011b8a2738ef59fc88b9e5a0984c6/docs/reviews/daft-upstream-2026-12-29/README.md) ran the pieces this section depends on and found two
-ways to duplicate rows. Both are design errors in an earlier draft of this
-document, and the rules below replace it.
+The first route costs a read of the new rows only. The second reads every
+source row and the view's key column, and calls functions only for the new
+keys.
 
-| What the review ran | Result |
-| --- | --- |
-| A table held outputs 1 and 2. A checkpointed read of the whole source 1, 2, 3 with a new store appended to it. | 1, 1, 2, 2, 3. A retry kept the duplicates. |
-| A version-range read of new rows was appended, then the same range was replayed. | The row was appended twice. |
+### Where the progress lives
 
-Four rules follow.
+The view is the only state. Three Lance features carry it, and Daft adds no
+store of its own:
 
-1. **Generation.** Every `CREATE` and every `FULL` rebuild gives the view a new
-   random generation id, stored in the definition. The checkpoint store path
-   and the commit key use the generation, never the view's name. A view dropped
-   and created again under the same name shares nothing with the old one.
-2. **Baseline.** The first population and a `FULL` rebuild must leave the
-   generation's store holding the key of every source row they read. Filling
-   the view with a plain `CREATE TABLE AS` and checkpointing afterwards is the
-   first failure above.
-3. **Commit identity.** The generation and pinned source transaction UUID
-   identify a logical append. The commit includes the definition and sealed
-   checkpoint IDs. Recovery reconciles those IDs before publishing a later
-   range. The store must survive with the view.
-4. **History.** An update, delete, rebuild or changed source identity stops
-   the refresh. The caller must choose whether to rebuild with `FULL`.
-   A scheduling change, index creation or compaction can pass through without re-evaluating existing rows. Lance [defines a rewrite as preserving row data](https://github.com/lance-format/lance/blob/v15.0.0/protos/transaction/transaction.proto#L96-L110). PyLance 15 [can return a generic operation for a fragment reservation](https://github.com/lance-format/lance/blob/v15.0.0/python/src/transaction.rs#L1220-L1226). Accept a reservation only if the following operation is a rewrite and both the schema and ordered fragment metadata remain identical across the reservation. A concurrent append can advance the table after the compaction plan reads its input.
+| Need | Lance feature | Used how |
+| --- | --- | --- |
+| Which source rows are new | [Stable row IDs](https://lance.org/format/table/row_id_lineage/) and the changes between two versions | The view records the source version it last read. A refresh reads the rows added between that version and the pinned one with daft-lance's `read_lance_changes`. |
+| One row per key, and one winner when two refreshes overlap | The [unenforced primary key](https://lance.org/format/table/#unenforced-primary-key) and `merge_insert` | `incremental_key` is declared as the view table's primary key. A refresh inserts rows whose key the view does not hold. Lance refuses the commit when another writer inserted one of those keys first. |
+| Rows and progress change together | Transaction properties | The `merge_insert` commit carries the new definition, with the new source version, as a transaction property. There is no second write. |
 
-### Version-range reads
+Every table the catalog creates has stable row IDs, because Lance enables them
+only when a table is created. A source without them is read by the second
+route, which needs none of this from the source: the keys in the view are the
+progress.
 
-[daft-lance#1](https://github.com/gurdasnijor/daft-lance/pull/1) reads net
-changes between pinned versions. The view checks transaction history before
-using it. A net delta alone can hide a delete or report retained rows as new
-after a rebuild. A source without stable row IDs uses the pinned snapshot
-instead. Both paths use the native checkpoint key filter.
-[daft-lance#2](https://github.com/gurdasnijor/daft-lance/pull/2) honors
-stable IDs at view creation and carries progress with the append.
+### What a refresh does
 
-### Native runner
+1. Compare each source's version with the one the view recorded. If none has
+   moved, stop. Nothing is planned or written.
+2. For a view over one table of its own catalog, pin the source version and
+   read the source's transaction at that version. Check each source commit
+   since the recorded version. An append, or the insert-only commit another
+   incremental view publishes, adds rows. An index, a compaction or a settings
+   change keeps them. Anything else (an update, a delete, a rebuild, or a
+   table created again under the same name) means the table cannot say which
+   rows were added. A net change between two versions can hide a delete or
+   report a rebuild as inserts, so the history is read commit by commit.
+3. Choose the rows. When the table can say which rows were added, the query
+   reads those. Otherwise the query reads its sources in full, with the keys
+   the view holds left out. See [Keys the view does not hold](#keys-the-view-does-not-hold).
+4. Evaluate the query.
+5. Stage the results with `merge_insert` on the key and commit them with the
+   new definition. A conflict is reported as "Concurrent refresh changed the
+   view" and nothing is added. When the source's version moved without adding
+   rows, after a compaction, an index or a settings change, this commit has
+   no rows and only records the new source version, so that later refreshes
+   do not read the same history again.
 
-[Daft#6](https://github.com/gurdasnijor/Daft/pull/6) filters keys by local
-hash anti-join. [Daft#9](https://github.com/gurdasnijor/Daft/pull/9) waits
-for all tasks to succeed before sealing a checkpoint. Previously, a late
-UDF failure could seal partial results when its channel closed.
-A failure can still repeat an external call made before sealing.
+Creating the view and `REFRESH ... FULL` evaluate the whole source and replace
+the view in one overwrite, as a regular view does. Each starts a new
+`generation`. An incremental commit must carry the generation of the rebuild it
+follows, which is how the catalog tells a refresh's commit from a write made
+by something else.
+
+### Keys the view does not hold
+
+The second route puts an anti-join on the key directly above the scan of the
+table the key is read from, with the view's key column on the other side.
+Everything above the scan, the join and the functions included, then sees only
+rows whose key the view does not hold. Daft's checkpoints skip processed keys
+at the source the same way (`rewrite_checkpoint_source.rs`).
+
+The planner finds that table by following the key column down through the
+query. It passes through a projection that selects or renames the column, a
+filter, an alias and a join. Through a join it follows the side the column
+comes from, and through an outer join that has to be the side whose rows the
+join keeps, since the other side's keys can be null. A materialized view read
+by the query counts as a table, so a key that the view below computes is a
+column of a table for the view above.
+
+A key that is computed, such as `hash(path) AS id`, cannot be followed to a
+scan. A view with one is limited to the first route. Creating it over a join
+is refused, and when its source is no longer append-only its refresh fails
+and asks for `REFRESH ... FULL`.
+
+The optimizer could not be left to place the anti-join. Written at the top of
+the query it stays above the functions: `PushDownAntiSemiJoin` moves an
+anti-join through plain projections, filters and one side of an inner join,
+and stops at a projection that calls a function.
+
+### Consequences
+
+- **A refresh is all or nothing.** A UDF that raises, or a process that stops
+  before the commit, leaves the view and its progress unchanged. The next
+  refresh evaluates the same rows again, including the ones whose calls had
+  succeeded. Measured on local disk: three new rows, one call raising, and the
+  retry made three calls. LanceDB documents the same behaviour for its views.
+  A function whose failures should not cost the others uses Daft's
+  `on_error="ignore"`, and its failed rows are stored as nulls.
+- **A key is a unit of work.** The rows of a new key are added together, and
+  none are added for a key the view holds. A join that matches a new key
+  twice, or a function that returns several rows for it, stores all of them.
+  Creation and `FULL` store every row the query yields. On the first route a
+  later source row whose key the view holds is evaluated and then left out,
+  so it costs a call; on the second it is left out before any call.
+- **The view only adds.** A source row that is deleted or changed stays in
+  the view as it was computed, on either route. `FULL` recomputes everything.
+- **A result the query drops is retried on one route only.** With `WHERE
+  result IS NOT NULL` over a function that returns null when it fails, the
+  key has no row in the view. The second route calls the function for it
+  again at the next refresh after a source changes. The first does not,
+  because the source row is no longer new.
+- **Views stack.** An incremental view can read another incremental view by
+  the first route, because the lower view's refresh commit only adds rows.
+  After `FULL` on the lower view, or over a regular view that rebuilds, the
+  upper view takes the second route and calls its functions for new keys
+  only.
+- **Compaction is the connector's.** A refresh adds a fragment, and
+  `merge_insert` reads the view's key column. `daft_lance.compact_files`
+  compacts a source or a view, and a refresh carries across it. Measured on
+  local disk: six fragments became one on a source, a view with a blob column
+  and a view stacked on it; the next refresh evaluated only the new row.
+  Nothing calls it automatically.
+- **A refresh with nothing to add does not conflict with another.** Lance
+  refuses the second commit only when both add the same key. When both commit
+  and the one that read the older source version commits last, the next
+  refresh evaluates the rows between the two versions again and adds none
+  twice. Measured with PyLance alone, not under two Daft processes.
+
+### What was measured
+
+On a local S3 server and local disk, with tables of a few rows. The scripts
+and outputs are in [the audit](https://github.com/gurdasnijor/Daft/pull/18).
+
+| Question | First design | This design |
+| --- | --- | --- |
+| Two processes refresh one view on S3, ten trials | Rows duplicated in ten | Duplicated in none; one refresh loses with the conflict error |
+| Storage requests for a one-row refresh, round 1 and round 40 | 148 and 2,643 | 91 and 130 |
+| Storage requests for a pass with nothing new, round 1 and round 40 | 68 and 185 | 61 and 61 |
+| Objects kept outside the view after 40 refreshes | 942 | 0 |
+
+The request count of a refresh still rises by about one per refresh, because
+`merge_insert` reads the key column of one more fragment; compaction bounds
+it.
+
+One run on Cloudflare R2 on build `8dd684b2b`, from one machine, one process
+at a time, with 1 MB blobs and tables of at most eight rows, gave the right
+rows at every step:
+a source LanceDB created, a view with a blob column, a view stacked on it, a
+failing call, the retry, a second process, `ALTER`, the scheduled pass and
+compaction. It was slow. A request took 80 to 100 ms there, and a refresh
+makes its requests one after another. On that build a refresh of one view
+with nothing new made 53 of them, and two thirds were namespace lookups
+rather than reads of table data. Later builds open each table once and
+compare versions before planning; their times are under
+[Scheduled refresh as built](#scheduled-refresh-as-built).
+
+| Statement on R2, build `8dd684b2b` | Wall time |
+| --- | ---: |
+| `CREATE MATERIALIZED VIEW` over an empty source | 7 s |
+| `REFRESH` of one view with nothing new | 5 s, and 10 s right after compaction |
+| `REFRESH` of one view with two new rows | 9 s |
+
+Two processes at once, large tables and real model functions have not run on
+an object store.
+
+LanceDB's own refresh keeps two refreshers apart with the same Lance conflict
+check, using a constant in the commit's inserted-rows filter instead of a key
+on the data, so its views need no key column. PyLance 15 documents that filter
+as read-only, which is why this design uses the primary key. Its binding does
+accept one built by hand, and that path is being weighed as the way to drop
+`incremental_key`.
+
+### The first design
+
+The first design kept the keys a view had processed in a Daft checkpoint store
+under `.daft-checkpoints/<generation>` and appended with an idempotent commit.
+It was replaced for three reasons, all measured in the audit. Two processes on
+S3 could both append the same rows, because nothing outside a local file lock
+kept them apart. The cost of a refresh grew with the number of refreshes. And
+the store was a second place for progress to live, which had to survive and be
+reconciled with the view. Daft's checkpoint documentation says as much: at
+most one process may commit to a store. A view from that design has no primary
+key, and its next refresh asks for `FULL` once.
 
 ### Views that are not map-only
 
@@ -296,9 +397,9 @@ packages leave off, and cannot call a Daft UDF. What this design takes from it
 is the scope and three behaviours: refuse what cannot be maintained, read the
 source at one version, and stack views in place of combining shapes.
 
-Stacking is how a join or aggregate gets cheap refreshes. Put the model in a
-map-only incremental view. Put the join or aggregate in a second view that
-rebuilds in full. The rebuild is cheap because it calls no model:
+Stacking is how an aggregate gets cheap refreshes. Put the model in an
+incremental view. Put the aggregate in a second view that rebuilds in full.
+The rebuild is cheap because it calls no model:
 
 ```sql
 CREATE MATERIALIZED VIEW frame_captions WITH (incremental_key = 'frame_id')
@@ -317,16 +418,15 @@ refreshes a view after the views it reads.
 
 Incremental refresh for the other operators is not planned. If stacking
 proves too costly for a real workload, the local engine makes some of them
-cheaper than they look. It already seals checkpoints per input through joins,
-aggregates and dedup, a native run is a single input, and
+cheaper than they look: a native run is a single input, and
 `daft-local-plan/src/agg.rs` splits aggregations into mergeable stages. Sizes,
-from reading the code:
+from reading the code, estimated before the first design was replaced:
 
 | Operator | Size on the native runner |
 | --- | --- |
 | Join | Built: the keys the view holds are left out at the table the key is read from |
 | `DISTINCT` | Medium |
-| `GROUP BY` with mergeable aggregates | Large: a state table and a checkpointed overwrite in daft-lance |
+| `GROUP BY` with mergeable aggregates | Large: a state table and an overwrite that commits with the progress |
 | Window functions | Very large |
 
 ## Auto refresh
@@ -407,7 +507,13 @@ session.drop_materialized_view("frames_captioned")
 
 [Daft#7](https://github.com/gurdasnijor/Daft/pull/7) introduced manual
 materialized views for Lance and memory. [Daft#8](https://github.com/gurdasnijor/Daft/pull/8)
-added native incremental refresh. Both changes are on the fork’s [main branch](https://github.com/gurdasnijor/Daft/tree/main).
+added native incremental refresh on a checkpoint store.
+[Daft#19](https://github.com/gurdasnijor/Daft/pull/19) replaced the store with
+Lance row changes and a primary key. [Daft#24](https://github.com/gurdasnijor/Daft/pull/24)
+made the scheduled pass refresh views that do not read each other at the
+same time.
+[Daft#30](https://github.com/gurdasnijor/Daft/pull/30) added refresh by the
+keys a view does not hold. All are on the fork’s [main branch](https://github.com/gurdasnijor/Daft/tree/main).
 
 ## Scheduled refresh as built
 
@@ -477,28 +583,35 @@ that matter most:
   after a failure appends nothing twice;
 - the first incremental refresh after `CREATE`, and after `FULL`, appends no
   row the view already holds;
-- a second process retrying the same version range appends nothing;
-- a refresh interrupted after publication can reconcile the committed checkpoint IDs without appending the rows twice;
+- a second process refreshing the same version range adds nothing;
+- a refresh interrupted before its commit changes nothing, and the next one
+  adds the rows;
+- a view over a source without stable row IDs refreshes by its keys;
 - a view dropped and created again under the same name starts from nothing;
-- a source row updated or deleted since the last refresh fails the refresh.
+- a view over a join, and a view over a rebuilt view, call their function
+  for new keys only, and which route a refresh took is asserted;
+- the rows of one new key are added together and once;
+- a view whose key is computed fails its refresh, asking for `FULL`, after a
+  source row is updated or deleted, and is refused over a join.
 
 These are local component checks. Hosted execution, remote object storage and
 GPU UDFs in a view stay unverified until they are run there.
 
 ## Operational limits
 
-Use one Lance directory catalog. Local POSIX writers share an advisory
-lock. On S3-compatible storage, serialize every writer to a view externally. Keep the checkpoint root and transaction history. Clean up abandoned
-generations only after confirming no readers or writers reference them.
-Concurrent object-store writers are unsupported.
+Use one Lance directory catalog. Two refreshes of one view are kept apart by
+Lance: one commits and the other reports a conflict. A settings change
+(`ALTER`) racing a refresh is kept apart by an advisory lock on local POSIX
+directories. On S3-compatible storage that race is untested, so serialize the
+two in the caller.
+Keep each source's versions and transaction history from the view's recorded
+position until its next refresh succeeds.
 The [SQL and UDF fixes](https://github.com/gurdasnijor/Daft/pull/5) and
 [connector fixes](https://github.com/gurdasnijor/daft-lance/pull/2) are
 required for the combined implementation.
 
 ## Later
 
-- Incremental joins, if stacking proves too costly. See
-  [Views that are not map-only](#views-that-are-not-map-only).
 - Incremental refresh that handles updated and deleted source rows.
 - Iceberg, using table properties and snapshot ids.
 - `WITH NO DATA` and `OR REPLACE`.
