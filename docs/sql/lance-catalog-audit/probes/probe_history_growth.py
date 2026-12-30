@@ -6,8 +6,11 @@ INSERT, for the pass, for an unchanged pass, and for SELECT * FROM the view;
 plus the number of view versions, view fragments, and objects kept under the
 view's checkpoint prefix.
 
+    probe_history_growth.py [rounds] [sql|stable|sql-flag] [compact the view every N rounds]
+
 Local S3-compatible server only (see audit_lib). Bypasses: real latency, large
-rows, compaction (none is run, as none is run by Daft).
+rows. Daft runs no compaction; the third argument runs the connector's
+`compact_files` on the view between rounds to show what it would change.
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 40
 #   Lance's enable_stable_row_ids=True for every table it creates. This is an
 #   experiment on a proposed change, not the behaviour of main.
 SOURCE = sys.argv[2] if len(sys.argv) > 2 else "sql"
+# Compact the view with the connector's `compact_files` after every N rounds. 0: never.
+COMPACT_EVERY = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 
 A.configure()
 A.install_open_counter()
@@ -137,6 +142,23 @@ with daft.Session() as s:
         if i <= 5 or i % 5 == 0:
             print("  ".join(str(x).rjust(w) for x, w in zip(row, (5, 6, 15, 5, 9, 15, 8, 12, 14, 12, 10, 11))))
             sys.stdout.flush()
+        if COMPACT_EVERY and i % COMPACT_EVERY == 0:
+            from daft_lance import compact_files
+
+            compacted = A.measure(
+                lambda: compact_files(
+                    table_id=["scenes", "v"],
+                    namespace_impl=catalog.impl,
+                    namespace_properties=catalog.properties,
+                    io_config=catalog._io_config,
+                )
+            )
+            assert compacted.error is None, compacted.error
+            version, fragments = view_state()
+            print(
+                f"      compact_files on the view after round {i}: {compacted.total} requests, "
+                f"{round(compacted.wall, 2)} s; view now version {version}, {fragments} fragments"
+            )
 
     first, last = rows[0], rows[-1]
     n = last[0] - first[0]
@@ -157,7 +179,11 @@ with daft.Session() as s:
 
     # What the checkpoint prefix holds, one line per checkpoint, oldest first.
     base = root.removeprefix("s3://") + "/.daft-checkpoints"
-    infos = [i for i in s3.get_file_info(fs.FileSelector(base, recursive=True, allow_not_found=True)) if i.type == fs.FileType.File]
+    infos = [
+        i
+        for i in s3.get_file_info(fs.FileSelector(base, recursive=True, allow_not_found=True))
+        if i.type == fs.FileType.File
+    ]
     per: dict[str, dict[str, int]] = collections.defaultdict(lambda: collections.Counter())
     born: dict[str, int] = {}
     for info in infos:

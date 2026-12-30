@@ -214,7 +214,18 @@ A scan of F fragments through a namespace makes F+2 `describe_table` calls and F
 
 **Measurement.** In the 40-round run the view has 41 fragments, and `SELECT * FROM` it costs 26 requests after the first refresh and 260 after the fortieth (+6 per refresh), because a scan opens the dataset once per fragment (finding 4).
 
-**Upstream.** `daft_lance.compact_files` exists in the fork (`_lance.py:784`) and upstream (`_lance.py:1108` at `8a0a19b`). Views are already created with stable row IDs, and with them compaction keeps row IDs (finding 2), so a reader following the view by `delta` is not disturbed. What is missing is a safe moment to run it: today `properties()` reads progress from the view's latest data transaction (`:216-232`) and raises "View changed outside incremental refresh" when that transaction is not one of its own. Not run here.
+**Upstream.** `daft_lance.compact_files` exists in the fork (`_lance.py:784`) and upstream (`_lance.py:1108` at `8a0a19b`). Views are already created with stable row IDs, and with them compaction keeps row IDs (finding 2), so a reader following the view by `delta` is not disturbed.
+
+**Measured with compaction.** The same 40 rounds, with the connector's `compact_files` run on the view after every tenth round, between refreshes ([`probe_history_growth.sql-compact10.main.out`](lance-catalog-audit/probes/probe_history_growth.sql-compact10.main.out), [`.pr19.out`](lance-catalog-audit/probes/probe_history_growth.sql-compact10.pr19.out)). Every refresh after a compaction succeeded on both builds, and the view's rows were right in every round.
+
+| | Round 1 | Round 10 | Round 15 | Round 40 |
+| --- | ---: | ---: | ---: | ---: |
+| `SELECT * FROM` the view, either build | 26 | 80 | 50 | 80 |
+| Pass with one new row, `main` | 148 | 453 | 697 | 2,655 |
+| Pass with one new row, PR 19 | 91 | 100 | 95 | 100 |
+| `compact_files` on the view | | 28 | | 28 |
+
+So the mechanism exists upstream and is accepted between refreshes today. On `main` it bounds the read of the view and does nothing for the refresh, whose cost is in the checkpoint store (finding 2). With PR 19 it bounds both. What is missing is only that nothing runs it: no statement, no step of the scheduled pass, and no line in the statement reference telling a user to. Compaction running at the same moment as a refresh was not measured; `docs/sql/statements/materialized_view.md` lists table maintenance during a refresh as unsupported.
 
 ### 6. Every table method opens the table again, so one statement can see two versions
 
