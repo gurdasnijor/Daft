@@ -312,14 +312,14 @@ class LanceTable(Table):
 
     @contextmanager
     def _view_lock(self) -> Iterator[None]:
-        """Local writers share a lock. Object stores require one external writer per view."""
+        """Keeps a refresh and a settings change of a local view apart. Object stores have no such lock."""
         if self.catalog._s3_root:
             yield
             return
         import fcntl
 
-        # Two Lance appends can rebase even with max_retries=0. Keep writers to
-        # this local view out of the same checkpoint store until publication.
+        # Lance keeps two refreshes apart by the view's primary key. A settings
+        # change is a metadata commit, which Lance rebases over a refresh.
         directory = os.open(_local_path(self._dataset().uri), os.O_RDONLY | os.O_DIRECTORY)
         try:
             try:
@@ -374,8 +374,9 @@ class LanceTable(Table):
                 },
             )
             try:
-                # No retry: a second attempt would publish this refresh's progress over a newer one.
-                lance.LanceDataset.commit(ds, staged, max_retries=0)
+                # Lance refuses this commit when another writer has inserted one of
+                # these keys, or replaced the view, since `ds` was read.
+                lance.LanceDataset.commit(ds, staged)
             except lance.commit.CommitConflictError as exc:
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
 

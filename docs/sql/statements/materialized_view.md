@@ -110,7 +110,7 @@ with daft.Session() as session:
     results = session.refresh_materialized_views()
 ```
 
-**Two refreshes of one view at the same time.** Lance accepts one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Run it again, or leave it to the next scheduled pass. A settings change (`ALTER`) racing a refresh on object storage is not covered by this: serialize those in the caller.
+**Two refreshes of one view at the same time.** Lance accepts the rows of one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Run it again, or leave it to the next scheduled pass. A refresh that has no rows to add does not conflict with another: both succeed, and if the one that read the older source version commits last, the next refresh evaluates the source rows between the two versions again and adds none of them twice. A settings change (`ALTER`) racing a refresh on object storage is not covered by this: serialize those in the caller.
 
 ### Recovery and storage
 
@@ -211,4 +211,4 @@ A catalog adds support by implementing `Table.properties`, `Table._replace`, `Ta
 - A view that reads another view through a second alias of the same catalog is not recognized as depending on it, so one call may refresh them in either order.
 - The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. Regular Lance refreshes stream. A full rebuild of an incremental view collects its result.
 - `SHOW MATERIALIZED VIEWS` reads the properties of every table it lists.
-- Competing full replacements in Lance conflict. Incremental appends on S3 require the single-writer rule above.
+- Competing full replacements in Lance conflict, and so do two incremental refreshes that add the same key.
