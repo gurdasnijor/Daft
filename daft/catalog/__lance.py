@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import UUID
 
 import lance
 import lance_namespace as ln
@@ -18,10 +18,17 @@ from daft.catalog import Catalog, Function, Identifier, NotFoundError, Propertie
 # Property that marks a table as a materialized view and holds its definition.
 MATERIALIZED_VIEW_DEFINITION = "daft.mv.definition"
 
+# Lance's field metadata key for a table's primary key. `merge_insert` matches
+# on it, and Lance refuses a commit that inserts a key another writer inserted
+# since this writer read the table (lance/dataset.py, `merge_insert`: "the
+# dataset's unenforced primary key as defined in the schema metadata").
+PRIMARY_KEY = "lance-schema:unenforced-primary-key"
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from daft.checkpoint import CheckpointStore
+    import pyarrow as pa
+
     from daft.dataframe import DataFrame
     from daft.io.partitioning import PartitionField
 
@@ -49,6 +56,24 @@ def _transaction_at(ds: lance.LanceDataset, version: int) -> lance.Transaction:
     if tx is None:
         raise ValueError(f"Missing transaction at version {version}. Check history before a FULL rebuild")
     return tx
+
+
+def _only_adds_rows(tx: lance.Transaction) -> bool:
+    """An append, or the insert-only commit an incremental refresh publishes."""
+    op = tx.operation
+    if isinstance(op, lance.LanceOperation.Update):
+        return not op.removed_fragment_ids and not op.updated_fragments
+    return isinstance(op, lance.LanceOperation.Append)
+
+
+def _with_primary_key(schema: pa.Schema, key: str) -> pa.Schema:
+    """Declare `key` as the table's Lance primary key. Lance requires it to be non-null."""
+    index = schema.get_field_index(key)
+    if index < 0:
+        raise ValueError(f"incremental_key {key!r} must be a column of the materialized view")
+    field = schema.field(index)
+    metadata = {**(field.metadata or {}), PRIMARY_KEY.encode(): b"true"}
+    return schema.set(index, field.with_nullable(False).with_metadata(metadata))
 
 
 def _preserves_rows(ds: lance.LanceDataset, version: int, tx: lance.Transaction) -> bool:
@@ -127,6 +152,9 @@ class LanceCatalog(Catalog):
             storage_options=self._storage_options,
             table_id=table.table_id,
             mode="create",
+            # Lance reports the rows added between two versions only for a table
+            # with stable row ids, and a write enables them only at creation.
+            enable_stable_row_ids=True,
         )
         return table
 
@@ -197,25 +225,44 @@ class LanceTable(Table):
             raise ValueError("Use an unqualified table name within the attached Lance namespace")
         self.catalog = catalog
         self.table_id = [*catalog.namespace, ident[0]]
+        # Opened on first use and kept, as Daft's other catalog tables keep the
+        # table they loaded. Each open costs several storage round trips.
+        self._handle: lance.LanceDataset | None = None
 
     @property
     def name(self) -> str:
         return self.table_id[-1]
 
     def _dataset(self, version: int | None = None) -> lance.LanceDataset:
-        return lance.dataset(
-            namespace_client=self.catalog.client,
-            table_id=self.table_id,
-            storage_options=self.catalog._storage_options,
-            version=version,
-        )
+        """The table as this object first saw it, or as its own last write left it.
+
+        `schema`, `properties`, `version` and `read` all answer from it, so one
+        object never describes two versions. Get the table again to see what
+        others have committed since.
+        """
+        if self._handle is None:
+            self._handle = lance.dataset(
+                namespace_client=self.catalog.client,
+                table_id=self.table_id,
+                storage_options=self.catalog._storage_options,
+            )
+        ds = self._handle
+        return ds if version is None or version == ds.version else ds.checkout_version(version)
+
+    def _latest(self) -> lance.LanceDataset:
+        """The table as committed now. A write decides from this, never from an earlier look."""
+        if self._handle is not None:
+            self._handle.checkout_latest()
+        return self._dataset()
 
     def schema(self) -> Schema:
         return Schema.from_pyarrow_schema(self._dataset().schema)
 
     def properties(self) -> dict[str, str]:
         """A rebuild carries properties in the schema, an append in its transaction."""
-        ds = self._dataset()
+        return self._properties(self._dataset())
+
+    def _properties(self, ds: lance.LanceDataset) -> dict[str, str]:
         result = {k.decode(): v.decode() for k, v in (ds.schema.metadata or {}).items()}
         stored = result.get(MATERIALIZED_VIEW_DEFINITION)
         header = json.loads(stored) if stored is not None else {}
@@ -231,94 +278,69 @@ class LanceTable(Table):
                 result[MATERIALIZED_VIEW_DEFINITION] = json.dumps(header)
         return result
 
-    def _checkpoint_store(self, generation: str) -> CheckpointStore:
-        from daft_lance import lance_data_sink
-
-        from daft import CheckpointStore, runners
-
-        if not hasattr(lance_data_sink, "DAFT_CHECKPOINT_IDS"):
-            raise ValueError("Incremental views require daft-lance with checkpoint transaction properties")
-        if runners.get_or_infer_runner_type() != "native":
-            raise ValueError("Incremental materialized views require the native runner")
-        if self.catalog._s3_root:
-            # Namespace-only options cannot be translated back into an IOConfig.
-            # Reject a split configuration before listing the wrong S3 store.
-            options = self.catalog._storage_options or {}
-            if any(
-                options.get(k.removeprefix("storage.")) != v
-                for k, v in self.catalog.properties.items()
-                if k.startswith("storage.")
-            ):
-                raise ValueError("Configure S3 through default_io_config when attaching an incremental view catalog")
-            prefix = f"{self.catalog._s3_root}/.daft-checkpoints/{UUID(generation).hex}"
-            return CheckpointStore(prefix, io_config=self.catalog._io_config)
-        root = self.catalog.properties.get("root", "")
-        if self.catalog.impl != "dir" or not root or os.name != "posix":
-            raise ValueError("Incremental refresh requires an S3 or local POSIX Lance directory")
-        # Use only the UUID from the definition, never a user-supplied filesystem path.
-        directory = _local_path(root).resolve() / ".daft-checkpoints" / UUID(generation).hex
-        # Daft strips file:// verbatim when it opens local checkpoint files.
-        return CheckpointStore(f"file://{directory}")
+    def _snapshot(self, version: str) -> str:
+        """What identifies this table's history at a version. A table created again differs."""
+        return _transaction_at(self._dataset(version=int(version)), int(version)).uuid
 
     def _incremental_scan(
         self, key: str, generation: str, version: str, previous: tuple[str, str] | None
     ) -> tuple[DataFrame, str]:
-        """Pin both the source and its checkpoint store before evaluating a view."""
-        from daft import CheckpointConfig
+        """The rows a refresh has to evaluate, and what identifies this table at `version`.
 
-        store = self._checkpoint_store(generation)
+        `previous` is the version and identity the view last read. Without it
+        every row is returned. With it, only the rows Lance reports as added
+        since, after checking that nothing else happened to the table.
+        """
         end = int(version)
         ds = self._dataset(version=end)
         if key not in ds.schema.names:
             raise ValueError(f"Unknown incremental_key {key!r} on {self.name}")
+        if not ds.has_stable_row_ids:
+            raise ValueError(
+                f"Incremental refresh needs a source with Lance stable row IDs, and {self.name!r} does not have "
+                "them. Create the table with enable_stable_row_ids=True, as this catalog does for every table "
+                "it creates, or define the view without incremental_key"
+            )
         current = _transaction_at(ds, end)
-        checkpoint = CheckpointConfig(store, on=key)
-        if previous is not None:
-            start, token = int(previous[0]), previous[1]
-            error = "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL"
-            if start > end:
+        if previous is None:
+            return self.read(version=end), current.uuid
+        start, token = int(previous[0]), previous[1]
+        error = "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL"
+        if start > end:
+            raise ValueError(error)
+        old = current if start == end else _transaction_at(ds, start)
+        if old.uuid != token:
+            raise ValueError(error)
+        # Net changes can hide a delete or report a rebuild as inserts.
+        for v in range(start + 1, end + 1):
+            tx = current if v == end else _transaction_at(ds, v)
+            if not _only_adds_rows(tx) and not _preserves_rows(ds, v, tx):
                 raise ValueError(error)
-            old = current if start == end else _transaction_at(ds, start)
-            if old.uuid != token:
-                raise ValueError(error)
-            # Net changes can hide a delete or report a rebuild as inserts.
-            for v in range(start + 1, end + 1):
-                tx = current if v == end else _transaction_at(ds, v)
-                if not isinstance(tx.operation, lance.LanceOperation.Append) and not _preserves_rows(ds, v, tx):
-                    raise ValueError(error)
-            if not store.list_checkpoints():
-                # A source with no fragments never reaches the staging operator.
-                baseline = self._dataset(version=start)
-                if baseline.count_rows():
-                    raise ValueError("Missing view checkpoints. Use REFRESH MATERIALIZED VIEW ... FULL")
-            if start < end and ds.has_stable_row_ids:
-                from daft_lance import read_lance_changes
+        if start == end:
+            # Nothing was added. The caller compares versions and does not run this.
+            return self.read(version=end), current.uuid
+        from daft_lance import read_lance_changes
 
-                from daft import DataFrame
-                from daft.io._checkpoint import attach_checkpoint
-
-                changes = read_lance_changes(
-                    table_id=self.table_id,
-                    namespace_impl=self.catalog.impl,
-                    namespace_properties=self.catalog.properties,
-                    io_config=self.catalog._io_config,
-                    begin_version=start,
-                    end_version=end,
-                )
-                frame = DataFrame(attach_checkpoint(changes._builder, checkpoint))
-                return frame.select(*ds.schema.names), current.uuid
-        return self.read(version=end, checkpoint=checkpoint), current.uuid
+        changes = read_lance_changes(
+            table_id=self.table_id,
+            namespace_impl=self.catalog.impl,
+            namespace_properties=self.catalog.properties,
+            io_config=self.catalog._io_config,
+            begin_version=start,
+            end_version=end,
+        )
+        return changes.select(*ds.schema.names), current.uuid
 
     @contextmanager
     def _view_lock(self) -> Iterator[None]:
-        """Local writers share a lock. Object stores require one external writer per view."""
+        """Keeps a refresh and a settings change of a local view apart. Object stores have no such lock."""
         if self.catalog._s3_root:
             yield
             return
         import fcntl
 
-        # Two Lance appends can rebase even with max_retries=0. Keep writers to
-        # this local view out of the same checkpoint store until publication.
+        # Lance keeps two refreshes apart by the view's primary key. A settings
+        # change is a metadata commit, which Lance rebases over a refresh.
         directory = os.open(_local_path(self._dataset().uri), os.O_RDONLY | os.O_DIRECTORY)
         try:
             try:
@@ -330,56 +352,72 @@ class LanceTable(Table):
             os.close(directory)
 
     def _publish_incremental(self, df: DataFrame, previous: str, next_definition: str, full: bool) -> None:
-        """Serialize native writers before evaluating the shared generation's plan."""
-        from daft import IdempotentCommit
+        """Add a refresh's rows and its progress to the view in one Lance commit.
 
-        definition = json.loads(next_definition)
-        generation = definition["generation"]
-        store = self._checkpoint_store(generation)
+        The rows go in with `merge_insert` on the view's primary key, so a row
+        whose key the view already holds is not added again, and Lance refuses
+        the commit when another writer added one of these keys first.
+        """
+        import pyarrow as pa
+
+        key = json.loads(next_definition)["incremental_key"]
         with self._view_lock():
-            properties = self.properties()
+            # One look at the view as committed now decides, and the commit below starts from that same version.
+            ds = self._latest()
+            properties = self._properties(ds)
             if json.loads(properties[MATERIALIZED_VIEW_DEFINITION]) != json.loads(previous):
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh")
             properties[MATERIALIZED_VIEW_DEFINITION] = next_definition
             if full:
-                # Seal the new generation privately. A failed replacement never
-                # exposes its key store to readers of the previous generation.
                 self._replace(df.collect(), properties)
                 return
-
-            from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS
-
-            tx = _view_data_transaction(self._dataset())
-            # A previous driver may have exited after publication but before
-            # marking its files committed. Never adopt them into a later range.
-            ids = (tx.transaction_properties or {}).get(DAFT_CHECKPOINT_IDS)
-            if ids:
-                store.mark_committed(json.loads(ids))
-            commit_key = f"{generation}/{definition['source_snapshot']}"
-            write_lance(
-                df,
-                mode="append",
-                table_id=self.table_id,
-                namespace_impl=self.catalog.impl,
-                namespace_properties=self.catalog.properties,
-                io_config=self.catalog._io_config,
-                checkpoint=IdempotentCommit(store, commit_key),
-                transaction_properties={MATERIALIZED_VIEW_DEFINITION: next_definition},
+            schema = ds.schema
+            if PRIMARY_KEY.encode() not in (schema.field(key).metadata or {}):
+                raise ValueError(
+                    f"Materialized view {self.name!r} was created before incremental views kept a primary key. "
+                    "Use REFRESH MATERIALIZED VIEW ... FULL once"
+                )
+            # Lance compares the incoming schema with the table's exactly.
+            rows = (
+                pa.RecordBatch.from_struct_array(batch.to_struct_array().cast(pa.struct(schema)))
+                for batch in df.to_arrow_iter()
             )
+            staged, _ = (
+                ds.merge_insert(key)
+                .when_not_matched_insert_all()
+                .execute_uncommitted(pa.RecordBatchReader.from_batches(schema, rows))
+            )
+            staged = dataclasses.replace(
+                staged,
+                transaction_properties={
+                    **(staged.transaction_properties or {}),
+                    MATERIALIZED_VIEW_DEFINITION: next_definition,
+                },
+            )
+            try:
+                # Lance refuses this commit when another writer has inserted one of
+                # these keys, or replaced the view, since `ds` was read.
+                lance.LanceDataset.commit(ds, staged)
+            except lance.commit.CommitConflictError as exc:
+                raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
+            self._latest()
 
     def version(self) -> str | None:
         return str(self._dataset().version)
 
     def _write(self, df: DataFrame, mode: Literal["create", "overwrite"], properties: dict[str, str] | None) -> None:
-        options: dict[str, Any] = {}
+        # Lance reports the rows added between two versions only for a table with
+        # stable row ids, and a write enables them only at creation.
+        options: dict[str, Any] = {"enable_stable_row_ids": True}
         if properties:
             # Lance replaces the schema with the rows, so the properties travel as
             # its metadata. Start from the result's own Arrow schema: a schema
             # built by hand can change a column's type.
-            options["schema"] = df.schema().to_pyarrow_schema().with_metadata(properties)
-        if properties and MATERIALIZED_VIEW_DEFINITION in properties:
-            # Stable row ids let a reader follow the view's changes between versions.
-            options["enable_stable_row_ids"] = True
+            schema = df.schema().to_pyarrow_schema()
+            key = json.loads(properties.get(MATERIALIZED_VIEW_DEFINITION, "{}")).get("incremental_key")
+            if key is not None:
+                schema = _with_primary_key(schema, key)
+            options["schema"] = schema.with_metadata(properties)
         write_lance(
             df,
             mode=mode,
@@ -389,6 +427,8 @@ class LanceTable(Table):
             io_config=self.catalog._io_config,
             **options,
         )
+        if self._handle is not None:
+            self._latest()
 
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
@@ -400,7 +440,7 @@ class LanceTable(Table):
         # as refresh from the version check through the settings commit.
         lock = self._view_lock() if definition.get("incremental_key") else nullcontext()
         with lock:
-            dataset = self._dataset()
+            dataset = self._latest()
             if expected_version is not None and str(dataset.version) != expected_version:
                 raise ValueError(
                     f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
@@ -409,6 +449,9 @@ class LanceTable(Table):
             dataset.update_schema_metadata(dict(properties), replace=True)
 
     def read(self, **options: Any) -> DataFrame:
+        if self._handle is not None:
+            # The version this object reports is the version it reads.
+            options.setdefault("version", self._handle.version)
         return read_lance(
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,
@@ -433,6 +476,7 @@ class LanceTable(Table):
             io_config=options.pop("io_config", self.catalog._io_config),
             **options,
         )
+        self._latest()
 
     def overwrite(self, df: DataFrame, **options: Any) -> None:
         raise NotImplementedError("Overwriting Lance tables is unsupported")

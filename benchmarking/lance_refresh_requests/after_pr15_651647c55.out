@@ -1,0 +1,69 @@
+root: s3://daft-mine/<run>  daft: 0.7.26+sql.1798589747.gcc74d6a6d2  pylance: 15.0.0
+
+ok   CREATE TABLE src: 0.25s local  udf_inputs=[]  result=
+   S3 requests received: 32  {'GET': 17, 'LIST': 8, 'PUT': 7}
+   lance.dataset opens: 1  {'daft_lance/lance_data_sink.py:_absorb_existing_dataset': 1}
+   namespace client calls: 2  {'table_exists': 1, 'describe_table': 1}
+
+ok   CREATE incremental view v: 0.36s local  udf_inputs=[1, 2]  result=
+   S3 requests received: 77  {'GET': 56, 'LIST': 11, 'PUT': 10}
+   lance.dataset opens: 7  {'daft_lance/utils.py:construct_lance_dataset_handle': 2, 'daft_lance/namespace.py:open_dataset_from_open_kwargs': 2, '__lance.py:version': 1, '__lance.py:_incremental_scan': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset': 1}
+   namespace client calls: 13  {'table_exists': 4, 'describe_table': 9}
+
+ok   CREATE dependent aggregate agg: 0.21s local  udf_inputs=[]  result=
+   S3 requests received: 61  {'GET': 47, 'LIST': 8, 'PUT': 6}
+   lance.dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs': 2, '__lance.py:version': 1, 'daft_lance/utils.py:construct_lance_dataset_handle': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset': 1}
+   namespace client calls: 9  {'table_exists': 3, 'describe_table': 6}
+
+ok   CREATE manual view m: 0.33s local  udf_inputs=[]  result=
+   S3 requests received: 63  {'GET': 47, 'LIST': 9, 'PUT': 7}
+   lance.dataset opens: 5  {'daft_lance/namespace.py:open_dataset_from_open_kwargs': 2, '__lance.py:version': 1, 'daft_lance/utils.py:construct_lance_dataset_handle': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset': 1}
+   namespace client calls: 9  {'table_exists': 3, 'describe_table': 6}
+
+ok   SELECT from v: 0.09s local  udf_inputs=[]  result=[1, 2]
+   S3 requests received: 29  {'GET': 27, 'LIST': 2}
+   lance.dataset opens: 3  {'daft_lance/namespace.py:open_dataset_from_open_kwargs': 2, 'daft_lance/utils.py:construct_lance_dataset_handle': 1}
+   namespace client calls: 6  {'table_exists': 2, 'describe_table': 4}
+
+ok   scheduled pass, nothing changed: 0.16s local  udf_inputs=[]  result=[('m', 'skipped', 0.0), ('v', 'skipped', 0.0), ('agg', 'skipped', 0.0)]
+   S3 requests received: 37  {'GET': 33, 'LIST': 4}
+   lance.dataset opens: 4  {'__lance.py:properties': 4}
+   namespace client calls: 9  {'list_tables': 1, 'table_exists': 4, 'describe_table': 4}
+
+ok   scheduled pass, nothing changed (repeat): 0.14s local  udf_inputs=[]  result=[('m', 'skipped', 0.0), ('v', 'skipped', 0.0), ('agg', 'skipped', 0.0)]
+   S3 requests received: 37  {'GET': 33, 'LIST': 4}
+   lance.dataset opens: 4  {'__lance.py:properties': 4}
+   namespace client calls: 9  {'list_tables': 1, 'table_exists': 4, 'describe_table': 4}
+
+ok   INSERT one row into src: 0.15s local  udf_inputs=[]  result=
+   S3 requests received: 30  {'GET': 20, 'LIST': 7, 'PUT': 3}
+   lance.dataset opens: 2  {'__lance.py:schema': 1, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset': 1}
+   namespace client calls: 5  {'table_exists': 2, 'describe_table': 3}
+
+ok   scheduled pass, one new row: 0.44s local  udf_inputs=[3]  result=[('m', 'skipped', 0.0), ('v', 'refreshed', 0.2), ('agg', 'refreshed', 0.14)]
+   S3 requests received: 210  {'GET': 162, 'LIST': 35, 'PUT': 13}
+   lance.dataset opens: 18  {'daft_lance/namespace.py:open_dataset_from_open_kwargs': 6, '__lance.py:properties': 4, 'daft_lance/utils.py:construct_lance_dataset_handle': 3, '__lance.py:version': 2, 'daft_lance/lance_data_sink.py:_absorb_existing_dataset': 2, 'daft_lance/lance_data_sink.py:_finalize_checkpointed': 1}
+   namespace client calls: 32  {'list_tables': 1, 'table_exists': 8, 'describe_table': 23}
+
+ok   scheduled pass, nothing changed (after): 0.14s local  udf_inputs=[]  result=[('m', 'skipped', 0.0), ('v', 'skipped', 0.0), ('agg', 'skipped', 0.0)]
+   S3 requests received: 37  {'GET': 33, 'LIST': 4}
+   lance.dataset opens: 4  {'__lance.py:properties': 4}
+   namespace client calls: 9  {'list_tables': 1, 'table_exists': 4, 'describe_table': 4}
+
+ok   single REFRESH v, nothing changed: 0.17s local  udf_inputs=[]  result=
+   S3 requests received: 55  {'GET': 48, 'LIST': 7}
+   lance.dataset opens: 5  {'daft_lance/utils.py:construct_lance_dataset_handle': 2, '__lance.py:properties': 1, '__lance.py:version': 1, '__lance.py:_incremental_scan': 1}
+   namespace client calls: 12  {'table_exists': 5, 'describe_table': 7}
+
+ok   list tables only: 0.03s local  udf_inputs=[]  result={'catalog': ['recast_scenes', 'recast_scenes', 'recast_scenes', 'recast_scenes'], 'namespace': [None, None, None, None], 'table': ['agg', 'm', 'src', 'v']}
+   S3 requests received: 3  {'GET': 3}
+   lance.dataset opens: 0  {}
+   namespace client calls: 1  {'list_tables': 1}
+
+ok   one bare open of v: 0.07s local  udf_inputs=[]  result=2
+   S3 requests received: 8  {'GET': 7, 'LIST': 1}
+   lance.dataset opens: 1  {'__lance.py:version': 1}
+   namespace client calls: 2  {'table_exists': 1, 'describe_table': 1}
+
+requests for a pass with nothing changed, after each of 15 more one-row refreshes:
+   [37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37]

@@ -205,3 +205,68 @@ class TestExtensionTypeDataFrameIntegration:
         df = df.with_column("id", df["id"].cast(ext_dtype))
         result = df.select("id").collect()
         assert result.schema()["id"].dtype.is_extension()
+
+
+class StrictStorage(pa.ExtensionType):
+    """An extension type that, like Lance's blob type, accepts only the storage type it declares."""
+
+    STORAGE = pa.struct([pa.field("data", pa.binary()), pa.field("uri", pa.string())])
+
+    def __init__(self):
+        super().__init__(self.STORAGE, "test.strict_storage")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        if storage_type != cls.STORAGE:
+            raise TypeError(f"expected {cls.STORAGE}, got {storage_type}")
+        return cls()
+
+    def __reduce__(self):
+        return StrictStorage, ()
+
+
+class TestExtensionTypeWithoutData:
+    """A type that arrives from Arrow without any data converts back to the type it came as."""
+
+    def setup_class(self):
+        pa.register_extension_type(StrictStorage())
+
+    def teardown_class(self):
+        pa.unregister_extension_type("test.strict_storage")
+
+    def test_datatype_roundtrip(self):
+        assert DataType.from_arrow_type(StrictStorage()).to_arrow_dtype() == StrictStorage()
+
+    def test_schema_roundtrip(self):
+        schema = pa.schema([pa.field("payload", StrictStorage())])
+        assert daft.Schema.from_pyarrow_schema(schema).to_pyarrow_schema() == schema
+
+    def test_empty_record_batch(self):
+        from daft.recordbatch import RecordBatch
+
+        schema = pa.schema([pa.field("payload", StrictStorage())])
+        table = RecordBatch.empty(daft.Schema.from_pyarrow_schema(schema)).to_arrow_table()
+        assert table.schema == schema
+        assert table.num_rows == 0
+
+
+def test_from_arrow_type_does_not_create_the_runner():
+    import subprocess
+    import sys
+
+    script = (
+        "import pyarrow as pa, daft\n"
+        "from daft import DataType\n"
+        "class T(pa.ExtensionType):\n"
+        "    def __init__(self): super().__init__(pa.int64(), 'test.runner_free')\n"
+        "    def __arrow_ext_serialize__(self): return b''\n"
+        "    @classmethod\n"
+        "    def __arrow_ext_deserialize__(cls, storage_type, serialized): return cls()\n"
+        "    def __reduce__(self): return T, ()\n"
+        "DataType.from_arrow_type(T())\n"
+        "daft.set_runner_native()\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)

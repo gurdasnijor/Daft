@@ -175,6 +175,17 @@ A definition names catalogs by their session alias. A view written under alias
 
 ## Incremental refresh
 
+> **Superseded in part.** This section describes the first design, which kept
+> the keys a view had processed in a Daft checkpoint store under
+> `.daft-checkpoints/<generation>`. That store is no longer used. A refresh now
+> reads the rows Lance reports as added since the source version the view last
+> read (the source must have stable row IDs), and adds them to the view with
+> `merge_insert` on the view's Lance primary key, in one commit that also
+> records the new source version. See
+> [the statement reference](statements/materialized_view.md#incremental-refresh-on-lance-tables)
+> for the behaviour and [the audit](https://github.com/gurdasnijor/Daft/pull/18) for the
+> measurements behind the change. The text below is kept for its reasoning.
+
 A full rebuild re-runs every UDF over every source row. For a view that
 captions or embeds rows with a model, that cost is the reason to have the view
 at all. Daft's checkpoint support (`daft.CheckpointStore`, already in this
@@ -319,7 +330,8 @@ A view is due when all of these hold:
 - a source's version differs from the recorded one, or a source has no version.
 
 A view over a memory table refreshes every interval. A Lance source at the
-same version can be skipped. Incremental views also check source identity.
+same version can be skipped. An incremental view also compares the source
+transaction it recorded, with one read of the source's history.
 
 Call this from your scheduler to refresh the views that are due.
 
@@ -332,7 +344,10 @@ cron. The call lists the views in the current catalog, applies the rule above
 and refreshes the due ones in dependency order, a view after the views it
 reads. It returns a status for each view. Failed dependencies block their
 descendants, independent views continue and cycles are reported. A skipped
-check writes nothing. The check plans queries and can read transaction history.
+check writes nothing. A view is planned only when a source has moved, so a
+pass validates a view only then: a function missing from the scheduler's
+session, a temporary table shadowing a source or missing checkpoints is
+reported as `failed` at the first pass after new data, and as `skipped` before.
 
 Alternatives considered:
 
@@ -394,9 +409,13 @@ Implements [Auto refresh](#auto-refresh) with an external scheduler calling
   fragments.
 - `ALTER` edits the stored JSON and changes only the two settings, so fields
   written by a newer build are kept.
-- The due check plans the view's query to read its sources' current versions,
-  instead of resolving the recorded names. It therefore needs the view's
-  functions attached, as a refresh does.
+- A pass loads each table in the catalog once. The due check compares the
+  versions those tables hold with the versions the view recorded, and plans
+  the view's query only when a source has moved, is not in the current
+  catalog, or has no version. Planning needs the view's functions attached,
+  as a refresh does. A Lance table keeps the dataset it opened, as Daft's
+  other catalog tables keep the table they loaded, and moves it forward after
+  its own writes.
 - With no `auto_refresh_interval_seconds`, the interval is zero.
 - Results carry the wall time of each view's check and refresh.
 - `refresh_materialized_views(due_only=False)` refreshes every view.
@@ -411,6 +430,21 @@ Probes on pylance 15.0.0, local disk:
 
 The memory catalog has no versions, so `ALTER` racing a refresh in another
 thread is not detected there.
+
+Storage requests for one pass over a source, an incremental view, an aggregate
+over that view and a manual view, counted by a local S3-compatible server
+(SeaweedFS 4.59, pylance 15.0.0). This is not a measurement of a remote object
+store. The script and its output are in
+[`benchmarking/lance_refresh_requests`](../../benchmarking/lance_refresh_requests/README.md).
+
+| Pass | Each method opened the table | One open per table |
+| --- | ---: | ---: |
+| Nothing changed | 100 | 37 |
+| Nothing changed, 15 one-row refreshes later | 148 | 37 |
+| One new source row | 238 | 210 |
+
+A pass that does refresh a view still costs more after each refresh. That is
+not addressed here.
 
 ## Verification
 

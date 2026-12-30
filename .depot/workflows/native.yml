@@ -1,0 +1,109 @@
+name: Native PR
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .depot/**
+      - .cargo/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - src/**
+      - daft/**
+      - tests/**
+      - pyproject.toml
+      - uv.lock
+  # Refresh the shared build after a Rust merge. Python-only changes do
+  # not invalidate Cargo's output.
+  push:
+    branches: [main]
+    paths:
+      - .depot/workflows/native.yml
+      - .cargo/config.toml
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - src/**/*.rs
+      - src/**/Cargo.toml
+      - src/daft-dashboard/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daft-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: depot-ubuntu-24.04-64
+    timeout-minutes: 6
+    env:
+      DAFT_ANALYTICS_ENABLED: "0"
+      DAFT_DASHBOARD_SKIP_BUILD: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_OPT_LEVEL: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.23"
+          enable-cache: false
+          python-version: "3.12"
+      # Keep the fallback within the same toolchain, dependencies and
+      # build-script inputs. The last prefix also matches the original seed.
+      - id: cache
+        run: echo "prefix=native-v2-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'src/daft-minhash/build.rs', 'src/daft-dashboard/**') }}" >> "$GITHUB_OUTPUT"
+      # Leave Cargo home outside the checkout. Otherwise xet-runtime's
+      # git_version! tracks this repo's HEAD and invalidates the I/O crates.
+      - uses: actions/cache/restore@v6
+        id: restore
+        with:
+          path: &cargo-paths |
+            target
+            ~/.cargo/git
+            ~/.cargo/registry
+            ~/.rustup/toolchains/nightly-*
+          key: ${{ steps.cache.outputs.prefix }}-${{ hashFiles('src/**/*.rs', 'src/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.cache.outputs.prefix }}-
+            ${{ steps.cache.outputs.prefix }}
+      - name: Prepare the PR version and toolchain
+        run: python .depot/prepare-wheel.py pr
+      - name: Compile the native Linux wheel
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          uv venv
+          uv pip install maturin==1.13.3
+          # Nightly Cargo checks source contents but still checks mtimes for
+          # these two build scripts. Their inputs are in the cache key above.
+          printf '\n[unstable]\nchecksum-freshness = true\ngit = "shallow-deps"\n' >> .cargo/config.toml
+          git ls-files -z src/daft-dashboard src/daft-minhash/build.rs | xargs -0 touch -d @1577836800
+          .venv/bin/maturin build --locked --compatibility linux -i .venv/bin/python --out dist --compression-level 1
+      - name: Test the installed wheel
+        env:
+          PYTEST_ADDOPTS: -n 4
+        run: |
+          source .venv/bin/activate
+          uv pip install pytest-xdist
+          bash .depot/test-wheel.sh uv pip
+      # Only a successful main build can advance the cache shared by PRs.
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: *cargo-paths
+          key: ${{ steps.restore.outputs.cache-primary-key }}
+      # The publisher sees artifacts across workflows on the same push.
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'push'
+        with:
+          name: native-pr-x86_64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
