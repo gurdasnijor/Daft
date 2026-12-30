@@ -78,8 +78,8 @@ impl DaftFile {
 
             Ok(Self::from_bytes(media_type, buf))
         } else {
-            // we wrap it in a BufReader so we are not making so many network requests for each byte read
-            let buffered_reader = BufReader::with_capacity(buf_size, reader);
+            // we buffer the reads so we are not making so many network requests for each byte read
+            let buffered_reader = BufferedObjectReader::new(reader, buf_size);
 
             Ok(Self {
                 media_type,
@@ -224,7 +224,8 @@ impl ObjectSourceReader {
 
 impl Read for ObjectSourceReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
+        // A seek may put the position past the end; the store rejects a range that starts there.
+        if buf.is_empty() || self.position >= self.size {
             return Ok(0);
         }
 
@@ -301,22 +302,10 @@ impl Seek for ObjectSourceReader {
         let new_position = match pos {
             SeekFrom::Start(offset) => offset as usize,
             SeekFrom::End(offset) => {
-                let rt = common_runtime::get_io_runtime(true);
-
-                let source = self.source.clone();
-                let uri = self.uri.clone();
-                let io_stats = self.io_stats.clone();
-
-                let size = rt
-                    .block_within_async_context(async move {
-                        source.get_size(&uri, io_stats).await.map_err(map_get_error)
-                    })
-                    .map_err(map_async_error)??;
-
                 if offset < 0 {
-                    size.saturating_sub((-offset) as usize)
+                    self.size.saturating_sub((-offset) as usize)
                 } else {
-                    size.saturating_add(offset as usize)
+                    self.size.saturating_add(offset as usize)
                 }
             }
             SeekFrom::Current(offset) => {
@@ -335,8 +324,68 @@ impl Seek for ObjectSourceReader {
     }
 }
 
+/// Buffered reads of a remote object, where a seek costs nothing until the next read.
+///
+/// `BufReader::seek` empties its buffer. A decoder seeks to the end to learn the size of a
+/// file and straight back, and each such pair would refill the buffer from the object store.
+pub(crate) struct BufferedObjectReader {
+    reader: BufReader<ObjectSourceReader>,
+    /// Where the next read starts.
+    position: u64,
+}
+
+impl BufferedObjectReader {
+    fn new(reader: ObjectSourceReader, capacity: usize) -> Self {
+        Self {
+            reader: BufReader::with_capacity(capacity, reader),
+            position: 0,
+        }
+    }
+
+    pub(crate) fn get_ref(&self) -> &ObjectSourceReader {
+        self.reader.get_ref()
+    }
+
+    /// Moves the buffered reader to `position`, keeping its buffer when the position is inside it.
+    fn settle(&mut self) -> io::Result<()> {
+        let at = self.reader.stream_position()?;
+        if at != self.position {
+            self.reader
+                .seek_relative(self.position as i64 - at as i64)?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for BufferedObjectReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.settle()?;
+        let bytes_read = self.reader.read(buf)?;
+        self.position += bytes_read as u64;
+        Ok(bytes_read)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.settle()?;
+        let bytes_read = self.reader.read_to_end(buf)?;
+        self.position += bytes_read as u64;
+        Ok(bytes_read)
+    }
+}
+
+impl Seek for BufferedObjectReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.position = match pos {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::End(offset) => (self.get_ref().size as u64).saturating_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.saturating_add_signed(offset),
+        };
+        Ok(self.position)
+    }
+}
+
 pub(crate) enum FileCursor {
-    ObjectReader(BufReader<ObjectSourceReader>),
+    ObjectReader(BufferedObjectReader),
     Memory(std::io::Cursor<Vec<u8>>),
 }
 
