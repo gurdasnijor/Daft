@@ -9,6 +9,14 @@ use std::{
 use indexmap::IndexMap;
 use petgraph::{Direction, graphmap::DiGraphMap};
 
+/// The stack of a thread that runs work over a view.
+///
+/// Planning a view's query recurses as deep as the query nests. A view refreshed
+/// alone is planned by the thread that called `sql`, usually on the main
+/// thread's 8 MiB. Rust gives a new thread 2 MiB, on which a query that
+/// refreshes alone can overflow when it is refreshed with other views.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// The views of one refresh, by their position in the map they came from. An
 /// edge leads from a view to a view that reads it.
 pub(crate) struct ViewGraph {
@@ -86,12 +94,16 @@ impl ViewGraph {
                             let name = names[view].as_str();
                             let blocked = blocked_by[view].map(|source| names[source].as_str());
                             let (finished, run) = (finished.clone(), &run);
-                            scope.spawn(move || {
+                            let work = move || {
                                 let result =
                                     catch_unwind(AssertUnwindSafe(|| run(name, waiting, blocked)));
                                 // The receiver outlives every refresh it started.
                                 let _ = finished.send((view, result));
-                            });
+                            };
+                            std::thread::Builder::new()
+                                .stack_size(STACK_BYTES)
+                                .spawn_scoped(scope, work)
+                                .expect("failed to spawn thread");
                             running += 1;
                         }
                         if running == 0 {

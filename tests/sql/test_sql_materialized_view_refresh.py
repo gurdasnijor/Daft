@@ -463,6 +463,25 @@ def test_refreshes_of_unrelated_views_run_together(sess: Session):
     assert ids(sess, "a") == ids(sess, "b") == [1, 2, 3]
 
 
+def test_a_deeply_nested_view_refreshes_with_other_views(sess: Session):
+    """Planning recurses as deep as the query nests, so a refresh in a group needs the stack a refresh alone has."""
+    depth = 24
+    steps = ", ".join(
+        f"c{i} AS (SELECT a.id + 1 AS id, a.s FROM c{i - 1} a JOIN src b ON b.s = a.s)" for i in range(1, depth + 1)
+    )
+    sess.sql(f"CREATE MATERIALIZED VIEW deep AS WITH c0 AS (SELECT id, s FROM src), {steps} SELECT id FROM c{depth}")
+    sess.sql("CREATE MATERIALIZED VIEW flat AS SELECT id FROM src")
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s; REFRESH MATERIALIZED VIEW deep")
+    assert ids(sess, "deep") == [depth + 1, depth + 2, depth + 3]
+    sess.sql("""
+        INSERT INTO src SELECT 4 AS id, 'd' AS s;
+        REFRESH MATERIALIZED VIEW deep;
+        REFRESH MATERIALIZED VIEW flat
+    """)
+    assert ids(sess, "deep") == [depth + 1, depth + 2, depth + 3, depth + 4]
+    assert ids(sess, "flat") == [1, 2, 3, 4]
+
+
 def test_refreshes_with_a_statement_between_them_run_one_at_a_time(sess: Session):
     meeting_views(sess)
     MEETING["timeout"] = 0.5
