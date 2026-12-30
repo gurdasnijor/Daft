@@ -418,7 +418,10 @@ def test_failed_view_blocks_only_its_dependents(sess: Session):
     for name, old in before.items():
         assert definition(sess, name) == old
     FAIL_ON.clear()
-    assert all(r.status == "refreshed" for r in sess.refresh_materialized_views(due_only=False))
+    again = statuses(sess.refresh_materialized_views(due_only=False))
+    # The view that refreshed over this version of its source is left as it is.
+    assert again.pop("home.other") == ("skipped" if is_lance(sess) else "refreshed")
+    assert set(again.values()) == {"refreshed"}
     assert ids(sess, "leaf") == [1, 2, 3]
 
 
@@ -429,6 +432,7 @@ def test_cycle_from_recreated_view_is_reported_before_evaluation(sess: Session):
         DROP MATERIALIZED VIEW a;
         CREATE MATERIALIZED VIEW a AS SELECT id FROM b;
         CREATE MATERIALIZED VIEW other AS SELECT id FROM src;
+        INSERT INTO src SELECT 3 AS id, 'c' AS s;
     """)
     before = {name: definition(sess, name) for name in ("a", "b")}
     results = {r.name: r for r in sess.refresh_materialized_views(due_only=False)}
@@ -484,6 +488,7 @@ def test_a_deeply_nested_view_refreshes_with_other_views(sess: Session):
 
 def test_refreshes_with_a_statement_between_them_run_one_at_a_time(sess: Session):
     meeting_views(sess)
+    sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
     MEETING["timeout"] = 0.5
     with pytest.raises(Exception, match="the refresh of b did not start"):
         sess.sql("REFRESH MATERIALIZED VIEW a; SELECT 1 AS x; REFRESH MATERIALIZED VIEW b")
