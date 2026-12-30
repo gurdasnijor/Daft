@@ -176,9 +176,16 @@ class LanceCatalog(Catalog):
         return True
 
     def _get_table(self, ident: Identifier) -> Table:
-        if not self._has_table(ident):
+        if len(ident) != 1:
             raise NotFoundError(f"Table {ident} not found")
-        return LanceTable(self, ident)
+        table = LanceTable(self, ident)
+        try:
+            # The lookup that says whether the table exists also says where it
+            # is, so the table keeps the answer and is not looked up again.
+            table._describe()
+        except ln.TableNotFoundError:
+            raise NotFoundError(f"Table {ident} not found") from None
+        return table
 
     def _list_tables(self, pattern: str | None = None) -> list[Identifier]:
         if pattern is not None:
@@ -228,6 +235,7 @@ class LanceTable(Table):
         # Opened on first use and kept, as Daft's other catalog tables keep the
         # table they loaded. Each open costs several storage round trips.
         self._handle: lance.LanceDataset | None = None
+        self._described: ln.DescribeTableResponse | None = None
 
     @property
     def name(self) -> str:
@@ -241,13 +249,32 @@ class LanceTable(Table):
         others have committed since.
         """
         if self._handle is None:
-            self._handle = lance.dataset(
+            described = self._describe()
+            if described.location is None:
+                raise ValueError(f"Namespace did not return a location for table {self.name!r}")
+            # `lance.dataset(namespace_client=..., table_id=...)` describes the
+            # table and then calls this constructor. The table is already
+            # described, so call it with that answer, as daft-lance does for a
+            # table its driver has resolved (`DatasetOpenContext._open`).
+            self._handle = lance.LanceDataset(
+                described.location,
+                # The namespace's storage options take precedence, as in `lance.dataset`.
+                storage_options={**(self.catalog._storage_options or {}), **(described.storage_options or {})} or None,
                 namespace_client=self.catalog.client,
                 table_id=self.table_id,
-                storage_options=self.catalog._storage_options,
+                namespace_client_managed_versioning=described.managed_versioning is True,
             )
         ds = self._handle
         return ds if version is None or version == ds.version else ds.checkout_version(version)
+
+    def _describe(self) -> ln.DescribeTableResponse:
+        """What the namespace says about this table: its location, storage options and who versions it.
+
+        Asked once for this object. Get the table again to ask again.
+        """
+        if self._described is None:
+            self._described = self.catalog.client.describe_table(ln.DescribeTableRequest(id=self.table_id))
+        return self._described
 
     def _latest(self) -> lance.LanceDataset:
         """The table as committed now. A write decides from this, never from an earlier look."""
