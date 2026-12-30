@@ -7,18 +7,22 @@ Use one to keep the output of an expensive query, such as a model called through
 ## Syntax
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (incremental_key = '<column>')] AS <query>
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [WITH (<setting> = <value> [, ...])] AS <query>
 
 REFRESH MATERIALIZED VIEW <name> [FULL]
 
+ALTER MATERIALIZED VIEW <name> SET <setting> = <value> [, ...]
+
 DROP MATERIALIZED VIEW [IF EXISTS] <name> [, ...]
+
+SHOW MATERIALIZED VIEWS [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
 ```
 
 | Parameter | Description |
 | --------- | ----------- |
 | `<name>`  | The view's name. It is resolved like a table name in `CREATE TABLE`, so an unqualified name goes to the current catalog and namespace. |
 | `<query>` | A `SELECT` over catalog tables. It can call functions attached to the session. |
-| `<column>` | A nonempty, single-quoted output column name for incremental refresh on Lance. |
+| `<setting>` | `incremental_key` on creation, plus `auto_refresh_enabled` (default `false`) and `auto_refresh_interval_seconds` (a nonnegative whole number). |
 
 ## Examples
 
@@ -41,32 +45,28 @@ Rows added to `frames` do not appear until the view is refreshed.
 REFRESH MATERIALIZED VIEW frame_captions;
 ```
 
-Drop the view and its stored rows when you no longer need them.
+List the views in the current catalog and namespace, then drop one.
 
 ```sql
+SHOW MATERIALIZED VIEWS;
 DROP MATERIALIZED VIEW frame_captions;
 ```
 
-In Python, use `Session.sql` for the same statements. This example refreshes two views together and reads the result.
+The same operations from Python:
 
 ```python
-session.sql("""
-    CREATE MATERIALIZED VIEW frame_captions AS
-        SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected;
-    CREATE MATERIALIZED VIEW caption_count AS
-        SELECT count(*) AS n FROM frame_captions
-""")
+view = session.create_materialized_view(
+    "frame_captions",
+    "SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected",
+)
+view.refresh()
+view.definition["refreshed_at"]
+view.read().show()
 
-# After adding frames, name both views in one script.
-counts = session.sql("""
-    REFRESH MATERIALIZED VIEW frame_captions;
-    REFRESH MATERIALIZED VIEW caption_count;
-    SELECT * FROM caption_count
-""")
-counts.show()
+session.open_materialized_view("frame_captions")
+session.list_materialized_views()
+session.drop_materialized_view("frame_captions")
 ```
-
-When migrating an existing job, remove scheduling options from `CREATE` and have the caller submit the named refresh statements together. Daft ignores legacy scheduling fields in stored definitions. Existing views keep their rows and progress.
 
 ## Incremental refresh on Lance tables
 
@@ -89,7 +89,7 @@ A refresh only adds rows. A row deleted from a source, or changed there under th
 
 A refresh takes the cheapest of two routes each time it runs.
 
-**Rows added to one table.** The view maps the rows of one table of its own catalog, and only appends have happened to that table since the last refresh. Daft pins the source version and records its transaction identity, asks Lance for the rows added between the version the view last read and the pinned one, and evaluates the query on those rows only. The source needs Lance [stable row IDs](https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids) for this. Every table this catalog creates has them. A table created elsewhere needs `enable_stable_row_ids=True` when it is created: a later write does not enable them. Index creation and ordinary compaction of the source keep this route open.
+**Rows added to one table.** The view maps the rows of one table of its own catalog, and only appends have happened to that table since the last refresh. Daft pins the source version and records its transaction identity, asks Lance for the rows added between the version the view last read and the pinned one, and evaluates the query on those rows only. The source needs Lance [stable row IDs](https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids) for this. Every table this catalog creates has them. A table created elsewhere needs `enable_stable_row_ids=True` when it is created: a later write does not enable them. Index creation and ordinary compaction of the source keep this route open, and so does a change to the settings of a view it reads.
 
 **Keys the view does not hold.** Everything else: the query joins tables, reads a table of another catalog, reads a table without stable row IDs, or its source was rebuilt, updated, deleted from or created again. Daft reads the sources in full and leaves out the keys the view holds at the table the key comes from, before the rest of the query runs. A function in the query is called only for keys the view does not hold.
 
@@ -107,7 +107,7 @@ Aggregation, ordering, limits, windows and subqueries in an incremental view are
 
 An unchanged source skips the write: the refresh compares each source's version with the one the view recorded before it plans the query, so it calls no function and does not check the query against the session. When a source advances but the refresh has no rows to add, Daft commits the new source position with no new data fragments.
 
-A refresh adds its rows and its progress to the view in one Lance commit. The first population and `FULL` collect the result before publication and start a new generation. An incremental refresh keeps the generation and stores the current definition in its Lance transaction. Read the current progress as JSON from `session.get_table("labelled").properties()["daft.mv.definition"]`. The Arrow schema metadata alone may lag behind the latest refresh.
+A refresh adds its rows and its progress to the view in one Lance commit. The first population and `FULL` collect the result before publication and start a new generation. An incremental refresh keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest refresh.
 
 ### S3-compatible catalogs
 
@@ -127,10 +127,10 @@ with daft.planning_config_ctx(default_io_config=io):
 with daft.Session() as session:
     session.attach_catalog(catalog, alias="store")
     session.use("store")
-    session.sql("REFRESH MATERIALIZED VIEW labelled")
+    results = session.refresh_materialized_views()
 ```
 
-**Two refreshes of one view at the same time.** Lance accepts the rows of one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Two rebuilds are kept apart the same way: the one that commits second fails with that message and the view keeps the rows of the first. Retry the failed refresh. A refresh that has no rows to add does not conflict with another: both succeed, and if the one that read the older source version commits last, the next refresh evaluates the source rows between the two versions again and adds none of them twice.
+**Two refreshes of one view at the same time.** Lance accepts the rows of one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Two rebuilds are kept apart the same way: the one that commits second fails with that message and the view keeps the rows of the first. Run it again, or leave it to the next scheduled pass. A refresh that has no rows to add does not conflict with another: both succeed, and if the one that read the older source version commits last, the next refresh evaluates the source rows between the two versions again and adds none of them twice. A settings change (`ALTER`) racing a refresh on object storage is not covered by this: serialize those in the caller.
 
 ### Recovery and storage
 
@@ -138,8 +138,66 @@ with daft.Session() as session:
 - A view created by an earlier build has no primary key and kept its progress in `.daft-checkpoints/<generation>` at the catalog root. Its next refresh asks for `REFRESH MATERIALIZED VIEW ... FULL` once. After that the `.daft-checkpoints` directory is unused and can be deleted.
 - Keep every source version from the last recorded source position until the next refresh succeeds. Pruning a required version stops the refresh before any UDF runs. Restore access or deliberately rebuild with `FULL`, which evaluates the whole input.
 - Preserve Lance transaction history between refreshes. Stop and inspect the table if its latest transaction cannot supply progress. External writers, concurrent DDL and table maintenance during a refresh are unsupported.
-- On local POSIX directories an advisory lock serializes incremental refreshes of the same view. All writers must respect the lock.
+- On local POSIX directories an advisory lock also coordinates refresh and ALTER. All writers must respect the lock.
 - A failed UDF can run again on retry, and so can one whose refresh lost a race. Nothing guarantees exactly-once execution of external services.
+## Scheduled refresh
+
+You can enable both options together. Here the first run computes labels for all qualifying rows. On later scheduled runs, only new source keys reach the query.
+
+```python
+view = session.create_materialized_view(
+    "scheduled_labels",
+    "SELECT id, upper(label) AS label FROM events WHERE selected",
+    incremental_key="id",
+    auto_refresh_enabled=True,
+    auto_refresh_interval_seconds=300,
+)
+view.alter(auto_refresh_interval_seconds=600)
+```
+
+Changing settings keeps the generation, source position, and rows. Run `view.refresh(full=True)` only when you intend to rebuild every row. The rebuild starts a new generation.
+
+Daft runs no scheduler. One call refreshes the views that are due, and you run it from a scheduler you already have, such as cron or an orchestrator's schedule:
+
+```python
+for result in session.refresh_materialized_views():
+    print(result.name, result.status, result.detail, result.seconds)
+```
+
+A view written without refresh settings defaults to manual refresh. Named `REFRESH MATERIALIZED VIEW` still works. To opt an existing view into scheduled refresh, run `ALTER MATERIALIZED VIEW captions_per_video SET auto_refresh_enabled = true` with the appropriate view name. `CREATE MATERIALIZED VIEW IF NOT EXISTS` leaves existing settings unchanged.
+
+Turn it on per view, at creation or later:
+
+```sql
+CREATE MATERIALIZED VIEW captions_per_video
+WITH (auto_refresh_enabled = true, auto_refresh_interval_seconds = 300)
+AS SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id;
+
+ALTER MATERIALIZED VIEW captions_per_video SET auto_refresh_interval_seconds = 900;
+ALTER MATERIALIZED VIEW captions_per_video SET auto_refresh_enabled = false;
+```
+
+```python
+view = session.create_materialized_view(
+    "captions_per_video",
+    "SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id",
+    auto_refresh_enabled=True,
+    auto_refresh_interval_seconds=300,
+)
+view.alter(auto_refresh_interval_seconds=900)
+```
+
+`refresh_materialized_views` looks at every materialized view in the session's current catalog. It refreshes a view when all of these hold:
+
+- `auto_refresh_enabled` is true,
+- `auto_refresh_interval_seconds` have passed since the view's `refreshed_at`. With no interval set, this always holds,
+- a source table's version differs from the one recorded at the last refresh.
+
+A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check opens each table in the catalog once, compares source versions, and plans a query only when a source has changed. An incremental view also confirms that its source is still the table it read, with one read of that table's history. A view whose sources have not moved is not planned, so a problem that only planning finds, such as a function missing from the session or missing checkpoints, is reported at the first pass after a source changes.
+
+Each view returns a status, elapsed time and a reason for a skip or failure. Daft refreshes a view as soon as the views it reads have finished, and views that do not read each other at the same time. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
+
+Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for one pass. Incremental views keep their normal refresh mode. The caller must select the same catalog alias and attach the functions used by the views.
 
 ## Behavior
 
@@ -149,14 +207,9 @@ with daft.Session() as session:
 
 **The view is read-only.** `INSERT INTO`, `Table.append` and `Table.overwrite` refuse a materialized view. `DROP MATERIALIZED VIEW` refuses a table that is not one.
 
-**The query reads catalog tables.** A temporary table, a session view or a DataFrame bound from Python is rejected, because another session could not find it at the next refresh. A `WITH` clause inside the query is fine. A view can read another materialized view. Include both in one refresh group to update the source first.
+**The query reads catalog tables.** A temporary table, a session view or a DataFrame bound from Python is rejected, because another session could not find it at the next refresh. A `WITH` clause inside the query is fine. A view can read another materialized view; refresh the one it reads first.
 
-**Consecutive `REFRESH` statements form a group.** Daft resolves every name before it starts work. A missing or invalid name stops the group. A different kind of statement ends the group.
-
-- Only the named views refresh. Other views supply their stored rows.
-- Each view waits for the views in the group it reads, regardless of statement order. Independent views can refresh concurrently.
-- A view named twice refreshes once. Either statement can request `FULL`.
-- If a refresh fails, its dependents keep their previous rows. Independent refreshes finish and keep their results. The script then stops with the first error. Views in a dependency cycle and their dependents do not run.
+**A script's `REFRESH` statements are one set of views.** Daft collects the views a script names until its next statement of another kind, then refreshes them by what they read: a view starts as soon as the views of the set it reads have finished, and views that do not read each other refresh at the same time, so two views that call models over the same table take as long as the slower one. The order of the statements does not matter, and a view named twice is refreshed once (rebuilt if either statement says `FULL`). A statement of another kind, such as an `INSERT`, ends the set, because it can change what a later refresh reads. The script continues when every view of the set has finished. If a refresh fails, the views of the set that read it are not refreshed, the others still finish and keep their results, and then the script stops with the first error. A name that is not a materialized view stops the script before any refresh starts. Views of the set that read each other in a cycle, which dropping and recreating a view can produce, fail without being evaluated. The scheduled pass orders the views of the catalog the same way.
 
 **Names keep their meaning.** The view stores the query text along with the current catalog and namespace at creation. A refresh resolves unqualified names against those, whatever `USE` is in effect. The refreshing session must attach the same catalogs under the same names, and the same functions. Only function names are stored, so a refresh uses whatever function the session has attached under each name.
 
@@ -172,11 +225,14 @@ with daft.Session() as session:
 | Lance (`Catalog.from_lance`) | Yes | Rebuilds store the definition in schema metadata. Incremental appends store it in transaction properties. LanceDB sees a plain table. |
 | Others | No | `CREATE MATERIALIZED VIEW` fails, because the catalog cannot store the definition. |
 
-For regular views, a catalog implements `Table.properties`, `Table._replace` and the `properties` argument of `Catalog._create_table_as`. Keyed views also use source versions, snapshots, incremental scans and atomic publication.
+A catalog adds support by implementing `Table.properties`, `Table._replace`, `Table._set_properties` (for `ALTER`) and the `properties` argument of `Catalog._create_table_as`. Scheduled refresh skips unchanged sources only for tables that implement `Table.version`.
 
 ## Limitations
 
-- `OR REPLACE`, a column list, `WITH NO DATA` and unknown options are rejected. To change the query or key, create a view under a new name.
+- No background scheduler. Something must call `refresh_materialized_views`.
+- `OR REPLACE`, a column list, `WITH NO DATA` and unknown options are rejected. `ALTER MATERIALIZED VIEW` changes scheduling settings only. To change the query or key, create a view under a new name.
+- A Lance settings update checks the version it read. Keep settings writes separate from refreshes on S3. A memory catalog has no version check.
 - A view that reads another view through a second alias of the same catalog is not recognized as depending on it, so one call may refresh them in either order.
 - The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. Regular Lance refreshes stream. A full rebuild of an incremental view collects its result.
+- `SHOW MATERIALIZED VIEWS` reads the properties of every table it lists.
 - Competing full replacements in Lance conflict, and so do two incremental refreshes that add the same key.
