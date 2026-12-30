@@ -375,6 +375,25 @@ def test_scheduler_detects_recreated_source_at_same_version(session):
     assert CALLS == []
 
 
+def test_scheduled_pass_refreshes_views_of_one_source_together(session):
+    # The pass holds one table object for `src`, and the two refreshes read it at the same time.
+    s = session
+    for name in ("a", "b"):
+        create(s, name)
+        s.sql(f"ALTER MATERIALIZED VIEW {name} SET auto_refresh_enabled = true")
+    for i in range(3, 11):
+        s.sql(f"INSERT INTO src SELECT {i} AS id")
+        results = sorted((r.name, r.status, r.detail) for r in s.refresh_materialized_views())
+        assert results == [("home.a", "refreshed", None), ("home.b", "refreshed", None)]
+        assert sorted((r.name, r.status) for r in s.refresh_materialized_views()) == [
+            ("home.a", "skipped"),
+            ("home.b", "skipped"),
+        ]
+    for name in ("a", "b"):
+        assert s.sql(f"SELECT id FROM {name} ORDER BY id").to_pydict()["id"] == list(range(1, 11))
+    assert sorted(CALLS) == sorted([*range(1, 11)] * 2)
+
+
 def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     s = session
     create(s)
