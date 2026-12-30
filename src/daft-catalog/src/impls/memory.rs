@@ -448,16 +448,6 @@ impl Table for MemoryTable {
         self.write(plan, Some(properties))
     }
 
-    fn set_properties(
-        &self,
-        properties: IndexMap<String, String>,
-        _expected_version: Option<String>,
-    ) -> CatalogResult<()> {
-        // A memory table has no version to compare, so the last writer wins.
-        *self.properties.write().unwrap() = properties;
-        Ok(())
-    }
-
     fn append(
         &self,
         plan: LogicalPlanBuilder,

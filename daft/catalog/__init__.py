@@ -1170,17 +1170,6 @@ class Table(ABC):
             f"{type(self).__name__} cannot store table properties, which materialized views require"
         )
 
-    def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
-        """Replaces this table's properties and keeps its rows.
-
-        ALTER MATERIALIZED VIEW calls this with the version it read the
-        properties at. If the table is no longer at `expected_version`, raise
-        instead of writing, so a refresh committed in between is not undone.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__} cannot store table properties, which materialized views require"
-        )
-
     ###
     # python methods
     ###

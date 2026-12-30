@@ -105,9 +105,6 @@ class _RustTable(Table):
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         self.inner.replace(df._builder._builder, properties)
 
-    def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
-        self.inner.set_properties(properties, expected_version)
-
 
 class View(_RustTable):
     pass
