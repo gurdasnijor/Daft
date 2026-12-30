@@ -14,10 +14,9 @@ use common_metrics::Stat;
 
 use crate::{
     engine::{
-        ExecEmitStatsArgsRecv, ExecEndArgs, ExecStartArgs, FinalizeArgs, PlanEndArgs,
-        PlanStartArgs, StartQueryArgs, apply_emit_stats, apply_exec_end, apply_exec_start,
-        apply_operator_end, apply_operator_start, apply_plan_end, apply_plan_start,
-        apply_query_end, apply_query_start,
+        ExecEmitStatsArgs, ExecEndArgs, ExecStartArgs, FinalizeArgs, PlanEndArgs, PlanStartArgs,
+        StartQueryArgs, apply_emit_stats, apply_exec_end, apply_exec_start, apply_operator_end,
+        apply_operator_start, apply_plan_end, apply_plan_start, apply_query_end, apply_query_start,
     },
     events::{Event, MetricValue},
     state::DashboardState,
@@ -173,8 +172,9 @@ fn import_event(event: &Event, state: &DashboardState) -> Result<(), EventLogErr
         Event::Stats(e) => apply_emit_stats(
             state,
             e.query_id.clone().into(),
-            ExecEmitStatsArgsRecv {
+            ExecEmitStatsArgs {
                 source_id: e.query_id.clone(),
+                operator_events: vec![],
                 stats: vec![(e.node_id, metrics_to_stats(&e.metrics))],
             },
         ),

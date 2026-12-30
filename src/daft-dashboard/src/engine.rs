@@ -50,8 +50,11 @@ async fn query_start(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
     Json(args): Json<StartQueryArgs>,
-) -> StatusCode {
-    apply_query_start(&state, query_id, args)
+) -> impl axum::response::IntoResponse {
+    (
+        apply_query_start(&state, query_id, args),
+        [(BATCH_HEADER, "1")],
+    )
 }
 
 pub(crate) fn apply_query_start(
@@ -99,7 +102,15 @@ pub struct QueryHeartbeatArgs {
 async fn query_heartbeat(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
-    Json(_args): Json<QueryHeartbeatArgs>,
+    Json(args): Json<QueryHeartbeatArgs>,
+) -> StatusCode {
+    apply_query_heartbeat(&state, query_id, args)
+}
+
+fn apply_query_heartbeat(
+    state: &DashboardState,
+    query_id: QueryID,
+    _args: QueryHeartbeatArgs,
 ) -> StatusCode {
     let query_info = state.queries.get_mut(&query_id);
     let Some(mut query_info) = query_info else {
@@ -213,9 +224,8 @@ struct PlanJsonConfig {
     pub children: Option<Vec<Self>>,
 }
 
-fn parse_physical_plan(physical_plan: &QueryPlan) -> OperatorInfos {
-    let parsed_plan = serde_json::from_str::<PlanJsonConfig>(physical_plan)
-        .expect("Failed to parse physical plan");
+fn parse_physical_plan(physical_plan: &QueryPlan) -> serde_json::Result<OperatorInfos> {
+    let parsed_plan = serde_json::from_str::<PlanJsonConfig>(physical_plan)?;
     let mut operators = HashMap::new();
 
     let mut plans = vec![parsed_plan];
@@ -244,7 +254,7 @@ fn parse_physical_plan(physical_plan: &QueryPlan) -> OperatorInfos {
             plans.extend(children);
         }
     }
-    operators
+    Ok(operators)
 }
 
 async fn exec_start(
@@ -272,6 +282,15 @@ pub(crate) fn apply_exec_start(
             plan_info,
             pending_source_stats,
         } => {
+            // Reject a malformed or excessively deep plan without unwinding
+            // the whole batch and losing unrelated query completions.
+            let operators = match parse_physical_plan(&args.physical_plan) {
+                Ok(operators) => operators,
+                Err(e) => {
+                    tracing::error!("Failed to parse physical plan for {query_id}: {e}");
+                    return StatusCode::BAD_REQUEST;
+                }
+            };
             let plan_info = plan_info.clone();
             let pending_source_stats = std::mem::take(pending_source_stats);
             query_info.state = QueryState::Executing {
@@ -279,7 +298,7 @@ pub(crate) fn apply_exec_start(
                 exec_info: ExecInfo {
                     exec_start_sec: args.exec_start_sec,
                     physical_plan: args.physical_plan.clone(),
-                    operators: parse_physical_plan(&args.physical_plan),
+                    operators,
                     task_store: TaskStore::default(),
                 },
             };
@@ -327,25 +346,11 @@ pub(crate) fn apply_operator_start(
     operator_id: usize,
     timestamp: f64,
 ) -> StatusCode {
-    let query_info = state.queries.get_mut(&query_id);
-    let Some(mut query_info) = query_info else {
-        tracing::error!("Query {} not found in exec_op_start", query_id);
-        return StatusCode::BAD_REQUEST;
-    };
-    let QueryState::Executing { exec_info, .. } = &mut query_info.state else {
-        // If it's in Setup state, just return OK. The worker is faster than the driver's exec_start.
-        return StatusCode::OK;
-    };
-
-    if let Some(op) = exec_info.operators.get_mut(&operator_id) {
-        op.status = OperatorStatus::Executing;
-        op.start_sec = Some(timestamp);
-    } else {
-        tracing::warn!("Operator {} not found for query {}", operator_id, query_id);
-    }
-
-    state.ping_clients_on_operator_update(query_info.value());
-    StatusCode::OK
+    apply_operator_event(
+        state,
+        query_id,
+        OperatorEvent::Start(operator_id, timestamp),
+    )
 }
 
 async fn exec_op_end(
@@ -361,9 +366,45 @@ pub(crate) fn apply_operator_end(
     operator_id: usize,
     timestamp: f64,
 ) -> StatusCode {
+    apply_operator_event(state, query_id, OperatorEvent::End(operator_id, timestamp))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum OperatorEvent {
+    Start(usize, f64),
+    End(usize, f64),
+}
+
+impl OperatorEvent {
+    fn apply(self, exec_info: &mut ExecInfo, query_id: &QueryID) {
+        let (id, timestamp) = match self {
+            Self::Start(id, t) | Self::End(id, t) => (id, t),
+        };
+        let Some(op) = exec_info.operators.get_mut(&id) else {
+            tracing::warn!("Operator {} not found for query {}", id, query_id);
+            return;
+        };
+        match self {
+            Self::Start(..) => {
+                op.status = OperatorStatus::Executing;
+                op.start_sec = Some(timestamp);
+            }
+            Self::End(..) => {
+                op.status = OperatorStatus::Finished;
+                op.end_sec = Some(timestamp);
+            }
+        }
+    }
+}
+
+fn apply_operator_event(
+    state: &DashboardState,
+    query_id: QueryID,
+    event: OperatorEvent,
+) -> StatusCode {
     let query_info = state.queries.get_mut(&query_id);
     let Some(mut query_info) = query_info else {
-        tracing::error!("Query {} not found in exec_op_end", query_id);
+        tracing::error!("Query {} not found in operator update", query_id);
         return StatusCode::BAD_REQUEST;
     };
     let QueryState::Executing { exec_info, .. } = &mut query_info.state else {
@@ -371,29 +412,19 @@ pub(crate) fn apply_operator_end(
         return StatusCode::OK;
     };
 
-    if let Some(op) = exec_info.operators.get_mut(&operator_id) {
-        op.status = OperatorStatus::Finished;
-        op.end_sec = Some(timestamp);
-    } else {
-        tracing::warn!("Operator {} not found for query {}", operator_id, query_id);
-    }
-
+    event.apply(exec_info, &query_id);
     state.ping_clients_on_operator_update(query_info.value());
     StatusCode::OK
 }
 
-#[derive(Clone, Serialize)]
-#[cfg_attr(debug_assertions, derive(Debug))]
-pub struct ExecEmitStatsArgsSend {
+// Older dashboards accept the stats vector and ignore the extra field.
+// Older clients and the offline event log supply timings separately.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ExecEmitStatsArgs {
     pub source_id: String,
     pub stats: Vec<(usize, HashMap<String, Stat>)>,
-}
-
-#[derive(Clone, Deserialize)]
-#[cfg_attr(debug_assertions, derive(Debug))]
-pub struct ExecEmitStatsArgsRecv {
-    pub source_id: String,
-    pub stats: Vec<(usize, HashMap<String, Stat>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_events: Vec<OperatorEvent>,
 }
 
 fn merge_stats_map(dst: &mut HashMap<String, Stat>, src: HashMap<String, Stat>) {
@@ -474,7 +505,7 @@ fn apply_exec_emit_stats(
 async fn exec_emit_stats(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
-    Json(args): Json<ExecEmitStatsArgsRecv>,
+    Json(args): Json<ExecEmitStatsArgs>,
 ) -> StatusCode {
     apply_emit_stats(&state, query_id, args)
 }
@@ -482,7 +513,7 @@ async fn exec_emit_stats(
 pub(crate) fn apply_emit_stats(
     state: &DashboardState,
     query_id: QueryID,
-    args: ExecEmitStatsArgsRecv,
+    args: ExecEmitStatsArgs,
 ) -> StatusCode {
     let query_info = state.queries.get_mut(&query_id);
     let Some(mut query_info) = query_info else {
@@ -490,7 +521,18 @@ pub(crate) fn apply_emit_stats(
         return StatusCode::BAD_REQUEST;
     };
 
-    let ExecEmitStatsArgsRecv { source_id, stats } = args;
+    let ExecEmitStatsArgs {
+        source_id,
+        stats,
+        operator_events,
+    } = args;
+    // Like the individual routes, ignore timings outside execution. Applying
+    // timings first is safe: stats can only advance a Pending operator.
+    if let QueryState::Executing { exec_info, .. } = &mut query_info.state {
+        for event in operator_events {
+            event.apply(exec_info, &query_id);
+        }
+    }
     match &mut query_info.state {
         QueryState::Setup {
             pending_source_stats,
@@ -1115,8 +1157,58 @@ fn active_exec_info_mut(state: &mut QueryState) -> Option<&mut ExecInfo> {
     }
 }
 
+// Advertise support on the existing start response. Older clients keep
+// using the individual routes and newer clients need no capability probe.
+pub const BATCH_HEADER: &str = "x-daft-engine-batch";
+
+#[derive(Serialize, Deserialize)]
+pub enum EngineEvent {
+    Start(StartQueryArgs),
+    Heartbeat(QueryHeartbeatArgs),
+    PlanStart(PlanStartArgs),
+    PlanEnd(PlanEndArgs),
+    ExecStart(ExecStartArgs),
+    Progress(ExecEmitStatsArgs),
+    ExecEnd(ExecEndArgs),
+    End(FinalizeArgs),
+    TaskSubmit(TaskSubmitArgs),
+    TaskScheduled(TaskScheduledArgs),
+    TaskEnd(TaskEndArgs),
+    TaskStats(TasksStatsUpdateArgs),
+}
+
+async fn batch(
+    State(state): State<Arc<DashboardState>>,
+    Json(events): Json<Vec<(QueryID, EngineEvent)>>,
+) -> StatusCode {
+    // A bad update must not prevent later events (especially query_end)
+    // from running. Never replay the successful prefix.
+    let mut result = StatusCode::OK;
+    for (id, event) in events {
+        let status = match event {
+            EngineEvent::Start(args) => apply_query_start(&state, id, args),
+            EngineEvent::Heartbeat(args) => apply_query_heartbeat(&state, id, args),
+            EngineEvent::PlanStart(args) => apply_plan_start(&state, id, args),
+            EngineEvent::PlanEnd(args) => apply_plan_end(&state, id, args),
+            EngineEvent::ExecStart(args) => apply_exec_start(&state, id, args),
+            EngineEvent::Progress(args) => apply_emit_stats(&state, id, args),
+            EngineEvent::ExecEnd(args) => apply_exec_end(&state, id, args),
+            EngineEvent::End(args) => apply_query_end(&state, id, args),
+            EngineEvent::TaskSubmit(args) => apply_task_submit(&state, id, args),
+            EngineEvent::TaskScheduled(args) => apply_task_scheduled(&state, id, args),
+            EngineEvent::TaskEnd(args) => apply_task_end(&state, id, args),
+            EngineEvent::TaskStats(args) => apply_tasks_stats_update(&state, id, args),
+        };
+        if !status.is_success() {
+            result = status;
+        }
+    }
+    result
+}
+
 pub(crate) fn routes() -> Router<Arc<DashboardState>> {
     Router::new()
+        .route("/batch", post(batch))
         // Query lifecycle
         // TODO: Consider replacing with websocket for active engine -> server communication
         .route("/query/{query_id}/start", post(query_start))

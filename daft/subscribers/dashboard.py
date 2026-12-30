@@ -19,6 +19,11 @@ def launch(noop_if_initialized: bool = False, port: int | None = None) -> native
     handle = native.launch(noop_if_initialized=noop_if_initialized, port=port)
 
     import atexit
+    import os
+
+    from daft.daft import _shutdown_dashboard_subscriber
 
     atexit.register(handle.shutdown, noop_if_shutdown=True)
+    # Exit callbacks run in reverse order. Drain before stopping the local server.
+    atexit.register(_shutdown_dashboard_subscriber, os.getpid())
     return handle

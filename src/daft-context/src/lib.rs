@@ -313,6 +313,10 @@ pub fn register_modules(parent: &Bound<PyModule>) -> PyResult<()> {
         python::refresh_dashboard_subscriber,
         parent
     )?)?;
+    parent.add_function(wrap_pyfunction!(
+        python::_shutdown_dashboard_subscriber,
+        parent
+    )?)?;
     parent.add_class::<python::PyDaftContext>()?;
     parent.add_class::<python::PyQueryMetadata>()?;
     parent.add_class::<python::PyQueryResult>()?;
