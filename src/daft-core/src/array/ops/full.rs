@@ -1,6 +1,7 @@
 use std::{iter::repeat_n, sync::Arc};
 
 use arrow::buffer::OffsetBuffer;
+use common_error::DaftResult;
 #[cfg(feature = "python")]
 use pyo3::Python;
 
@@ -19,6 +20,15 @@ pub trait FullNull {
     fn empty(name: &str, dtype: &DataType) -> Self;
 }
 
+/// The Arrow type of the array a DataArray holds. An extension type has no Arrow type of its own:
+/// its array holds the storage type, as `DataArray::from_arrow` expects.
+fn storage_arrow_dtype(dtype: &DataType) -> DaftResult<arrow::datatypes::DataType> {
+    match dtype {
+        DataType::Extension(_, storage, _) => storage.to_arrow(),
+        dtype => dtype.to_arrow(),
+    }
+}
+
 impl<T> FullNull for DataArray<T>
 where
     T: DaftPhysicalType,
@@ -31,7 +41,7 @@ where
             T::get_dtype()
         );
 
-        let arrow_dtype = dtype.to_arrow();
+        let arrow_dtype = storage_arrow_dtype(dtype);
         match arrow_dtype {
             Ok(arrow_dtype) => Self::from_arrow(
                 Arc::new(Field::new(name.to_string(), dtype.clone())),
@@ -43,7 +53,7 @@ where
     }
 
     fn empty(name: &str, dtype: &DataType) -> Self {
-        let arrow_dtype = dtype.to_arrow();
+        let arrow_dtype = storage_arrow_dtype(dtype);
         match arrow_dtype {
             Ok(arrow_dtype) => Self::from_arrow(
                 Arc::new(Field::new(name.to_string(), dtype.clone())),
@@ -238,8 +248,36 @@ mod tests {
 
     use crate::{
         array::{FixedSizeListArray, StructArray, ops::full::FullNull},
-        datatypes::{DataType, Field},
+        datatypes::{DataType, ExtensionArray, Field},
+        series::Series,
     };
+
+    fn extension_dtype() -> DataType {
+        DataType::Extension(
+            "test.payload".to_string(),
+            Box::new(DataType::Struct(vec![
+                Field::new("data", DataType::Binary),
+                Field::new("uri", DataType::Utf8),
+            ])),
+            None,
+        )
+    }
+
+    #[test]
+    fn create_extension_empty() {
+        let arr = ExtensionArray::empty("foo", &extension_dtype());
+        assert_eq!(arr.len(), 0);
+        assert_eq!(arr.data_type(), &extension_dtype());
+        assert_eq!(Series::empty("foo", &extension_dtype()).len(), 0);
+    }
+
+    #[test]
+    fn create_extension_full_null() {
+        let arr = ExtensionArray::full_null("foo", &extension_dtype(), 3);
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr.data_type(), &extension_dtype());
+        assert_eq!(arr.null_count(), 3);
+    }
 
     #[test]
     fn create_fixed_size_list_full_null() -> DaftResult<()> {
