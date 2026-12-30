@@ -311,7 +311,13 @@ pub(crate) fn refresh(sess: &Session, statements: Vec<(Identifier, bool)>) -> SQ
             .and_modify(|request: &mut Request| request.full |= full)
             .or_insert(Request { name, found, full });
     }
-    let results = refresh_set(sess, views, false, &BTreeSet::new(), &Loaded::new());
+    // A view of the set that another one reads is already loaded. The refresh of
+    // a view writes through the table found here, which then reports the new version.
+    let loaded: Loaded = views
+        .iter()
+        .map(|(name, request)| (name.clone(), request.found.table.clone()))
+        .collect();
+    let results = refresh_set(sess, views, false, &BTreeSet::new(), &loaded);
     let failure = results
         .into_iter()
         .find_map(|(_, outcome, _)| outcome.err());
