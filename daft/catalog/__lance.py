@@ -280,8 +280,11 @@ class LanceTable(Table):
                 progress = json.loads(raw) if raw else {}
                 if progress.get("generation") != header["generation"]:
                     raise ValueError("View changed outside incremental refresh, cannot determine progress")
+                # A view records a source snapshot only while one table reports the rows added to it.
+                header.pop("source_snapshot", None)
                 for field in ("sources", "source_snapshot", "refreshed_at"):
-                    header[field] = progress[field]
+                    if field in progress:
+                        header[field] = progress[field]
                 result[MATERIALIZED_VIEW_DEFINITION] = json.dumps(header)
         return result
 
@@ -331,7 +334,11 @@ class LanceTable(Table):
                     return None, current.uuid, changed
         except ValueError as exc:
             # History that cannot be read cannot show that only rows were added.
-            return None, current.uuid, f"Cannot read the history of {self.name!r} back to version {start}: {exc.__cause__ or exc}"
+            return (
+                None,
+                current.uuid,
+                f"Cannot read the history of {self.name!r} back to version {start}: {exc.__cause__ or exc}",
+            )
         from daft_lance import read_lance_changes
 
         changes = read_lance_changes(
