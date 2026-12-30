@@ -31,7 +31,7 @@ DROP MATERIALIZED VIEW frames_captioned;
 
 ## Out of scope
 
-- Incremental refresh of joins, aggregates, windows, updated rows and deleted
+- Incremental refresh of aggregates, windows, updated rows and deleted
   rows. Those views rebuild in full. See
   [Views that are not map-only](#views-that-are-not-map-only).
 - The Ray runner. The target is the native runner.
@@ -185,6 +185,17 @@ A definition names catalogs by their session alias. A view written under alias
 > [the statement reference](statements/materialized_view.md#incremental-refresh-on-lance-tables)
 > for the behaviour and [the audit](https://github.com/gurdasnijor/Daft/pull/18) for the
 > measurements behind the change. The text below is kept for its reasoning.
+>
+> **Added since.** A refresh has a second route for when no table can report
+> the rows added to it: a join, a table of another catalog or without stable
+> row IDs, or a source that was rebuilt, deleted from or created again. The
+> query reads its sources in full, and an anti-join on the key, placed directly
+> above the scan of the table the key is read from, leaves out the keys the
+> view holds before any function runs. Daft's checkpoints skip processed keys
+> at the source the same way (`rewrite_checkpoint_source.rs`). The key has to
+> be a column of a table, selected unchanged, and through an outer join it has
+> to come from the side whose rows the join keeps. A view on this route only
+> adds rows: a row deleted or changed in a source stays as it was computed.
 
 A full rebuild re-runs every UDF over every source row. For a view that
 captions or embeds rows with a model, that cost is the reason to have the view
@@ -262,8 +273,8 @@ They rebuild in full. A view has one of two refresh modes:
 
 | Mode | When | Refresh |
 | --- | --- | --- |
-| Incremental | `incremental_key` is set, and the query is map-only over one table | Append results for new source rows |
-| Rebuild | Everything else Daft can plan, including joins, `GROUP BY` and windows | Run the whole query and overwrite |
+| Incremental | `incremental_key` is set, and the query maps the rows of its tables, joined or not | Add results for the keys the view does not hold |
+| Rebuild | Everything else Daft can plan, including `GROUP BY` and windows | Run the whole query and overwrite |
 
 LanceDB's open-source module draws the same line, more tightly. Read at commit
 `6f56438`, `rust/lancedb/src/materialized_view`:
@@ -297,10 +308,12 @@ CREATE MATERIALIZED VIEW captions_per_video
 AS SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id;
 ```
 
-It works in the other order too. When the model needs the joined row, the
-lower view is the join, rebuilt in full, and the upper view is incremental
-over it. `refresh_materialized_views` refreshes a view after the views it
-reads.
+It works in the other order too. When the model needs a row that a window or
+aggregate produced, the lower view computes it, rebuilt in full, and the upper
+view is incremental over it. A rebuild is not an append, so the upper view
+finds its rows by the keys it does not hold. A join needs no lower view: it
+can be written in the incremental view itself. `refresh_materialized_views`
+refreshes a view after the views it reads.
 
 Incremental refresh for the other operators is not planned. If stacking
 proves too costly for a real workload, the local engine makes some of them
@@ -311,7 +324,7 @@ from reading the code:
 
 | Operator | Size on the native runner |
 | --- | --- |
-| Join, new rows against the whole other table | Small: relax one optimizer rule |
+| Join | Built: the keys the view holds are left out at the table the key is read from |
 | `DISTINCT` | Medium |
 | `GROUP BY` with mergeable aggregates | Large: a state table and a checkpointed overwrite in daft-lance |
 | Window functions | Very large |
