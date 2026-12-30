@@ -42,6 +42,29 @@ fn lit_to_py_any(py: Python, expr: &daft_dsl::Expr) -> PyResult<pyo3::Py<pyo3::P
     }
 }
 
+#[cfg(feature = "python")]
+fn is_literal(expr: &daft_dsl::Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::List(items) => items.iter().all(|item| is_literal(item)),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "python")]
+fn set_named_arg(
+    py: Python,
+    kwargs: &pyo3::Bound<PyDict>,
+    name: String,
+    expr: daft_dsl::ExprRef,
+) -> PyResult<()> {
+    if is_literal(expr.as_ref()) {
+        kwargs.set_item(name, lit_to_py_any(py, expr.as_ref())?)
+    } else {
+        kwargs.set_item(name, PyExpr { expr }.into_expr_cls(py)?)
+    }
+}
+
 impl SQLFunction for WrappedUDFClass {
     fn to_expr(
         &self,
@@ -56,11 +79,9 @@ impl SQLFunction for WrappedUDFClass {
 
                 for input in inputs {
                     match input {
-                        // all named args (kwargs) are parsed as python literals instead of exprs
-                        // This is because in sql there's no way to properly distinguish between a `lit` value and a literal value.
-                        // In python you can do `daft.lit(1)` and `1` but in sql there is no `lit`.
-                        // So we need some way to distinguish between python literals of `1` and a `lit` of `1`.
-                        // So all named exprs are parsed as literals such as `1` and all positional are parsed as exprs `lit(1)`.
+                        // A named argument that is a literal is passed as the Python value, and a
+                        // positional one as the expression `lit(1)`: SQL has no `lit` to tell them apart.
+                        // Any other named argument, such as a column, is passed as an expression.
                         // TODO: consider making udfs take in only exprs so we don't need to handle this in the sql parser.
                         sqlparser::ast::FunctionArg::Named {
                             name,
@@ -68,8 +89,7 @@ impl SQLFunction for WrappedUDFClass {
                             operator: _,
                         } => {
                             let expr = planner.try_unwrap_function_arg_expr(arg)?;
-                            let pyany = lit_to_py_any(py, expr.as_ref())?;
-                            kwargs.set_item(name.to_string(), pyany)?;
+                            set_named_arg(py, &kwargs, name.to_string(), expr)?;
                         }
                         sqlparser::ast::FunctionArg::ExprNamed {
                             name,
@@ -77,8 +97,7 @@ impl SQLFunction for WrappedUDFClass {
                             operator: _,
                         } => {
                             let expr = planner.try_unwrap_function_arg_expr(arg)?;
-                            let pyany = lit_to_py_any(py, expr.as_ref())?;
-                            kwargs.set_item(name.to_string(), pyany)?;
+                            set_named_arg(py, &kwargs, name.to_string(), expr)?;
                         }
                         sqlparser::ast::FunctionArg::Unnamed(arg) => {
                             let expr = planner.try_unwrap_function_arg_expr(arg)?;

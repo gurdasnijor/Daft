@@ -473,6 +473,29 @@ impl SQLPlanner<'_> {
             }
         }
 
+        // Functions that `daft.functions` implements in Python, such as
+        // `video_metadata`, are called the way a session's Python function is.
+        #[cfg(feature = "python")]
+        fn get_func_from_python(name: &str) -> Option<Arc<dyn SQLFunction>> {
+            use pyo3::prelude::*;
+            pyo3::Python::attach(|py| {
+                let functions = py.import("daft.functions").ok()?;
+                let public = functions.getattr("__all__").ok()?;
+                if !public.contains(name).ok()? {
+                    return None;
+                }
+                let function = functions.getattr(name).ok()?;
+                let function = daft_dsl::functions::python::WrappedUDFClass {
+                    inner: Arc::new(function.unbind()),
+                };
+                Some(Arc::new(function) as Arc<dyn SQLFunction>)
+            })
+        }
+        #[cfg(not(feature = "python"))]
+        fn get_func_from_python(_name: &str) -> Option<Arc<dyn SQLFunction>> {
+            None
+        }
+
         // lookup function variant(s) by name
         // SQL function names are case-insensitive
         let fn_name = func.name.to_string().to_lowercase();
@@ -481,9 +504,11 @@ impl SQLPlanner<'_> {
         {
             fn_match
         } else {
-            get_func_from_sqlfunctions_registry(fn_name.as_str()).ok_or_else(|| {
-                PlannerError::unsupported_sql(format!("Function `{}` not found", fn_name))
-            })?
+            get_func_from_sqlfunctions_registry(fn_name.as_str())
+                .or_else(|| get_func_from_python(fn_name.as_str()))
+                .ok_or_else(|| {
+                    PlannerError::unsupported_sql(format!("Function `{}` not found", fn_name))
+                })?
         };
 
         // TODO: Filter the variants for correct arity.

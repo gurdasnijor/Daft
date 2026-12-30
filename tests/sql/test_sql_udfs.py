@@ -5,6 +5,7 @@ import ast
 import pytest
 
 import daft
+from daft.datatype import MediaType
 
 
 def test_sql_udf():
@@ -124,3 +125,41 @@ def test_sql_udf_unregister():
     daft.detach_function("my_udf")
     with pytest.raises(Exception, match="Function `my_udf` not found"):
         daft.sql("select my_udf(1, literal:='world')").to_pydict()
+
+
+def test_sql_udf_named_argument_from_a_column():
+    df = daft.from_pydict({"a": [1, 2, 3], "b": [10, 20, 30]})
+
+    @daft.func
+    def add_scaled(x: int, *, y: int, scale: int = 1) -> int:
+        return x + y * scale
+
+    daft.attach_function(add_scaled)
+    # A column or any other expression by name is evaluated per row; a literal is still a Python value.
+    actual = daft.sql("select add_scaled(a, y := b, scale := 2) as c from df", df=df).to_pydict()
+    assert actual == {"c": [21, 42, 63]}
+    actual = daft.sql("select add_scaled(a, y := b + 1) as c from df", df=df).to_pydict()
+    assert actual == {"c": [12, 23, 34]}
+    daft.detach_function("add_scaled")
+
+
+def test_sql_calls_functions_implemented_in_python():
+    df = daft.from_pydict({"path": ["a.mp4"], "start_s": [0.0], "stop_s": [4.0]})
+    # Planning only: decoding a video needs PyAV and a real file.
+    schema = daft.sql(
+        """
+        SELECT
+            video_file(path) AS video,
+            video_metadata(video_file(path)) AS meta,
+            video_frames(video_file(path), start_time := start_s, end_time := stop_s) AS frames,
+            video_keyframes(video_file(path), start_time := 1.0) AS keyframes
+        FROM df
+        """,
+        df=df,
+    ).schema()
+    assert schema["video"].dtype == daft.DataType.file(MediaType.video())
+    assert list(schema["meta"].dtype.fields) == ["width", "height", "fps", "frame_count", "time_base"]
+    assert schema["frames"].dtype.is_list()
+    assert schema["keyframes"].dtype == daft.DataType.list(daft.DataType.image())
+    with pytest.raises(Exception, match="Function `not_a_daft_function` not found"):
+        daft.sql("SELECT not_a_daft_function(path) FROM df", df=df)
