@@ -442,6 +442,8 @@ impl Session {
         name: &Identifier,
         held: &HashMap<String, TableRef>,
     ) -> CatalogResult<(TableRef, Option<TableLocation>)> {
+        use daft_catalog::error::CatalogError;
+
         if !name.has_qualifier()
             && let Some(view) = self.state().get_attached_table(name.name())?
         {
@@ -451,9 +453,18 @@ impl Session {
             if let Some(table) = held.get(&location.qualified_name()) {
                 return Ok((table.clone(), Some(location)));
             }
-            if location.catalog.has_table(&location.ident)? {
-                let table = location.catalog.get_table(&location.ident)?;
-                return Ok((table, Some(location)));
+            // A catalog that returns the table holds it. Asking first whether it
+            // does costs a second lookup of the same name for every table a
+            // statement reads.
+            match location.catalog.get_table(&location.ident) {
+                Ok(table) => return Ok((table, Some(location))),
+                Err(CatalogError::ObjectNotFound { .. }) => {}
+                // Not every catalog reports a missing table as not found.
+                Err(err) => {
+                    if location.catalog.has_table(&location.ident)? {
+                        return Err(err);
+                    }
+                }
             }
         }
         obj_not_found_err!("Table", name)

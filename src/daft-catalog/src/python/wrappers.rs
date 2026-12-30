@@ -213,9 +213,23 @@ impl Catalog for PyCatalogWrapper {
     fn get_table(&self, ident: &Identifier) -> CatalogResult<TableRef> {
         Python::attach(|py| {
             let catalog = self.0.bind(py);
-            let ident = PyIdentifier(ident.clone()).to_pyobj(py)?;
-            let table = catalog.call_method1(intern!(py, "_get_table"), (ident,))?;
-            Ok(Arc::new(PyTableWrapper(table.unbind())) as Arc<dyn Table>)
+            let ident_py = PyIdentifier(ident.clone()).to_pyobj(py)?;
+            match catalog.call_method1(intern!(py, "_get_table"), (ident_py,)) {
+                Ok(table) => Ok(Arc::new(PyTableWrapper(table.unbind())) as Arc<dyn Table>),
+                Err(err) => {
+                    // A caller that looks a name up in several places has to
+                    // tell a table that is not here from a lookup that failed.
+                    let not_found_type = py
+                        .import(intern!(py, "daft.catalog"))
+                        .and_then(|m| m.getattr(intern!(py, "NotFoundError")));
+                    if let Ok(not_found_type) = not_found_type
+                        && err.is_instance(py, &not_found_type)
+                    {
+                        return Err(CatalogError::obj_not_found("Table", ident));
+                    }
+                    Err(err.into())
+                }
+            }
         })
     }
 
