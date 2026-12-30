@@ -270,9 +270,16 @@ fn refresh_one(
     if due_only && let Some(reason) = not_due(name, &definition)? {
         return Ok(RefreshOutcome::Skipped(reason));
     }
-    // Planning the query opens every source again. A scheduled pass already
-    // holds them, so it compares their versions first and plans only on a change.
-    if due_only && sources_unchanged(loaded, &definition)? {
+    // Planning the query opens every source again. A refresh that adds
+    // nothing when no source has moved compares their versions first and
+    // plans only on a change.
+    let skips_unchanged = due_only || (definition.incremental_key.is_some() && !full);
+    let held = if skips_unchanged {
+        hold_sources(sess, loaded, &definition)
+    } else {
+        Loaded::new()
+    };
+    if skips_unchanged && sources_unchanged(&held, &definition)? {
         return Ok(RefreshOutcome::Skipped(
             "no source has changed since the last refresh".into(),
         ));
@@ -297,7 +304,7 @@ fn refresh_one(
             &mut query,
             &mut next,
             (!full).then_some(&definition),
-            loaded,
+            &held,
         )?;
         // Validate the source transaction UUID even when the version is unchanged.
         if !full && unchanged {
@@ -457,6 +464,26 @@ fn bind_incremental_source(
     next.source_snapshot = Some(snapshot);
     query.plan = with_scan(&query.plan, &scan.build())?;
     Ok(())
+}
+
+/// A view's sources as tables: those the caller already holds, and the rest looked up now.
+///
+/// A source that cannot be found is left out, and planning the query reports it.
+fn hold_sources(sess: &Session, loaded: &Loaded, definition: &Definition) -> Loaded {
+    let mut held = Loaded::new();
+    for source in definition.sources.keys() {
+        let table = loaded.get(source).cloned().or_else(|| {
+            // The name is the catalog's alias followed by the table's name in it.
+            let name = Identifier::from_sql(source, false).ok()?;
+            let catalog = sess.get_catalog(name.get(0)).ok()?;
+            let table = name.has_qualifier().then(|| name.drop(1))?;
+            catalog.get_table(&table).ok()
+        });
+        if let Some(table) = table {
+            held.insert(source.clone(), table);
+        }
+    }
+    held
 }
 
 /// Whether every source of a view is loaded and still at the version the view last read.

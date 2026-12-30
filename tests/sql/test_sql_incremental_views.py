@@ -400,6 +400,29 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
 
 
+def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    CALLS.clear()
+    opened = []
+    dataset = lance.dataset
+
+    def counted(*args, **kwargs):
+        opened.append(kwargs["table_id"][-1])
+        return dataset(*args, **kwargs)
+
+    monkeypatch.setattr(lance, "dataset", counted)
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+    assert sorted(opened) == ["a", "src"]
+    assert s.get_table("a").version() == "1"
+
+    monkeypatch.undo()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
+
+
 def test_held_table_reads_the_version_it_reports(session):
     s = session
     held = s.get_table("src")
