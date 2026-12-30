@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -53,7 +54,9 @@ def count_lookups(s, monkeypatch):
     init = lance.LanceDataset.__init__
 
     def counted_open(self, *args, **kwargs):
-        opened.append(kwargs["table_id"][-1])
+        # Opened through the namespace by table ID, or at the location the namespace gave.
+        table_id = kwargs.get("table_id")
+        opened.append(table_id[-1] if table_id else Path(str(args[0] if args else kwargs["uri"])).stem)
         init(self, *args, **kwargs)
 
     monkeypatch.setattr(lance.LanceDataset, "__init__", counted_open)
@@ -645,14 +648,27 @@ def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == []
     assert sorted(opened) == ["a", "src"]
-    # The session asks whether the view exists. After that each table is described once and not again to open it.
-    assert sorted(lookups) == [("describe_table", "a"), ("describe_table", "src"), ("table_exists", "a")]
+    # Each table is described once: not asked for first, and not described again to open it.
+    assert sorted(lookups) == [("describe_table", "a"), ("describe_table", "src")]
     assert s.get_table("a").version() == "1"
 
     monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
     assert CALLS == [3]
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
+
+
+def test_select_asks_the_namespace_about_a_table_once(session, monkeypatch):
+    s = session
+    _, lookups = count_lookups(s, monkeypatch)
+    assert s.sql("SELECT id FROM src ORDER BY id").to_pydict() == {"id": [1, 2]}
+    # Naming the table finds it, and the read goes to the location that lookup returned.
+    assert lookups == [("describe_table", "src")]
+
+
+def test_a_missing_table_is_reported_as_not_found(session):
+    with pytest.raises(Exception, match="Table not found: missing"):
+        session.sql("SELECT * FROM missing")
 
 
 def test_refresh_with_a_new_row_loads_each_table_once(session, monkeypatch):
