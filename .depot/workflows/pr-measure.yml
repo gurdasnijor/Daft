@@ -59,7 +59,7 @@ jobs:
               print(f"VERSION={version}", file=env)
               print(f"RUSTUP_TOOLCHAIN={toolchain}", file=env)
           PY
-          printf '\n[unstable]\nchecksum-freshness = true\ngit = ["shallow-deps"]\n' >> .cargo/config.toml
+          printf '\n[unstable]\nchecksum-freshness = true\ngit = "shallow-deps"\n' >> .cargo/config.toml
           toolchain=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$toolchain" --profile minimal --no-self-update
           uv venv
