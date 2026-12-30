@@ -11,7 +11,7 @@ use std::{
 
 use daft_catalog::{Identifier, MATERIALIZED_VIEW_DEFINITION, TableRef, error::CatalogError};
 use daft_core::prelude::Schema;
-use daft_dsl::{Expr, ExprRef};
+use daft_dsl::{Column, Expr, ExprRef, ResolvedColumn};
 use daft_logical_plan::{JoinOptions, JoinType, LogicalPlan, LogicalPlanBuilder, LogicalPlanRef};
 use daft_session::{Session, TableLocation};
 use indexmap::IndexMap;
@@ -177,9 +177,24 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
     let mut query = statement.query;
     let mut definition = Definition::new(sess, &query, &statement.settings)?;
     if let Some(key) = statement.settings.incremental_key {
+        if !query.plan.schema().has_field(&key) {
+            invalid_operation_err!(
+                "incremental_key '{key}' must be a column of the materialized view"
+            );
+        }
         definition.format = INCREMENTAL_FORMAT;
-        definition.incremental_key = Some(key);
-        bind_incremental_source(&catalog, &mut query, &mut definition, None, &Loaded::new())?;
+        definition.incremental_key = Some(key.clone());
+        let reads =
+            bind_incremental_source(&catalog, &mut query, &mut definition, None, &Loaded::new())?;
+        // Without a table that reports the rows added to it, every refresh has
+        // to leave out the keys the view holds where they enter the query.
+        if let Reads::All { why } = reads
+            && at_key_table(&query.plan, &key, &|table, _| Ok(table.clone()))?.is_none()
+        {
+            invalid_operation_err!(
+                "Incremental MATERIALIZED VIEW cannot tell which rows a refresh has to add. {why}. Select incremental_key '{key}' from a table unchanged, so that a refresh can leave out the keys the view holds"
+            );
+        }
     }
     let properties = IndexMap::from([(
         MATERIALIZED_VIEW_DEFINITION.to_string(),
@@ -322,7 +337,7 @@ fn refresh_one(
         if !full {
             next.generation.clone_from(&definition.generation);
         }
-        let added_only = bind_incremental_source(
+        let reads = bind_incremental_source(
             &location.catalog,
             &mut query,
             &mut next,
@@ -335,13 +350,21 @@ fn refresh_one(
                 "no source has changed since the last refresh".into(),
             ));
         }
-        let plan = if full || added_only {
-            LogicalPlanBuilder::from(query.plan)
-        } else {
-            let key = next.incremental_key.as_deref().expect("checked above");
-            without_held_keys(query.plan, &table, key)?
+        let plan = match reads {
+            Reads::All { why } if !full => {
+                let key = next.incremental_key.as_deref().expect("checked above");
+                let held_keys = table.to_logical_plan()?;
+                let leave_out = |source: &LogicalPlanRef, column: &str| {
+                    without_keys(source, column, &held_keys, key)
+                };
+                let Some(plan) = at_key_table(&query.plan, key, &leave_out)? else {
+                    invalid_operation_err!("{why}. Use REFRESH MATERIALIZED VIEW ... FULL");
+                };
+                plan
+            }
+            _ => query.plan,
         };
-        table.publish_incremental(plan, &definition.to_json(), &next.to_json(), full)?;
+        table.publish_incremental(plan.into(), &definition.to_json(), &next.to_json(), full)?;
         return Ok(RefreshOutcome::Refreshed);
     }
     // Keep whatever else the table stores, and replace the definition with the rows.
@@ -483,31 +506,42 @@ fn reads_other_rows(expr: &ExprRef) -> bool {
     ) || expr.children().iter().any(reads_other_rows)
 }
 
-/// Chooses the rows an incremental refresh evaluates, and records in `next`
-/// where its source stands.
+/// Which rows of its sources an incremental refresh reads.
+enum Reads {
+    /// Only the rows one source reports as added since the last refresh.
+    Added,
+    /// Every row, because of `why`. The refresh leaves out the keys the view holds.
+    All { why: String },
+}
+
+/// Chooses the rows an incremental refresh reads, and records in `next` where
+/// its source stands.
 ///
-/// Returns true when `query` was left reading only rows the view has not seen:
-/// the rows one source reports as added since `previous`. Otherwise the query
-/// reads its sources in full, and the caller leaves out the keys the view holds.
+/// A view that maps the rows of one table of its own catalog asks that table
+/// for the rows added since `previous`, and `query` is left reading only those.
+/// Otherwise `query` is left as it is, reading its sources in full.
 fn bind_incremental_source(
     catalog: &daft_catalog::CatalogRef,
     query: &mut MaterializedViewQuery,
     next: &mut Definition,
     previous: Option<&Definition>,
     loaded: &Loaded,
-) -> SQLPlannerResult<bool> {
+) -> SQLPlannerResult<Reads> {
     next.source_snapshot = None;
+    let all = |why: &str| Ok(Reads::All { why: why.into() });
     let maps_one_source = maps_rows_of_one_source(&query.plan)?;
     let [source] = query.locations.as_slice() else {
-        return Ok(false);
+        return all("Only a view over one table is told which rows were added to it");
     };
-    // Only a table of the view's own catalog is asked for the rows added to it.
-    if !maps_one_source || !Arc::ptr_eq(catalog, &source.catalog) {
-        return Ok(false);
+    if !maps_one_source {
+        return all("A join is evaluated over its tables in full");
+    }
+    if !Arc::ptr_eq(catalog, &source.catalog) {
+        return all("Only a table of the view's own catalog is asked for the rows added to it");
     }
     let name = source.qualified_name();
     let Some(version) = query.sources.get(&name).and_then(Option::as_deref) else {
-        return Ok(false);
+        return all("The source has no versions to compare");
     };
     let prior = previous.and_then(|old| {
         let start = old.sources.get(&name)?.as_deref()?;
@@ -523,33 +557,94 @@ fn bind_incremental_source(
     };
     let (added, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
     next.source_snapshot = Some(snapshot);
-    let Some(added) = added else {
-        return Ok(false);
-    };
-    query.plan = with_scan(&query.plan, &added.build())?;
-    Ok(true)
+    match added {
+        // Without a prior read the table returns every row, which is what a
+        // new or rebuilt view evaluates and not what a refresh adds.
+        Ok(_) if previous.is_some() && prior.is_none() => {
+            all("The view did not record where it last read its source")
+        }
+        Ok(added) => {
+            query.plan = with_scan(&query.plan, &added.build())?;
+            Ok(Reads::Added)
+        }
+        Err(why) => Ok(Reads::All { why }),
+    }
 }
 
-/// `plan` without the rows whose `key` the view `table` already holds.
+/// `plan` with `leave_out` applied to the table that `column` is read from.
 ///
-/// The optimizer moves this below a function that passes the key through, so
-/// the function runs only for the keys that are left.
-fn without_held_keys(
-    plan: LogicalPlanRef,
-    table: &TableRef,
+/// `None` when no table holds the column as the query returns it: an
+/// expression computes it, or an outer join can fill it with nulls. Rows enter
+/// the query at that table, so leaving a key out there leaves out every row
+/// the query would return for it, before any function is called. Daft's
+/// checkpoints skip processed keys at the source in the same way.
+fn at_key_table(
+    plan: &LogicalPlanRef,
+    column: &str,
+    leave_out: &dyn Fn(&LogicalPlanRef, &str) -> SQLPlannerResult<LogicalPlanRef>,
+) -> SQLPlannerResult<Option<LogicalPlanRef>> {
+    // The input the column comes from, whether that is a join's right side, and its name there.
+    let (input, right, column) = match plan.as_ref() {
+        LogicalPlan::Source(_) => return leave_out(plan, column).map(Some),
+        LogicalPlan::Project(project) => {
+            let selected = project.projection.iter().find(|e| e.name() == column);
+            let read = selected.map(|e| match e.as_ref() {
+                Expr::Alias(read, _) => read.as_ref(),
+                read => read,
+            });
+            let Some(Expr::Column(Column::Resolved(ResolvedColumn::Basic(read)))) = read else {
+                return Ok(None);
+            };
+            (&project.input, false, read.to_string())
+        }
+        LogicalPlan::Filter(filter) => (&filter.input, false, column.to_string()),
+        LogicalPlan::SubqueryAlias(alias) => (&alias.input, false, column.to_string()),
+        LogicalPlan::IntoBatches(batches) => (&batches.input, false, column.to_string()),
+        LogicalPlan::Join(join) => {
+            // A column both sides have is the join's key. The side whose rows
+            // the join keeps decides which rows come out.
+            let on_left = join.left.schema().has_field(column);
+            let on_right = join.right.schema().has_field(column);
+            match join.join_type {
+                JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti if on_left => {
+                    (&join.left, false, column.to_string())
+                }
+                JoinType::Inner | JoinType::Right if on_right => {
+                    (&join.right, true, column.to_string())
+                }
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let Some(replaced) = at_key_table(input, &column, leave_out)? else {
+        return Ok(None);
+    };
+    let inputs = match plan.as_ref() {
+        LogicalPlan::Join(join) if right => vec![join.left.clone(), replaced],
+        LogicalPlan::Join(join) => vec![replaced, join.right.clone()],
+        _ => vec![replaced],
+    };
+    Ok(Some(Arc::new(plan.with_new_children(&inputs))))
+}
+
+/// `source` without the rows whose `column` is among the `key` values of `held`.
+fn without_keys(
+    source: &LogicalPlanRef,
+    column: &str,
+    held: &LogicalPlanBuilder,
     key: &str,
-) -> SQLPlannerResult<LogicalPlanBuilder> {
-    let held = table
-        .to_logical_plan()?
-        .select(vec![daft_dsl::resolved_col(key)])?;
-    Ok(LogicalPlanBuilder::from(plan).join(
+) -> SQLPlannerResult<LogicalPlanRef> {
+    let held = held.select(vec![daft_dsl::resolved_col(key).alias(column)])?;
+    let left = LogicalPlanBuilder::from(source.clone()).join(
         held,
         None,
-        vec![key.to_string()],
+        vec![column.to_string()],
         JoinType::Anti,
         None,
         JoinOptions::default(),
-    )?)
+    )?;
+    Ok(left.build())
 }
 
 /// A view's sources as tables: those the caller already holds, and the rest looked up now.
