@@ -120,6 +120,10 @@ def test_source_delete_stops_before_udf(session):
         "SELECT id FROM src LIMIT 1",
         "SELECT id, count(*) FROM src GROUP BY id",
         "SELECT a.id FROM src a JOIN src b ON a.id=b.id",
+        # A refresh evaluates only the new rows, so these would count or compare within them.
+        "SELECT id, count(id) OVER (PARTITION BY id) AS n FROM src",
+        "SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM src) WHERE rn = 1",
+        "SELECT id FROM src WHERE id IN (SELECT max(id) FROM src)",
     ],
 )
 def test_unsafe_queries_do_not_create_view(session, query):
