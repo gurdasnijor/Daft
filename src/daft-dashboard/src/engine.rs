@@ -50,8 +50,11 @@ async fn query_start(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
     Json(args): Json<StartQueryArgs>,
-) -> StatusCode {
-    apply_query_start(&state, query_id, args)
+) -> impl axum::response::IntoResponse {
+    (
+        apply_query_start(&state, query_id, args),
+        [(BATCH_HEADER, "1")],
+    )
 }
 
 pub(crate) fn apply_query_start(
@@ -99,7 +102,15 @@ pub struct QueryHeartbeatArgs {
 async fn query_heartbeat(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
-    Json(_args): Json<QueryHeartbeatArgs>,
+    Json(args): Json<QueryHeartbeatArgs>,
+) -> StatusCode {
+    apply_query_heartbeat(&state, query_id, args)
+}
+
+fn apply_query_heartbeat(
+    state: &DashboardState,
+    query_id: QueryID,
+    _args: QueryHeartbeatArgs,
 ) -> StatusCode {
     let query_info = state.queries.get_mut(&query_id);
     let Some(mut query_info) = query_info else {
@@ -213,9 +224,8 @@ struct PlanJsonConfig {
     pub children: Option<Vec<Self>>,
 }
 
-fn parse_physical_plan(physical_plan: &QueryPlan) -> OperatorInfos {
-    let parsed_plan = serde_json::from_str::<PlanJsonConfig>(physical_plan)
-        .expect("Failed to parse physical plan");
+fn parse_physical_plan(physical_plan: &QueryPlan) -> serde_json::Result<OperatorInfos> {
+    let parsed_plan = serde_json::from_str::<PlanJsonConfig>(physical_plan)?;
     let mut operators = HashMap::new();
 
     let mut plans = vec![parsed_plan];
@@ -244,7 +254,7 @@ fn parse_physical_plan(physical_plan: &QueryPlan) -> OperatorInfos {
             plans.extend(children);
         }
     }
-    operators
+    Ok(operators)
 }
 
 async fn exec_start(
@@ -272,6 +282,15 @@ pub(crate) fn apply_exec_start(
             plan_info,
             pending_source_stats,
         } => {
+            // Reject a malformed or excessively deep plan without unwinding
+            // the whole batch and losing unrelated query completions.
+            let operators = match parse_physical_plan(&args.physical_plan) {
+                Ok(operators) => operators,
+                Err(e) => {
+                    tracing::error!("Failed to parse physical plan for {query_id}: {e}");
+                    return StatusCode::BAD_REQUEST;
+                }
+            };
             let plan_info = plan_info.clone();
             let pending_source_stats = std::mem::take(pending_source_stats);
             query_info.state = QueryState::Executing {
@@ -279,7 +298,7 @@ pub(crate) fn apply_exec_start(
                 exec_info: ExecInfo {
                     exec_start_sec: args.exec_start_sec,
                     physical_plan: args.physical_plan.clone(),
-                    operators: parse_physical_plan(&args.physical_plan),
+                    operators,
                     task_store: TaskStore::default(),
                 },
             };
@@ -408,8 +427,6 @@ pub struct ExecEmitStatsArgs {
     pub operator_events: Vec<OperatorEvent>,
 }
 
-pub const OPERATOR_EVENTS_HEADER: &str = "x-daft-operator-events";
-
 fn merge_stats_map(dst: &mut HashMap<String, Stat>, src: HashMap<String, Stat>) {
     for (name, stat) in src {
         dst.entry(name)
@@ -489,11 +506,8 @@ async fn exec_emit_stats(
     State(state): State<Arc<DashboardState>>,
     Path(query_id): Path<QueryID>,
     Json(args): Json<ExecEmitStatsArgs>,
-) -> impl axum::response::IntoResponse {
-    (
-        apply_emit_stats(&state, query_id, args),
-        [(OPERATOR_EVENTS_HEADER, "1")],
-    )
+) -> StatusCode {
+    apply_emit_stats(&state, query_id, args)
 }
 
 pub(crate) fn apply_emit_stats(
@@ -1143,8 +1157,58 @@ fn active_exec_info_mut(state: &mut QueryState) -> Option<&mut ExecInfo> {
     }
 }
 
+// Advertise support on the existing start response. Older clients keep
+// using the individual routes and newer clients need no capability probe.
+pub const BATCH_HEADER: &str = "x-daft-engine-batch";
+
+#[derive(Serialize, Deserialize)]
+pub enum EngineEvent {
+    Start(StartQueryArgs),
+    Heartbeat(QueryHeartbeatArgs),
+    PlanStart(PlanStartArgs),
+    PlanEnd(PlanEndArgs),
+    ExecStart(ExecStartArgs),
+    Progress(ExecEmitStatsArgs),
+    ExecEnd(ExecEndArgs),
+    End(FinalizeArgs),
+    TaskSubmit(TaskSubmitArgs),
+    TaskScheduled(TaskScheduledArgs),
+    TaskEnd(TaskEndArgs),
+    TaskStats(TasksStatsUpdateArgs),
+}
+
+async fn batch(
+    State(state): State<Arc<DashboardState>>,
+    Json(events): Json<Vec<(QueryID, EngineEvent)>>,
+) -> StatusCode {
+    // A bad update must not prevent later events (especially query_end)
+    // from running. Never replay the successful prefix.
+    let mut result = StatusCode::OK;
+    for (id, event) in events {
+        let status = match event {
+            EngineEvent::Start(args) => apply_query_start(&state, id, args),
+            EngineEvent::Heartbeat(args) => apply_query_heartbeat(&state, id, args),
+            EngineEvent::PlanStart(args) => apply_plan_start(&state, id, args),
+            EngineEvent::PlanEnd(args) => apply_plan_end(&state, id, args),
+            EngineEvent::ExecStart(args) => apply_exec_start(&state, id, args),
+            EngineEvent::Progress(args) => apply_emit_stats(&state, id, args),
+            EngineEvent::ExecEnd(args) => apply_exec_end(&state, id, args),
+            EngineEvent::End(args) => apply_query_end(&state, id, args),
+            EngineEvent::TaskSubmit(args) => apply_task_submit(&state, id, args),
+            EngineEvent::TaskScheduled(args) => apply_task_scheduled(&state, id, args),
+            EngineEvent::TaskEnd(args) => apply_task_end(&state, id, args),
+            EngineEvent::TaskStats(args) => apply_tasks_stats_update(&state, id, args),
+        };
+        if !status.is_success() {
+            result = status;
+        }
+    }
+    result
+}
+
 pub(crate) fn routes() -> Router<Arc<DashboardState>> {
     Router::new()
+        .route("/batch", post(batch))
         // Query lifecycle
         // TODO: Consider replacing with websocket for active engine -> server communication
         .route("/query/{query_id}/start", post(query_start))

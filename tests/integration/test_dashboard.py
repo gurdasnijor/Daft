@@ -150,8 +150,8 @@ def test_dashboard_queries_api(dashboard_url):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("leaves", [0, 77])
-def test_dashboard_at_process_exit(dashboard_url, leaves):
+@pytest.mark.parametrize(("leaves", "repeat"), [(0, 1), (77, 1), (0, 5)])
+def test_dashboard_at_process_exit(dashboard_url, leaves, repeat):
     """The final query must reach the server without a sleep or explicit detach."""
     before = requests.get(f"{dashboard_url}/client/queries", timeout=2).json()
     script = """
@@ -166,31 +166,34 @@ def plan(start, end):
     return plan(start, mid).concat(plan(mid, end))
 
 n = int(sys.argv[1])
-if n:
-    df = plan(0, n).sort("x")
-else:
-    df = daft.from_pydict({"x": list(range(10))}).where(daft.col("x") < 8)
-assert df.to_pydict()["x"] == list(range(n or 8))
+for _ in range(int(sys.argv[2])):
+    if n:
+        df = plan(0, n).sort("x")
+    else:
+        df = daft.from_pydict({"x": list(range(10))}).where(daft.col("x") < 8)
+    assert df.to_pydict()["x"] == list(range(n or 8))
 """
     subprocess.run(
-        [sys.executable, "-c", script, str(leaves)],
+        [sys.executable, "-c", script, str(leaves), str(repeat)],
         env={**os.environ, "DAFT_RUNNER": "native", "DAFT_DASHBOARD_URL": dashboard_url},
         check=True,
         timeout=30,
     )
     after = requests.get(f"{dashboard_url}/client/queries", timeout=2).json()
-    (query_id,) = after.keys() - before.keys()
-    query = requests.get(f"{dashboard_url}/client/query/{query_id}", timeout=2).json()
-    state = query["state"]
-    assert state["status"] == "Finished"
-    assert query["unoptimized_plan"] and state["plan_info"]["optimized_plan"]
-    assert state["exec_info"]["physical_plan"]
-    operators = state["exec_info"]["operators"]
-    assert len(operators) >= (200 if leaves else 2)
-    for op in operators.values():
-        assert op["status"] == "Finished"
-        assert op["stats"]
-        assert op["start_sec"] <= op["end_sec"]
+    query_ids = after.keys() - before.keys()
+    assert len(query_ids) == repeat
+    for query_id in query_ids:
+        query = requests.get(f"{dashboard_url}/client/query/{query_id}", timeout=2).json()
+        state = query["state"]
+        assert state["status"] == "Finished"
+        assert query["unoptimized_plan"] and state["plan_info"]["optimized_plan"]
+        assert state["exec_info"]["physical_plan"]
+        operators = state["exec_info"]["operators"]
+        assert len(operators) >= (200 if leaves else 2)
+        for op in operators.values():
+            assert op["status"] == "Finished"
+            assert op["stats"]
+            assert op["start_sec"] <= op["end_sec"]
 
 
 @pytest.mark.integration
