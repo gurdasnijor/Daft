@@ -330,7 +330,8 @@ A view is due when all of these hold:
 - a source's version differs from the recorded one, or a source has no version.
 
 A view over a memory table refreshes every interval. A Lance source at the
-same version can be skipped. Incremental views also check source identity.
+same version can be skipped. An incremental view also compares the source
+transaction it recorded, with one read of the source's history.
 
 Call this from your scheduler to refresh the views that are due.
 
@@ -343,7 +344,10 @@ cron. The call lists the views in the current catalog, applies the rule above
 and refreshes the due ones in dependency order, a view after the views it
 reads. It returns a status for each view. Failed dependencies block their
 descendants, independent views continue and cycles are reported. A skipped
-check writes nothing. The check plans queries and can read transaction history.
+check writes nothing. A view is planned only when a source has moved, so a
+pass validates a view only then: a function missing from the scheduler's
+session, a temporary table shadowing a source or missing checkpoints is
+reported as `failed` at the first pass after new data, and as `skipped` before.
 
 Alternatives considered:
 
@@ -405,9 +409,13 @@ Implements [Auto refresh](#auto-refresh) with an external scheduler calling
   fragments.
 - `ALTER` edits the stored JSON and changes only the two settings, so fields
   written by a newer build are kept.
-- The due check plans the view's query to read its sources' current versions,
-  instead of resolving the recorded names. It therefore needs the view's
-  functions attached, as a refresh does.
+- A pass loads each table in the catalog once. The due check compares the
+  versions those tables hold with the versions the view recorded, and plans
+  the view's query only when a source has moved, is not in the current
+  catalog, or has no version. Planning needs the view's functions attached,
+  as a refresh does. A Lance table keeps the dataset it opened, as Daft's
+  other catalog tables keep the table they loaded, and moves it forward after
+  its own writes.
 - With no `auto_refresh_interval_seconds`, the interval is zero.
 - Results carry the wall time of each view's check and refresh.
 - `refresh_materialized_views(due_only=False)` refreshes every view.
@@ -422,6 +430,23 @@ Probes on pylance 15.0.0, local disk:
 
 The memory catalog has no versions, so `ALTER` racing a refresh in another
 thread is not detected there.
+
+Wall time of a refresh against a remote object store (Cloudflare R2, one
+machine, native runner, a function that sleeps one second per row; `va` reads a
+table and `vc` reads `va`). The script and its output are in
+[`benchmarking/lance_refresh_requests`](../../benchmarking/lance_refresh_requests/README.md).
+
+| Step | Each method opened the table | One open per table, versions compared before planning |
+| --- | ---: | ---: |
+| `REFRESH va`, nothing new | 5.3 s | 1.7 s |
+| `REFRESH va; REFRESH vc`, nothing new | 10.8 s | 3.5 s |
+| Scheduled pass over both, nothing new | 11.7 s | 2.7 s |
+| `REFRESH va`, three new rows | 12.1 s | 9.0 s |
+| Scheduled pass over both, three new rows each | 24.7 s | 17.6 s |
+
+A refresh that adds rows still spends about six seconds on storage requests
+beyond its function calls. Most of the remaining requests are the Lance
+connector opening the source more than once. That is not addressed here.
 
 ## Verification
 

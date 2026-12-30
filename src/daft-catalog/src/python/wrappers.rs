@@ -337,6 +337,18 @@ impl Table for PyTableWrapper {
         })
     }
 
+    fn snapshot(&self, version: &str) -> CatalogResult<Option<String>> {
+        Python::attach(|py| {
+            let table = self.0.bind(py);
+            if !table.hasattr(intern!(py, "_snapshot"))? {
+                return Ok(None);
+            }
+            Ok(table
+                .call_method1(intern!(py, "_snapshot"), (version,))?
+                .extract()?)
+        })
+    }
+
     fn incremental_scan(
         &self,
         key: &str,

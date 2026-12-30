@@ -83,7 +83,7 @@ REFRESH MATERIALIZED VIEW labelled FULL;
 
 The source must have Lance [stable row IDs](https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids). Every table this catalog creates has them. A table created elsewhere needs `enable_stable_row_ids=True` when it is created: a later write does not enable them. A table without them is refused as an incremental source. Lance documents a migration for an existing table (`Dataset::migrate_to_stable_row_ids` in its Rust API), which PyLance 15.0.0 does not expose.
 
-Daft pins the source version and records its transaction identity. A refresh asks Lance for the rows added between the version the view last read and the pinned one, and evaluates the query on those rows only. An unchanged source skips the write. When the source advances but the filter yields no rows, Daft commits the new source position with no new data fragments.
+Daft pins the source version and records its transaction identity. A refresh asks Lance for the rows added between the version the view last read and the pinned one, and evaluates the query on those rows only. An unchanged source skips the write: the refresh compares the source's version with the one the view recorded before it plans the query, so it calls no function and does not check the query against the session. When the source advances but the filter yields no rows, Daft commits the new source position with no new data fragments.
 
 A refresh adds its rows and its progress to the view in one Lance commit. The first population and `FULL` collect the result before publication and start a new generation. An incremental refresh keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest refresh.
 
@@ -171,7 +171,7 @@ view.alter(auto_refresh_interval_seconds=900)
 - `auto_refresh_interval_seconds` have passed since the view's `refreshed_at`. With no interval set, this always holds,
 - a source table's version differs from the one recorded at the last refresh.
 
-A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check reads table properties and plans eligible queries. Incremental views also verify source identity and checkpoint availability.
+A source with no versions, such as a memory table, always counts as changed, so a view over one refreshes every interval. A view that is skipped is not written to. The check opens each table in the catalog once, compares source versions, and plans a query only when a source has changed. An incremental view also confirms that its source is still the table it read, with one read of that table's history. A view whose sources have not moved is not planned, so a problem that only planning finds, such as a function missing from the session or missing checkpoints, is reported at the first pass after a source changes.
 
 Each view returns a status, elapsed time and a reason for a skip or failure. Daft refreshes a view as soon as the views it reads have finished, and views that do not read each other at the same time. If a view fails, its dependents are skipped and independent views continue. A dependency cycle produces failures for the blocked views. Inspect every result, since individual failures do not raise from the batch call.
 
