@@ -9,7 +9,7 @@ cp tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
 (
     cd "$RUNNER_TEMP"
     python -I -c 'import daft, os; from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS; assert daft.__version__ == os.environ["VERSION"]'
-    python -I -m pytest -q -rs -o markers=integration test_checkpoint_lance.py tests/file/test_video.py tests/file/test_file_seek.py \
+    python -I -m pytest -q -rs -o markers=integration test_checkpoint_lance.py tests/file/test_video.py tests/io/av/test_video.py tests/file/test_file_seek.py \
         tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py \
         tests/sql/test_sql_incremental_views.py tests/sql/test_sql_materialized_view_refresh.py \
         tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/sql/test_sql_lance_reads.py tests/udf/test_udf_column_names.py \
