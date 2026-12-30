@@ -79,7 +79,7 @@ REFRESH MATERIALIZED VIEW labelled;
 REFRESH MATERIALIZED VIEW labelled FULL;
 ```
 
-`incremental_key` names a column of both the source and the view. It is the view's primary key: Daft declares it as the view table's [Lance primary key](https://lance.org/format/table/#unenforced-primary-key), so it cannot be null, and the view keeps one row per key. A source row whose key the view already holds is evaluated and then not added. Two rows with the same new key in one refresh are both added. Changing the UDF implementation or filter inputs may require an explicit rebuild.
+`incremental_key` names a column of both the source and the view. It is the view's primary key: Daft declares it as the view table's [Lance primary key](https://lance.org/format/table/#unenforced-primary-key), so it cannot be null. A refresh does not add a source row whose key the view already holds: the row is evaluated and then left out. Nothing else enforces that the key is unique, in Lance or in Daft. Creating the view and `REFRESH ... FULL` store every row the query yields, and two rows with the same new key in one refresh are both added. Keep the key unique in the source. Changing the UDF implementation or filter inputs may require an explicit rebuild.
 
 The source must have Lance [stable row IDs](https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids). Every table this catalog creates has them. A table created elsewhere needs `enable_stable_row_ids=True` when it is created: a later write does not enable them. A table without them is refused as an incremental source. Lance documents a migration for an existing table (`Dataset::migrate_to_stable_row_ids` in its Rust API), which PyLance 15.0.0 does not expose.
 

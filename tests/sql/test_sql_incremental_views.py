@@ -165,13 +165,18 @@ def test_key_must_be_a_column_of_the_view(session):
     assert not session.has_table("a")
 
 
-def test_view_keeps_one_row_per_key(session):
+def test_refresh_does_not_add_a_key_the_view_holds(session):
     s = session
     create(s)
     key = s.get_table("a")._dataset().schema.field("id")
     assert not key.nullable and key.metadata[b"lance-schema:unenforced-primary-key"] == b"true"
     s.sql("INSERT INTO src SELECT 2 AS id UNION ALL SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
+    # The key is not enforced: a rebuild stores every row the query yields.
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 2, 3]}
+    s.sql("INSERT INTO src SELECT 2 AS id UNION ALL SELECT 4 AS id; REFRESH MATERIALIZED VIEW a")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 2, 3, 4]}
 
 
 def unlocked(monkeypatch, s):
