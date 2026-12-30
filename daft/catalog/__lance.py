@@ -507,11 +507,19 @@ class LanceTable(Table):
         if self._handle is not None:
             # The version this object reports is the version it reads.
             options.setdefault("version", self._handle.version)
+        io_config = options.pop("io_config", self.catalog._io_config)
+        described = self._describe()
+        if described.location and not described.storage_options and described.managed_versioning is not True:
+            # The namespace gave this table a location and nothing else, so the
+            # connector reads it there. Given the table's ID, the connector asks
+            # the namespace about the table twice more to plan the read, and
+            # again in every scan task.
+            return read_lance(described.location, io_config=io_config, **options)
         return read_lance(
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,
             namespace_properties=self.catalog.properties,
-            io_config=options.pop("io_config", self.catalog._io_config),
+            io_config=io_config,
             **options,
         )
 
