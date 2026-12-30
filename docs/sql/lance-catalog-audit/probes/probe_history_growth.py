@@ -41,10 +41,10 @@ print("root:", root)
 catalog = A.lance_catalog(root, "scenes")
 s3 = fs.S3FileSystem(
     endpoint_override=A.ENDPOINT.split("://")[1],
-    scheme="http",
+    scheme=A.ENDPOINT.split("://")[0],
     access_key=A.KEY,
     secret_key=A.SECRET,
-    region="us-east-1",
+    region=A.REGION,
 )
 
 
@@ -111,7 +111,7 @@ with daft.Session() as s:
     )
     print(
         "\nround  insert  pass(1 new row)  opens  describes  pass(unchanged)  select_v  "
-        "view_version  view_fragments  ckpt_objects  ckpt_bytes  pass_wall_s"
+        "view_version  view_fragments  ckpt_objects  ckpt_bytes  pass_wall_s  idle_pass_wall_s  select_wall_s  insert_wall_s"
     )
     rows = []
     for i in range(1, ROUNDS + 1):
@@ -137,10 +137,15 @@ with daft.Session() as s:
             objects,
             size,
             round(changed.wall, 2),
+            round(unchanged.wall, 2),
+            round(select.wall, 2),
+            round(insert.wall, 2),
         )
         rows.append(row)
         if i <= 5 or i % 5 == 0:
-            print("  ".join(str(x).rjust(w) for x, w in zip(row, (5, 6, 15, 5, 9, 15, 8, 12, 14, 12, 10, 11))))
+            print(
+                "  ".join(str(x).rjust(w) for x, w in zip(row, (5, 6, 15, 5, 9, 15, 8, 12, 14, 12, 10, 11, 16, 13, 13)))
+            )
             sys.stdout.flush()
         if COMPACT_EVERY and i % COMPACT_EVERY == 0:
             from daft_lance import compact_files

@@ -54,7 +54,9 @@ def run(label: str, publish, maintain=None) -> None:  # type: ignore[no-untyped-
             maintain(lance.dataset(uri, storage_options=options))
         if r in shown:
             ds = lance.dataset(uri, storage_options=options)
-            print(f"{r:5d}  {total:8d}  {delta['GET']:3d}  {delta['LIST']:4d}  {delta['PUT']:3d}  {len(ds.get_fragments()):9d}")
+            print(
+                f"{r:5d}  {total:8d}  {delta['GET']:3d}  {delta['LIST']:4d}  {delta['PUT']:3d}  {len(ds.get_fragments()):9d}"
+            )
     ds = lance.dataset(uri, storage_options=options)
     assert sorted(ds.to_table()["id"].to_pylist()) == list(range(rounds + 1)), "rows are wrong"
     print(f"round 1: {first} requests. round {rounds}: {last} requests. rows correct: yes")

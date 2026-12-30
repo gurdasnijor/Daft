@@ -2,11 +2,13 @@
 
 An independent audit of the Lance catalog (`daft/catalog/__lance.py`), the incremental refresh path of SQL materialized views, and the checkpoint code they use, on fork `main` at `b6c62c75b`. Each finding gives the code location, what upstream offers, a measurement and how to repeat it.
 
-**Nothing here is hosted readiness.** Every measurement ran on ms01 against one local SeaweedFS 4.59 S3 server or local disk, with tables of a few rows. Request counts carry over to a real object store. Wall times do not, and every race window measured here is wider on a real store. No real object store, no real credentials, no REST namespace and no large table was used. Each finding says what its check bypasses.
+**Nothing here is hosted readiness.** Most measurements ran on ms01 against one local SeaweedFS 4.59 S3 server or local disk, with tables of a few rows. Request counts carry over to a real object store. Wall times do not, and every race window measured locally is wider on a real store. On 2026-12-30 the two-process trials, the compaction race, the request trace and the 40-round run were repeated on Cloudflare R2 from ms01; those results are marked R2. They still use tables of a few rows, one machine and no real functions. No REST namespace and no large view was used. Each finding says what its check bypasses.
 
 ## Result
 
-Two findings should block relying on incremental views on S3 as they are:
+**On a real object store the adverse result is time** (finding 11, R2). A `REFRESH` with nothing to do takes 5 s per view, a one-row refresh 9 to 12 s, and the first refresh after a compaction 11 s. A refresh makes its requests one after another at 80 to 100 ms each, and 39 of the 53 requests of an idle refresh are namespace lookups, not reads of the tables. Correctness held in every R2 trial.
+
+Two findings blocked relying on incremental views on S3 as they were on `b6c62c75b`:
 
 1. **Two processes refreshing one incremental view duplicate its rows, and both report success** (finding 1). 10 of 10 trials, four copies of every new row.
 2. **The cost of an incremental refresh grows with every refresh**, quadratically when the source was created by this catalog (finding 2). 148 requests for the first one-row refresh, 2,643 for the fortieth.
@@ -15,7 +17,7 @@ A third is an error path that hangs: when the S3 endpoint accepts connections an
 
 The rest are cost and consistency findings with an upstream mechanism available for each.
 
-**Status.** Findings 1 and 2 are fixed by [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), merged into `main` at `8dd684b2b` on the captain's instruction, and measured below under each finding on the same local server. It also removes the checkpoint-store cause of finding 8. It has not been run against a real object store. Findings 3 to 7, 9 and 10 are open.
+**Status.** Findings 1 and 2 are fixed by [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), merged into `main` at `8dd684b2b` on the captain's instruction, and measured below under each finding on the same local server and, for two processes and for growth, on R2. It also removes the checkpoint-store cause of finding 8. Findings 3 to 7 and 9 to 11 are open. A refresh that opens a view between the two commits of a compaction fails once with a misleading error (finding 5); draft [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23) fixes it. A proposal to drop `incremental_key` is in the [design note](lance-catalog-audit/design-note-no-incremental-key.md).
 
 | # | Finding | Severity |
 | --- | --- | --- |
@@ -29,6 +31,7 @@ The rest are cost and consistency findings with an upstream mechanism available 
 | 8 | Incremental views are refused on anything but S3 or a local POSIX directory | Medium |
 | 9 | A table lookup checks existence twice | Low |
 | 10 | `CREATE TABLE` cannot pass a creation option to Lance | Low |
+| 11 | A refresh with nothing to do makes 53 requests, 39 of them namespace lookups, and takes 5 s on R2 | High |
 
 ## What was tested
 
@@ -37,11 +40,14 @@ The rest are cost and consistency findings with an upstream mechanism available 
 | Daft fork | `main` `b6c62c75b` (current `main` `09708a8b1` differs only in CI files and the README), Depot CI wheel `0.7.26+sql.1798587811.gb6c62c75b3`, Python sources from this worktree |
 | PR 15 | [gurdasnijor/Daft#15](https://github.com/gurdasnijor/Daft/pull/15), Depot CI wheel `0.7.26+sql.1798589747.gcc74d6a6d2` (code at `651647c55`) |
 | PR 19 | [gurdasnijor/Daft#19](https://github.com/gurdasnijor/Daft/pull/19), Depot CI wheel `0.7.26+pr` built from `732774cfc`, the merge of its head `68a7f993c` into `main` `b34461199`. `main` `8dd684b2b` is the same merge of the same two commits. |
-| Connector | `gurdasnijor/daft-lance` `732e89b` (the pinned `eefc4ab` plus CI and README changes only) |
+| `main` after the fix | `8dd684b2b`, published wheel `0.7.26+sql.1798594267.g8dd684b2b1` from the Depot package index |
+| PR 15, rebased | [gurdasnijor/Daft#15](https://github.com/gurdasnijor/Daft/pull/15) at `133d68eda`, Depot CI wheel built from `f0008da77`, its merge into `main` `8dd684b2b` |
+| PR 23 | [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23), Depot CI wheel built from `01c722e03`, its merge into `main` |
+| Connector | `gurdasnijor/daft-lance` `732e89b` (the pinned `eefc4ab` plus CI and README changes only). The refresh trace, the PR 23 races and every R2 run used fork `main` `0600d19`, which adds blob columns. The first line of each output names the checkout: `daft-lance` is `732e89b`, `daft-lance-main` is `0600d19`. |
 | Libraries | PyLance 15.0.0, lance-namespace 0.13.0, PyArrow 25.0.1 |
 | Upstream Daft | fork point `50b3f1208` (2026-09-11) and `origin/main` `865feff8c` (2026-11-08). Each reference says which. |
 | Upstream connector | `daft-engine/daft-lance` fork point `3283583` (2026-10-08) and `main` `8a0a19b` (2026-12-15) |
-| Storage | SeaweedFS 4.59 `weed mini` on 127.0.0.1, or local disk where stated |
+| Storage | SeaweedFS 4.59 `weed mini` on 127.0.0.1, or local disk where stated. R2: one Cloudflare R2 bucket, reached from ms01 over the public endpoint, under a prefix made for these runs and deleted afterwards |
 | Runner | native |
 
 Requests are counted by the server (`SeaweedFS_s3_request_total` for the test bucket), not by the client. Dataset opens are counted by wrapping `lance.LanceDataset.__init__`, namespace calls by wrapping the namespace client. See [`probes/audit_lib.py`](lance-catalog-audit/probes/audit_lib.py).
@@ -54,7 +60,9 @@ export DAFT_RUNNER=native PYTHONPATH=<daft-lance checkout>
 python docs/sql/lance-catalog-audit/probes/<probe>.py [arguments]
 ```
 
-Outputs are next to the probes, named `<probe>.<arguments>.<build>.out`. `main` is the main wheel, `pr15` the PR 15 wheel, `pr19` the PR 19 wheel.
+Outputs are next to the probes, named `<probe>.<arguments>.<build>.out`. `main` is the main wheel, `pr15` the PR 15 wheel, `pr19` the PR 19 wheel, `pr15b` the rebased PR 15 wheel, `pr23` the PR 23 wheel. A probe that names no build ran PyLance alone.
+
+`*.r2.out` files ran on R2 with `main`'s published wheel unless the name says otherwise. R2 has no request counter that can be read per prefix, so every request count in those files prints 0 and only the results and wall times are measurements. The account and bucket names are replaced in them. To repeat one, set `AUDIT_S3_ENDPOINT`, `AUDIT_S3_BUCKET`, `AUDIT_S3_PREFIX`, `AUDIT_S3_REGION=auto`, `AUDIT_S3_METRICS=none`, and `AUDIT_S3_KEY_VAR` and `AUDIT_S3_SECRET_VAR` to the names of the environment variables that hold the credentials.
 
 ## Findings
 
@@ -89,7 +97,7 @@ The restriction is documented: `docs/sql/statements/materialized_view.md:113` sa
 
 So with the view's key column declared as its Lance primary key and the refresh published with `merge_insert`, Lance itself rejects or absorbs the second writer, and a rerun after a crash inserts nothing twice. This needs no lock, no key store and no setting of ours. The connector has no `merge_insert` write today, in the fork or upstream.
 
-**What `merge_insert` costs.** PyLance alone on the S3 server, one row published per round into a growing table ([`probe_merge_insert_cost.out`](lance-catalog-audit/probes/probe_merge_insert_cost.out)): a plain append is 6 requests at round 1 and at round 40. `merge_insert` on the primary key is 7 at round 1 and 46 at round 40, one more GET per fragment the table holds, because it reads the key column of every fragment. With the table compacted every 10 rounds it stays at 16 or below. A BTREE index on the key made no difference at this size.
+**What `merge_insert` costs.** PyLance alone on the S3 server, one row published per round into a growing table ([`probe_merge_insert_cost.out`](lance-catalog-audit/probes/probe_merge_insert_cost.out)): a plain append is 6 requests at round 1 and at round 40. `merge_insert` on the primary key is 7 at round 1 and 46 at round 40, one more GET per fragment the table holds, because it reads the key column of every fragment. With the table compacted every 10 rounds it stays at 16 or below. A BTREE index on the key made no difference at this size; at millions of rows it does (finding 5).
 
 **What the primary key does not cover.** Lance refuses the second commit only when both add the same key ([`probe_merge_insert_races.out`](lance-catalog-audit/probes/probe_merge_insert_races.out), PyLance alone, local disk). Two `merge_insert` commits from the same version that add different keys, or of which one adds nothing, both commit, with `max_retries=0` as with the default. For a refresh this means: a refresher with no rows to add does not conflict with another, and when the one that read the older source version commits last, the view records the older version. The next refresh evaluates the source rows between the two versions again and adds none of them twice. A full replacement after a concurrent `merge_insert` is refused at `max_retries=0` and replaces the table at the default; a `merge_insert` after a concurrent replacement is refused either way.
 
@@ -103,7 +111,9 @@ So with the view's key column declared as its Lance primary key and the refresh 
 
 Outputs: [`probe_two_writers.refresh.pr19.out`](lance-catalog-audit/probes/probe_two_writers.refresh.pr19.out), [`.pass.pr19.out`](lance-catalog-audit/probes/probe_two_writers.pass.pr19.out), [`.full.pr19.out`](lance-catalog-audit/probes/probe_two_writers.full.pr19.out). The fix changes what `incremental_key` means: it must be a non-null column of the view, and a later source row whose key the view holds is evaluated and then not added. The key is not otherwise enforced: creating the view and `REFRESH ... FULL` store every row the query yields, duplicates included, and two rows with the same new key in one refresh are both added.
 
-LanceDB's own materialized view refresh (commit `738d02a`, `rust/lancedb/src/materialized_view/refresh.rs`) uses the same Lance conflict check with one constant key per view in the commit's inserted-rows filter, which needs no key column in the data. PyLance 15.0.0 exposes that filter read-only (`lance.InsertedRowsFilter` has only a private constructor), so it is not available to this catalog without private API or Rust.
+**On R2.** The same probe with `main`'s published wheel, 10 trials each ([`probe_two_writers.refresh.r2.out`](lance-catalog-audit/probes/probe_two_writers.refresh.r2.out), [`.pass.r2.out`](lance-catalog-audit/probes/probe_two_writers.pass.r2.out)): 0 of 10 trials with wrong rows for `REFRESH` and 0 of 10 for the scheduled pass, one loser per trial with the same message. Each writer took 8.8 to 12.9 s for `REFRESH` (median 9.7 s) and 10.1 to 13.7 s for the pass (median 10.9 s) to refresh one row, against 0.3 s on the local server. Both writers evaluate the row before one is refused, so a view whose functions cost money pays for the loser's calls.
+
+LanceDB's own materialized view refresh (commit `738d02a`, `rust/lancedb/src/materialized_view/refresh.rs`) uses the same Lance conflict check with one constant key per view in the commit's inserted-rows filter, which needs no key column in the data. PyLance 15.0.0 documents that filter as read-only (`lance.InsertedRowsFilter` has no constructor), but its binding reads the filter's attributes from any object it is given. Measured that way with PyLance alone ([`probe_refresh_token.out`](lance-catalog-audit/probes/probe_refresh_token.out)): any two such commits from one view version conflict, whatever rows either adds, and one costs 8 requests at 1 and at 40 view fragments, against 7 and 46 for the keyed `merge_insert`. Whether to build on an undocumented path is a decision; it is set out in the [design note on dropping `incremental_key`](lance-catalog-audit/design-note-no-incremental-key.md).
 
 **Bypasses.** Two processes on one machine against a local server, tables of a few rows. The commit-conflict and race tables ran on local disk with the two writers one after the other from handles opened before either wrote. A settings change (`ALTER MATERIALIZED VIEW`) racing a refresh on S3 is not measured on either build.
 
@@ -225,7 +235,45 @@ A scan of F fragments through a namespace makes F+2 `describe_table` calls and F
 | Pass with one new row, PR 19 | 91 | 100 | 95 | 100 |
 | `compact_files` on the view | | 28 | | 28 |
 
-So the mechanism exists upstream and is accepted between refreshes today. On `main` it bounds the read of the view and does nothing for the refresh, whose cost is in the checkpoint store (finding 2). With PR 19 it bounds both. What is missing is only that nothing runs it: no statement, no step of the scheduled pass, and no line in the statement reference telling a user to. Compaction running at the same moment as a refresh was not measured; `docs/sql/statements/materialized_view.md` lists table maintenance during a refresh as unsupported.
+So the mechanism exists upstream and is accepted between refreshes today. On `main` it bounds the read of the view and does nothing for the refresh, whose cost is in the checkpoint store (finding 2). With PR 19 it bounds both. What is missing is only that nothing runs it: no statement, no step of the scheduled pass, and no line in the statement reference telling a user to. Who runs it is the captain's decision; no feature, statement or setting is proposed here.
+
+**Compaction while a refresh runs.** `src`, an incremental view `v` on it and an incremental view `w` on `v`. Each trial adds a source row and starts two processes: one refreshes, the other runs `compact_files` on `v` a set delay later. In `view` mode the refresh is of `v`, the table being compacted. In `stacked` mode it is of `w`, whose source is being compacted. After both finish the probe checks the rows of `v` and `w`, refreshes both once more with nothing else running, and checks again ([`probe_compaction_race.py`](lance-catalog-audit/probes/probe_compaction_race.py)).
+
+| Store, build | Mode | Trials | Rows lost or duplicated | Refresh failed | Compaction failed | Needed more than one refresh afterwards |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Local, `main` | view | 48 | 0 | **2** | 0 | 0 |
+| Local, `main` | stacked | 12 | 0 | 0 | 0 | 0 |
+| Local, PR 23 | view | 36 | 0 | 0 | 0 | 0 |
+| Local, PR 23 | stacked | 12 | 0 | 0 | 0 | 0 |
+| R2, `main` | view | 22 | 0 | 0 | 0 | 0 |
+
+Outputs: local [`probe_compaction_race.view.main.out`](lance-catalog-audit/probes/probe_compaction_race.view.main.out), [`.view36.main.out`](lance-catalog-audit/probes/probe_compaction_race.view36.main.out), [`.stacked.main.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.main.out), [`.view.pr23.out`](lance-catalog-audit/probes/probe_compaction_race.view.pr23.out), [`.stacked.pr23.out`](lance-catalog-audit/probes/probe_compaction_race.stacked.pr23.out); R2 [`.view.r2.out`](lance-catalog-audit/probes/probe_compaction_race.view.r2.out), [`.view-short-delays.r2.out`](lance-catalog-audit/probes/probe_compaction_race.view-short-delays.r2.out).
+
+On the local server a refresh takes 0.3 s and the compaction starts 0 to 0.3 s after it. On R2 a refresh took 9.3 to 12.7 s and a compaction 3 s. In 12 R2 trials the compaction started 0 to 10 s after the refresh, so that it finished before the refresh's commit, around it, and after it. In the other 10 it started within 0.3 s and always finished first; that run was stopped by me after trial 10, when I edited the probe while it was running.
+
+Nobody loses in the usual case. Lance rebases the refresh's insert over the compaction and the compaction's rewrite over the insert, so both commit, in either order, and no row was lost or duplicated in any trial on either store.
+
+The two failures on `main` are refreshes of `v` that ended with "View changed outside incremental refresh, cannot determine progress" (trial 9 of [`probe_compaction_race.view.main.out`](lance-catalog-audit/probes/probe_compaction_race.view.main.out) and one trial of the 36). A compaction commits twice, first a reservation of fragment IDs and then the rewrite, and that refresh opened the view between the two. The catalog accepted a reservation as harmless only when the rewrite was already the next version, so it took the reservation for a write from outside. The error is wrong, nothing was written, and the refresh after it succeeded both times. The same window exists for a view stacked on the compacted table, with "Source is no longer append-only". Draft [gurdasnijor/Daft#23](https://github.com/gurdasnijor/Daft/pull/23) accepts a reservation that leaves the fragments and the schema as they were. Its test opens the table at the reservation and fails on `main`'s wheel; on PR 23's wheel the test passes and 36 trials of the race show no failure. In the two 12-trial `main` outputs the compaction worker's times are counted from its own start, not from the refresh's; the probe was corrected afterwards.
+
+**The first refresh after a compaction is not idle.** A compaction moves a table's version by two and adds no rows. A view above it sees a new source version, reads the source's history and its changes, finds no rows, and commits an empty refresh to record the new version. If the view itself was compacted it also reads back over its own compaction commits to find its last refresh, twice. That is 115 requests against 53 for an idle refresh, and 11.7 s against 5.4 s on R2; the second refresh after is back to 53 (finding 11 has the trace). The empty commit moves the view's version, so a view stacked on it does the same once.
+
+**What grows in a keyed `merge_insert`: both the key column and the fragment count.** PyLance alone, one row published into a table with a declared primary key ([`probe_merge_insert_size.out`](lance-catalog-audit/probes/probe_merge_insert_size.out)):
+
+| Rows in the view | Fragments | Index on the key | Requests | KiB read from the server |
+| ---: | ---: | --- | ---: | ---: |
+| 1,000 | 1 | none | 7 | 2 |
+| 100,000 | 1 | none | 9 | 259 |
+| 1,000,000 | 1 | none | 9 | 2,398 |
+| 4,000,000 | 1 | none | 9 | 10,373 |
+| 1,000,000 | 10 | none | 36 | 2,983 |
+| 1,000,000 | 40 | none | 46 | 2,417 |
+| 4,000,000 | 40 | none | 126 | 12,909 |
+| 4,000,000 | 1 | BTREE | 7 | 9 |
+| 4,000,000 | 40 | BTREE | 7 | 13 |
+
+A plain append is 6 requests and 33 to 38 KiB in every row of that table. Without an index the merge reads the whole key column, about 2.4 KiB per thousand keys here, and makes one to three requests per fragment. Compaction removes the second and not the first. Lance's scalar index on the key removes both for the rows it covers. Rows added after the index was built are not covered until the index is updated, which was not measured. The constant-key commit in the [design note](lance-catalog-audit/design-note-no-incremental-key.md) reads nothing from the view.
+
+**Bypasses.** Views of a handful of rows, where a compaction takes less time than a refresh. Two processes. On R2 no trial is known to have landed a refresh's open between the compaction's two commits, and the stacked mode has not finished there.
 
 ### 6. Every table method opens the table again, so one statement can see two versions
 
@@ -251,6 +299,22 @@ So the mechanism exists upstream and is accepted between refreshes today. On `ma
 A row committed between the planner's two opens is read but not recorded, so the next refresh sees the source as changed and refreshes once more than needed. I found no path where the recorded version is newer than the data read.
 
 PR 15 keeps one handle per table object. That removes the repeated opens in a pass. It leaves a held object able to disagree with itself: after another writer appends a row and adds a column, `version()` and `schema()` answer from the kept handle (version 1, `id`) while `read()` returns the latest (`id, extra`, 2 rows). On main all three agree. [`probe_handle_staleness.main.out`](lance-catalog-audit/probes/probe_handle_staleness.main.out), [`.pr15.out`](lance-catalog-audit/probes/probe_handle_staleness.pr15.out). My review of PR 15, with this and three reporting changes (a view that cannot be planned is `skipped` instead of `failed` until a source moves), is [on the PR](https://github.com/gurdasnijor/Daft/pull/15#pullrequestreview-6553460401).
+
+**PR 15 after the fix.** PR 15 was rebased onto `main` `8dd684b2b` at `133d68eda`. With the checkpoint store gone from the refresh path it still removes requests, nearly all of them from the scheduled pass ([`probe_statements.pr15b.out`](lance-catalog-audit/probes/probe_statements.pr15b.out), [`probe_history_growth.sql.pr15b.out`](lance-catalog-audit/probes/probe_history_growth.sql.pr15b.out), [`probe_two_writers.refresh.pr15b.out`](lance-catalog-audit/probes/probe_two_writers.refresh.pr15b.out), [`.pass.pr15b.out`](lance-catalog-audit/probes/probe_two_writers.pass.pr15b.out); `main` columns from the `.pr19.out` files):
+
+| | main `8dd684b2b` | PR 15 rebased |
+| --- | ---: | ---: |
+| Scheduled pass, nothing changed, 4-table catalog | 96 | 37 |
+| Scheduled pass, one new row, 4-table catalog | 179 | 155 |
+| `REFRESH`, incremental, nothing changed | 53 | 48 |
+| `REFRESH`, full | 109 | 102 |
+| `ALTER MATERIALIZED VIEW ... SET` | 29 | 15 |
+| `INSERT` one row | 27 to 33 | 25 to 30 |
+| One view, 40 rounds: pass with one new row, round 1 and round 40 | 91 and 130 | 75 and 114 |
+| One view, 40 rounds: pass with nothing new | 61 | 21 |
+| Two processes, `REFRESH` and scheduled pass, 10 trials each | 0 wrong | 0 wrong |
+
+Its `_publish_incremental` reads the view once through the held handle before the definition check and stages and commits from that read, so the commit still starts from the version that was checked. After a refused commit the handle stays at the old version until a new table object is made. Finding 11 shows where PR 15's saving comes from and what it leaves.
 
 **Upstream.** Daft's `IcebergTable` keeps the table it loaded in `_inner` and uses that one object for `read()` and `append()` (`daft/catalog/__iceberg.py:261-306` at `origin/main`), so a held object is at one snapshot throughout.
 
@@ -287,7 +351,7 @@ Two consequences by reading, neither run here:
 
 **Where.** `Session::locate_table` asks the catalog `has_table`, then `get_table`; `LanceCatalog._get_table` calls `_has_table` again before returning (`daft/catalog/__lance.py:150-151`).
 
-**Measurement.** 2 `table_exists` calls per lookup in every statement output. Each is 1 LIST in the root layout and 2 GETs in a child namespace.
+**Measurement.** 2 `table_exists` calls per lookup in every statement output. Each is 1 LIST in the root layout and 2 GETs in a child namespace that holds one table, 3 requests once it holds two or more. On R2 one call takes 0.17 to 0.28 s, and an idle `REFRESH` of one view makes five of them, three from the catalog's second check (finding 11).
 
 **Upstream.** The session's `has_table` then `get_table` is upstream's own rule (`src/daft-session/src/session.rs:354-355` at `origin/main`). The second check is ours: upstream `IcebergCatalog._get_table` loads the table directly and maps the not-found error (`daft/catalog/__iceberg.py:234`).
 
@@ -298,6 +362,74 @@ Two consequences by reading, neither run here:
 **Where.** `LanceCatalog._create_table` raises `NotImplementedError("Lance table properties and partitions are unsupported")` for any property (`daft/catalog/__lance.py:114-122`).
 
 **Upstream.** Daft's pattern for table creation options is `properties` on `create_table`; `PaimonCatalog._create_table` takes `primary_keys` that way (`daft/catalog/__paimon.py:90-97` at `origin/main`). With every table created with stable row IDs (finding 2) no user-facing property is needed for that flag. A view's key column would be declared through the same route if finding 1 is fixed with a Lance primary key.
+
+### 11. A refresh with nothing to do makes 53 requests, 39 of them namespace lookups, and takes 5 s on R2
+
+**Severity: high.** Correct, and slow enough that a user of a real object store sees every statement on a view take seconds. Measured on `main` `8dd684b2b`, after the fix for findings 1 and 2.
+
+**Measurement.** `src`, an incremental view `clips` on it and an incremental view `tags` on `clips`, in a child namespace, a handful of rows. Each statement runs in one session with every Lance dataset open, version checkout, transaction read, namespace call, staged merge and commit traced: the catalog line that made it, the requests the server received while it ran, and its wall time ([`probe_refresh_trace.py`](lance-catalog-audit/probes/probe_refresh_trace.py)). Requests are from the local server, wall times from R2. Local: [`probe_refresh_trace.main.out`](lance-catalog-audit/probes/probe_refresh_trace.main.out), [`.pr15b.out`](lance-catalog-audit/probes/probe_refresh_trace.pr15b.out). R2: [`probe_refresh_trace.main.r2.out`](lance-catalog-audit/probes/probe_refresh_trace.main.r2.out), [`.pr15b.r2.out`](lance-catalog-audit/probes/probe_refresh_trace.pr15b.r2.out).
+
+| Statement | Requests, main | Requests, PR 15 | R2 wall, main | R2 wall, PR 15 |
+| --- | ---: | ---: | ---: | ---: |
+| `REFRESH` one view, nothing new | 53 | 48 | **5.4 s** | 5.0 s |
+| `REFRESH` one view, one new row | 83 | 75 | **8.7 s** | 8.2 s |
+| `REFRESH` one view, nothing new, first after compacting it and its source | 115 | 104 | **11.7 s** | 10.3 s |
+| Same, second after | 53 | 48 | 5.2 s | 4.6 s |
+| `ALTER MATERIALIZED VIEW ... SET` on two views | 62 | 34 | 6.7 s | 4.1 s |
+| Scheduled pass, due views only (the default), two views, nothing new | 114 | 34 | **10.8 s** | 3.6 s |
+| Scheduled pass, default, one new row through both views | 173 | 140 | **18.6 s** | 16.3 s |
+| Pass with `due_only=False`, two views, nothing new | 114 | 88 | 11.1 s | 9.0 s |
+| Pass with `due_only=False` after an `ALTER` of the lower view | 151 | 122 | 14.9 s | 12.4 s |
+| `compact_files` on a table of 4 fragments | 21 | 21 | 2.4 s | 2.4 s |
+
+Every request of every statement is inside a traced call: on R2, 5.40 of the 5.42 s of the idle `REFRESH` is spent in the calls below and 0.02 s outside them. The requests are made one after another.
+
+**Where the 53 requests of an idle `REFRESH` go.**
+
+| What | Calls | Requests | R2 wall |
+| --- | ---: | ---: | ---: |
+| Namespace `table_exists`, 3 requests each | 5: view 2, source 3 | 15 | 1.45 s |
+| Namespace `describe_table`, 3 requests each | 8: view 2, source 6 | 24 | 2.14 s |
+| Dataset opens, 2 requests each | 6: view 2, source 4 | 12 | 1.64 s |
+| Transaction reads | 2: one each | 2 | 0.16 s |
+
+| Made by | Requests |
+| --- | ---: |
+| Session `has_table`, once per table (upstream's rule, finding 9) | 6 |
+| The catalog's own second existence check in `_get_table` (finding 9); the source is looked up three times in the statement | 9 |
+| View `properties()`: describe, open, one transaction read | 6 |
+| View `schema()`: describe, open | 5 |
+| Source `version()`: describe, open | 5 |
+| `read_lance` on the source, called twice, each two describes and an open (finding 4) | 16 |
+| `_incremental_scan`: describe, open, one transaction read | 6 |
+
+So the statement plans the view's whole query, 27 requests for the two `read_lance` calls, `schema()` and `_incremental_scan`, before it compares the source version it recorded with the current one and stops. Knowing that nothing changed needs the view's last commit and the source's current version: two namespace lookups, two opens and one transaction read, 11 requests.
+
+**Unit costs on R2**, PyLance and lance-namespace alone, median of 9 after the first call ([`probe_open_latency.r2.out`](lance-catalog-audit/probes/probe_open_latency.r2.out), local counts in [`probe_open_latency.out`](lance-catalog-audit/probes/probe_open_latency.out)):
+
+| Operation | Requests | R2 wall |
+| --- | ---: | ---: |
+| `read_transaction` of the latest version, on a held handle | 1 | 0.08 s |
+| `checkout_latest` on a held handle | 1 | 0.08 s |
+| `read_transaction` of an older version | 2 | 0.16 s |
+| Namespace `table_exists` or `describe_table`, child namespace | 2 with one table in it, 3 with two to twelve | 0.17 to 0.28 s |
+| Open by URI | 2 | 0.26 s |
+| Open by URI with one shared `lance.Session` | 1 | 0.16 s |
+| Open through the namespace, as `LanceTable._dataset` does | 4 to 5 | 0.42 s and more |
+
+A request costs about 80 ms there. A lookup in a child namespace reads the namespace's `__manifest` table each time, which is why it costs more than opening the table it finds.
+
+**What PR 15 removes.** One describe and one open from a direct `REFRESH` (the view's `schema()`), 5 requests of 53. Its gain is in the scheduled pass: on `main` a default pass plans every view and then reports it skipped; PR 15 decides from the versions first, 114 requests to 34 and 10.8 s to 3.6 s for two idle views. PR 15 does not shorten an idle `REFRESH` or a refresh that has rows.
+
+**What the first refresh after a compaction or an `ALTER` of the source adds.** A row-preserving commit moves the source's version. The next refresh of the view above takes the path for new rows, finds none, and commits an empty refresh that records the new source version: after an `ALTER` of the lower view, the pass over two views is 151 requests against 114 and reports the upper view as `refreshed`. After compacting both a view and its source, the first `REFRESH` is 115 against 53: 27 more for reading back over the view's own compaction and `ALTER` commits to its last refresh, done twice, 11 for the source's history, 13 for opening the change scan, 11 for the empty commit. The second is 53 again. Not committing would save the commit's 11 requests once and leave the recorded version behind, so every later refresh would read the same history and open the same change scan again, 16 to 24 requests each time, until a row arrives. It could be avoided by comparing the source's last commit that changed rows and not its version, at the cost of reading the source's recent history on every check. As things are the commit is the cheaper of the two.
+
+**Upstream.** Each of the three largest items has an upstream pattern, and none needs a setting:
+
+- Compare versions before planning. The scheduled pass in PR 15 already does; a direct `REFRESH` does not on either build.
+- Resolve a namespace table once and open it by the location found. Upstream daft-lance does this for blob, compaction and sink workers (`DatasetOpenContext._open`) and shares one `lance.Session` per process (upstream PR 86); see finding 4.
+- Let the open report a missing table, as upstream's `IcebergCatalog._get_table` does, and drop the second existence check; see finding 9.
+
+**Bypasses.** One shape, a `dir` namespace with a child namespace, views of a few rows, functions that cost nothing. The R2 runs came from one machine on one afternoon; each statement was timed once per build, in a session that had already run other statements. The two builds ran one after the other, while the compaction race ran against the same bucket.
 
 ## Checked and found sound
 
@@ -311,10 +443,12 @@ Two consequences by reading, neither run here:
 
 ## Not verified
 
-- Any real object store, real credentials, a REST namespace, tables larger than a few hundred rows.
+- A REST namespace. Any object store other than one R2 bucket reached with one static key pair from one machine. Views of more than a few rows on a real object store, and functions that take time or cost money.
 - `merge_insert` under two processes on S3 with tables larger than a few rows, where it reads the key column of the whole view.
+- A refresh's open landing between a compaction's two commits on R2, and compaction of a view large enough that it takes longer than a refresh.
+- `ALTER MATERIALIZED VIEW` racing a refresh on an object store.
+- A scalar index on a view's key once rows have been added after it was built.
 - The crash window between staging a refresh's files and committing them, on `main`. On PR 19 a test interrupts the commit once and checks that the view and its recorded source version are unchanged and the next refresh adds the rows.
-- PR 19 together with PR 15; both edit `daft/catalog/__lance.py`.
 - `Dataset::migrate_to_stable_row_ids` on an existing table.
 - An endpoint that fails in the middle of a refresh; throttling.
 - The cause-by-cause split of the +17 requests per refresh that remain with stable row IDs.

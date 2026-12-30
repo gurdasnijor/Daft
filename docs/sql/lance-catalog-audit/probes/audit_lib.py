@@ -14,8 +14,17 @@ Counted per step:
 
 Environment (all optional):
   AUDIT_S3_ENDPOINT   default http://127.0.0.1:17744
-  AUDIT_S3_METRICS    default http://127.0.0.1:17745/metrics
+  AUDIT_S3_METRICS    default http://127.0.0.1:17745/metrics; "none" when the
+                      store has no request counter to read (a real object store)
   AUDIT_S3_BUCKET     default audit
+  AUDIT_S3_PREFIX     default empty; a key prefix inside the bucket, ending in "/"
+  AUDIT_S3_REGION     default us-east-1
+  AUDIT_S3_KEY_VAR, AUDIT_S3_SECRET_VAR
+                      names of the environment variables that hold the
+                      credentials; default: the local server's fixture pair
+
+On a real object store there is no per-prefix request counter, so every
+request count prints as 0 and only wall times and results are meaningful.
 """
 
 from __future__ import annotations
@@ -40,8 +49,13 @@ from daft.io import IOConfig, S3Config
 ENDPOINT = os.environ.get("AUDIT_S3_ENDPOINT", "http://127.0.0.1:17744")
 METRICS = os.environ.get("AUDIT_S3_METRICS", "http://127.0.0.1:17745/metrics")
 BUCKET = os.environ.get("AUDIT_S3_BUCKET", "audit")
-# Public fixture credentials of the local server. Not a secret.
-KEY, SECRET = "minioadmin", "minioadmin"
+PREFIX = os.environ.get("AUDIT_S3_PREFIX", "")
+REGION = os.environ.get("AUDIT_S3_REGION", "us-east-1")
+# The default pair is the local server's public fixture. A real store's
+# credentials are read from the environment variables named here and are
+# never printed.
+KEY = os.environ.get(os.environ.get("AUDIT_S3_KEY_VAR", ""), "minioadmin")
+SECRET = os.environ.get(os.environ.get("AUDIT_S3_SECRET_VAR", ""), "minioadmin")
 
 OPENS: list[tuple[str, Any, Any]] = []  # (caller, version asked, version obtained)
 NS: collections.Counter[str] = collections.Counter()
@@ -49,7 +63,13 @@ NS: collections.Counter[str] = collections.Counter()
 
 def io_config() -> IOConfig:
     return IOConfig(
-        s3=S3Config(endpoint_url=ENDPOINT, key_id=KEY, access_key=SECRET, region_name="us-east-1", use_ssl=False)
+        s3=S3Config(
+            endpoint_url=ENDPOINT,
+            key_id=KEY,
+            access_key=SECRET,
+            region_name=REGION,
+            use_ssl=ENDPOINT.startswith("https"),
+        )
     )
 
 
@@ -126,6 +146,8 @@ def install_namespace_counter(client: Any) -> None:
 
 
 def s3_requests(bucket: str = BUCKET) -> collections.Counter[str]:
+    if METRICS == "none":
+        return collections.Counter()
     text = urllib.request.urlopen(METRICS, timeout=5).read().decode()
     out: collections.Counter[str] = collections.Counter()
     for m in re.finditer(r"^SeaweedFS_s3_request_total\{([^}]*)\} (\d+)", text, re.M):
@@ -190,7 +212,7 @@ def step(label: str, fn: Callable[[], Any], show_opens: bool = True) -> Measured
 
 
 def new_root(tag: str) -> str:
-    return f"s3://{BUCKET}/{tag}-{uuid.uuid4().hex[:12]}"
+    return f"s3://{BUCKET}/{PREFIX}{tag}-{uuid.uuid4().hex[:12]}"
 
 
 def lance_catalog(root: str, space: str | None = None) -> daft.Catalog:
