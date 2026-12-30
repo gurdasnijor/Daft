@@ -148,6 +148,24 @@ def test_list_explode():
     assert actual.to_pydict() == expected.to_pydict()
 
 
+def test_explode_inside_an_expression():
+    df = daft.from_pydict({"id": [1, 2], "n": [2, 1], "col": [[1, 2], [3]]})
+    bindings = {"test": df}
+    # The row's other columns repeat for each element.
+    actual = daft.sql("SELECT id, CAST(explode(col) AS STRING) AS part FROM test", **bindings).collect()
+    assert actual.to_pydict() == {"id": [1, 1, 2], "part": ["1", "2", "3"]}
+    actual = daft.sql("SELECT id, CAST(explode(list_seq(n)) AS BIGINT) AS part FROM test", **bindings).collect()
+    assert actual.to_pydict() == {"id": [1, 1, 2], "part": [0, 1, 0]}
+    # The expression around the explode may use other columns, and keeps the name it had.
+    actual = daft.sql("SELECT explode(col) + id FROM test", **bindings).collect()
+    assert actual.to_pydict() == {"col": [2, 3, 5]}
+    actual = daft.sql("SELECT explode(col) AS a, explode(col) * 10 AS b FROM test", **bindings).collect()
+    assert actual.to_pydict() == {"a": [1, 2, 3], "b": [10, 20, 30]}
+    # The DataFrame API plans the same way.
+    actual = df.select("id", col("col").explode().cast(DataType.string()).alias("part")).collect()
+    assert actual.to_pydict() == {"id": [1, 1, 2], "part": ["1", "2", "3"]}
+
+
 def test_list_join():
     df = daft.from_pydict({"col": [None, [], ["a"], [None], ["a", "a"], ["a", None], ["a", None, "a"]]})
     bindings = {"test": df}
