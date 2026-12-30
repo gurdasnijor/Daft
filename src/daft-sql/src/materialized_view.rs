@@ -11,6 +11,7 @@ use std::{
 
 use daft_catalog::{Identifier, MATERIALIZED_VIEW_DEFINITION, TableRef, error::CatalogError};
 use daft_core::prelude::Schema;
+use daft_dsl::{Expr, ExprRef};
 use daft_logical_plan::{LogicalPlan, LogicalPlanRef};
 use daft_session::{Session, TableLocation};
 use indexmap::IndexMap;
@@ -422,6 +423,16 @@ fn with_scan(plan: &LogicalPlan, scan: &LogicalPlanRef) -> SQLPlannerResult<Logi
             }
             Ok(scan.clone())
         }
+        LogicalPlan::Project(project) if project.projection.iter().any(reads_other_rows) => {
+            invalid_operation_err!(
+                "Incremental MATERIALIZED VIEW requires a map-only query, found a window function, aggregate or subquery"
+            )
+        }
+        LogicalPlan::Filter(filter) if reads_other_rows(&filter.predicate) => {
+            invalid_operation_err!(
+                "Incremental MATERIALIZED VIEW requires a map-only query, found a window function, aggregate or subquery"
+            )
+        }
         LogicalPlan::Project(_)
         | LogicalPlan::Filter(_)
         | LogicalPlan::SubqueryAlias(_)
@@ -437,6 +448,20 @@ fn with_scan(plan: &LogicalPlan, scan: &LogicalPlanRef) -> SQLPlannerResult<Logi
             plan.name()
         ),
     }
+}
+
+/// Whether an expression's value depends on rows other than the one it is evaluated on.
+/// A refresh sees only the new rows of the source, so such a value would be wrong.
+fn reads_other_rows(expr: &ExprRef) -> bool {
+    matches!(
+        expr.as_ref(),
+        Expr::Over(..)
+            | Expr::WindowFunction(_)
+            | Expr::Agg(_)
+            | Expr::Subquery(_)
+            | Expr::InSubquery(..)
+            | Expr::Exists(_)
+    ) || expr.children().iter().any(reads_other_rows)
 }
 
 fn bind_incremental_source(
