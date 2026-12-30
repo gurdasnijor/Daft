@@ -14,6 +14,9 @@ import lance
 import lance_namespace as ln
 from daft_lance import read_lance, write_lance
 
+# `import lance` does not load this module, so `lance.commit` is not there to name in an `except`.
+from lance.commit import CommitConflictError
+
 from daft.catalog import Catalog, Function, Identifier, NotFoundError, Properties, Schema, Table
 
 # Property that marks a table as a materialized view and holds its definition.
@@ -445,7 +448,7 @@ class LanceTable(Table):
                 # Lance refuses this commit when another writer has inserted one of
                 # these keys, or replaced the view, since `ds` was read.
                 lance.LanceDataset.commit(ds, staged)
-            except lance.commit.CommitConflictError as exc:
+            except CommitConflictError as exc:
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
             self._latest()
 
@@ -479,7 +482,11 @@ class LanceTable(Table):
 
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
-        self._write(df, "overwrite", properties)
+        try:
+            self._write(df, "overwrite", properties)
+        except CommitConflictError as exc:
+            # Lance refuses an overwrite when another has replaced the table since this one read it.
+            raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
 
     def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
         definition = json.loads(properties.get(MATERIALIZED_VIEW_DEFINITION, "{}"))

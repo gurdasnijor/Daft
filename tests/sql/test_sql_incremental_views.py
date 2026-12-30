@@ -497,6 +497,38 @@ def test_unknown_key_fails_before_evaluation(session):
     assert not session.has_table("a")
 
 
+RACE: list = []
+
+
+@daft.func
+def racing_id(i: int) -> int:
+    # The first refresh to reach a row lets another one commit before it does.
+    if RACE:
+        RACE.pop()()
+    return i
+
+
+def test_rebuild_that_loses_to_another_rebuild_reports_a_concurrent_refresh(session, tmp_path):
+    s = session
+    s.attach_function(racing_id)
+    s.sql("CREATE MATERIALIZED VIEW r AS SELECT racing_id(id) AS id FROM src")
+    s.sql("INSERT INTO src SELECT 3 AS id")
+
+    def another_rebuild():
+        with daft.Session() as other:
+            other.attach_catalog(daft.Catalog.from_lance("dir", {"root": str(tmp_path)}), alias="home")
+            other.attach_function(racing_id)
+            other.sql("REFRESH MATERIALIZED VIEW r")
+
+    RACE.append(another_rebuild)
+    # Lance refuses the second overwrite. The view keeps the rows of the first.
+    with pytest.raises(Exception, match="Concurrent refresh changed the view"):
+        s.sql("REFRESH MATERIALIZED VIEW r")
+    assert s.sql("SELECT id FROM r ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
+    s.sql("REFRESH MATERIALIZED VIEW r")
+    assert s.sql("SELECT id FROM r ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
+
+
 def test_competing_refresh_is_rejected_before_udf(session):
     import fcntl
     import os

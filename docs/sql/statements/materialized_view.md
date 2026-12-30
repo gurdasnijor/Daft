@@ -130,7 +130,7 @@ with daft.Session() as session:
     results = session.refresh_materialized_views()
 ```
 
-**Two refreshes of one view at the same time.** Lance accepts the rows of one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Run it again, or leave it to the next scheduled pass. A refresh that has no rows to add does not conflict with another: both succeed, and if the one that read the older source version commits last, the next refresh evaluates the source rows between the two versions again and adds none of them twice. A settings change (`ALTER`) racing a refresh on object storage is not covered by this: serialize those in the caller.
+**Two refreshes of one view at the same time.** Lance accepts the rows of one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Two rebuilds are kept apart the same way: the one that commits second fails with that message and the view keeps the rows of the first. Run it again, or leave it to the next scheduled pass. A refresh that has no rows to add does not conflict with another: both succeed, and if the one that read the older source version commits last, the next refresh evaluates the source rows between the two versions again and adds none of them twice. A settings change (`ALTER`) racing a refresh on object storage is not covered by this: serialize those in the caller.
 
 ### Recovery and storage
 
