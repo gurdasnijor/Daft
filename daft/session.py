@@ -14,7 +14,7 @@ from daft.ai.provider import PROVIDERS, Provider, load_provider
 from daft.catalog import Catalog, Identifier, Table
 from daft.context import get_context
 from daft.daft import LogicalPlanBuilder as PyBuilder
-from daft.daft import PySession, PyTableSource, sql_exec, sql_refresh_materialized_views
+from daft.daft import PySession, PyTableSource, sql_exec
 from daft.dataframe import DataFrame
 from daft.expressions import Expression
 from daft.logical.builder import LogicalPlanBuilder
@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MaterializedView",
-    "MaterializedViewRefresh",
     "Session",
     "attach",
     "attach_catalog",
@@ -142,19 +141,6 @@ def _settings_sql(auto_refresh_enabled: bool | None, auto_refresh_interval_secon
     if auto_refresh_interval_seconds is not None:
         settings.append(f"auto_refresh_interval_seconds = {int(auto_refresh_interval_seconds)}")
     return ", ".join(settings)
-
-
-@dataclass(frozen=True)
-class MaterializedViewRefresh:
-    """What `Session.refresh_materialized_views` did with one view."""
-
-    name: str
-    """The view's name, qualified with its catalog."""
-    status: Literal["refreshed", "skipped", "failed"]
-    detail: str | None
-    """Why the view was skipped, or the error that failed it. A failed view keeps its rows."""
-    seconds: float
-    """How long the check and the refresh took."""
 
 
 @dataclass(frozen=True)
@@ -650,37 +636,6 @@ class Session:
         """
         clause = "IF EXISTS " if if_exists else ""
         self.sql(f"DROP MATERIALIZED VIEW {clause}{name}")
-
-    def refresh_materialized_views(self, *, due_only: bool = True) -> list[MaterializedViewRefresh]:
-        """Refreshes the materialized views in the current catalog, a view after the views it reads.
-
-        Daft runs no scheduler. Call this from one you already have, such as
-        cron or an orchestrator's schedule, in a session that has the catalog
-        and the views' functions attached.
-
-        With `due_only`, a view is refreshed only when all of these hold:
-        auto refresh is enabled for it, its interval has passed since its last
-        refresh, and a source has changed version since then. A source that
-        has no versions, such as a memory table, always counts as changed. A
-        view that is skipped is not written to.
-
-        If a refresh fails, its dependents are skipped and independent views
-        continue. Check the status and detail on each result.
-
-        Args:
-            due_only (bool): refresh only the views that are due. False refreshes every view.
-
-        Returns:
-            list[MaterializedViewRefresh]: one result per view, in the order they were handled
-
-        Examples:
-            >>> for result in sess.refresh_materialized_views():
-            ...     print(result.name, result.status, result.detail)
-        """
-        return [
-            MaterializedViewRefresh(name, status, detail, seconds)  # type: ignore[arg-type]
-            for name, status, detail, seconds in sql_refresh_materialized_views(self._session, due_only)
-        ]
 
     ###
     # session state
