@@ -172,10 +172,19 @@ def test_view_over_a_join_calls_its_function_for_new_keys_only(session):
     assert sorted(CALLS) == [1, 2, 3, 3]
 
 
-def test_view_keeps_what_it_computed_when_its_source_is_rebuilt(session):
+def test_view_keeps_what_it_computed_when_its_source_is_rebuilt(session, monkeypatch):
     s = session
     keyed(s)
     CALLS.clear()
+    # Lance is asked for the rows added to the source only while appends are all that happened to it.
+    added = []
+    read_lance_changes = daft_lance.read_lance_changes
+
+    def counted(**options):
+        added.append((options["begin_version"], options["end_version"]))
+        return read_lance_changes(**options)
+
+    monkeypatch.setattr(daft_lance, "read_lance_changes", counted)
     s.drop_table("src")
     s.sql("CREATE TABLE src AS SELECT 2 AS id UNION ALL SELECT 3 AS id")
     s.sql("REFRESH MATERIALIZED VIEW a")
@@ -186,9 +195,10 @@ def test_view_keeps_what_it_computed_when_its_source_is_rebuilt(session):
     s.sql("INSERT INTO src SELECT 4 AS id; REFRESH MATERIALIZED VIEW a")
     assert CALLS == [3, 4]
     assert view_ids(s) == [1, 2, 3, 4]
-    # Appends alone are read as the rows added again.
+    assert added == []
     s.sql("INSERT INTO src SELECT 5 AS id; REFRESH MATERIALIZED VIEW a")
     assert CALLS == [3, 4, 5]
+    assert added == [(3, 4)]
     s.sql("REFRESH MATERIALIZED VIEW a FULL")
     assert view_ids(s) == [3, 4, 5]
 
