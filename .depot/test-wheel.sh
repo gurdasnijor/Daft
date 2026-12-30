@@ -12,7 +12,7 @@ cp tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
     python -I -m pytest -q -rs -o markers=integration test_checkpoint_lance.py \
         tests/sql/test_sql_scripts.py tests/sql/test_sql_materialized_views.py \
         tests/sql/test_sql_incremental_views.py tests/sql/test_sql_materialized_view_refresh.py \
-        tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/udf/test_udf_column_names.py \
+        tests/sql/test_set_ops_order_by.py tests/sql/test_sql_show_tables.py tests/sql/test_sql_lance_reads.py tests/udf/test_udf_column_names.py \
         tests/checkpoint/test_checkpoint_config.py tests/checkpoint/test_checkpoint_readers.py
 )
 cd dist
