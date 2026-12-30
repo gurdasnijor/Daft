@@ -1,0 +1,14 @@
+daft 0.7.26+sql.1798587811.gb6c62c75b3 (/workspace/worktrees/2g2kki3l/lance-catalog-peer/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+each step is killed after 600 s
+
+refused    lance  failed after    5.0 s   ValueError: Failed to construct namespace impl lance.namespace.DirectoryNamespace: LanceError(IO): Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:50937/dead?list-type=2&prefix=root%2F__manifest%2F_versions%2F in 419.752459ms, after
+refused    daft   failed after  198.0 s   RuntimeError: DaftError::External glob s3://dead/ckpt/*/manifest.json entry failed: Socket error occurred when trying to read path `s3://dead/ckpt/`
+refused    pass   failed after    6.1 s   ValueError: Failed to construct namespace impl lance.namespace.DirectoryNamespace: LanceError(IO): Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:50937/dead?list-type=2&prefix=root%2F__manifest%2F_versions%2F in 419.095769ms, after
+stalled    lance  HUNG: no result after 600 s, killed
+stalled    daft   HUNG: no result after 600 s, killed
+stalled    pass   HUNG: no result after 600 s, killed
+blackhole  lance  HUNG: no result after 600 s, killed
+blackhole  daft   HUNG: no result after 600 s, killed
+blackhole  pass   HUNG: no result after 600 s, killed
+
+connections the stalled listener is still holding: 56
