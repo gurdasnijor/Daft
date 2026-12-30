@@ -299,9 +299,13 @@ struct Request {
 /// resolved before any refresh starts, and every refresh has finished before
 /// the first failure is returned.
 pub(crate) fn refresh(sess: &Session, statements: Vec<(Identifier, bool)>) -> SQLPlannerResult<()> {
+    // Finding a view and reading its definition are round trips to its catalog's store.
+    let found = at_once(statements, |(name, full)| {
+        find(sess, &name).map(|found| (name, full, found))
+    });
     let mut views = IndexMap::new();
-    for (name, full) in statements {
-        let found = find(sess, &name)?;
+    for found in found {
+        let (name, full, found) = found?;
         views
             .entry(found.location.qualified_name())
             .and_modify(|request: &mut Request| request.full |= full)
@@ -807,29 +811,37 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
     let mut pending = IndexMap::new();
     let mut unavailable = BTreeSet::new();
     let mut loaded = Loaded::new();
-    for ident in catalog.list_tables(None)? {
+    // Getting a table and reading its definition are round trips to the
+    // catalog's store, and the pass makes them for every table of the catalog.
+    let tables = at_once(catalog.list_tables(None)?, |ident| {
         let name = ident.qualify([alias.clone()]);
-        let definition = catalog
-            .get_table(&ident)
-            .map_err(PlannerError::from)
-            .and_then(|table| {
+        let table = catalog.get_table(&ident).map_err(PlannerError::from);
+        let found = table.and_then(|table| {
+            let definition = Definition::load(&name, &table)?;
+            Ok((table, definition))
+        });
+        (ident, name, found)
+    });
+    for (ident, name, found) in tables {
+        match found {
+            Ok((table, definition)) => {
+                // The table stays loaded for the views that read it.
                 loaded.insert(name.to_string(), table.clone());
-                Ok(Definition::load(&name, &table)?.map(|definition| Found {
-                    table,
-                    definition,
-                    location: TableLocation {
+                if let Some(definition) = definition {
+                    let location = TableLocation {
                         alias: alias.clone(),
                         catalog: catalog.clone(),
                         ident,
-                    },
-                }))
-            });
-        match definition {
-            Ok(Some(found)) => {
-                let full = false;
-                pending.insert(name.to_string(), Request { name, found, full });
+                    };
+                    let found = Found {
+                        table,
+                        location,
+                        definition,
+                    };
+                    let full = false;
+                    pending.insert(name.to_string(), Request { name, found, full });
+                }
             }
-            Ok(None) => {}
             Err(e) => {
                 unavailable.insert(name.to_string());
                 results.push(RefreshResult {
