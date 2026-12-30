@@ -303,7 +303,8 @@ fn refresh_one(
             "no source has changed since the last refresh".into(),
         ));
     }
-    let mut query = plan_query(sess, name, &definition)?;
+    // The query reads the sources this refresh already holds.
+    let mut query = plan_query(sess, name, &definition, &held)?;
     let unchanged =
         query.sources == definition.sources && query.sources.values().all(Option::is_some);
     if due_only && unchanged && definition.incremental_key.is_none() {
@@ -354,6 +355,7 @@ fn plan_query(
     sess: &Session,
     name: &Identifier,
     definition: &Definition,
+    held: &Loaded,
 ) -> SQLPlannerResult<MaterializedViewQuery> {
     // Plan under the catalog and namespace that were current at creation, so
     // unqualified names keep their meaning whatever USE is in effect now.
@@ -370,7 +372,7 @@ fn plan_query(
         Some(Identifier::try_new(definition.namespace.iter())?)
     };
     scope.set_namespace(namespace.as_ref())?;
-    SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query)
+    SQLPlanner::new(&scope).plan_materialized_view_query(&definition.query, held.clone())
 }
 
 /// ALTER MATERIALIZED VIEW <name> SET <option> = <value>, ...

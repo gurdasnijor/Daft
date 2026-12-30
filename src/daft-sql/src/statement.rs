@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use daft_catalog::{Identifier, TableSource};
 use daft_core::prelude::Schema;
@@ -531,7 +531,7 @@ impl SQLPlanner<'_> {
         Ok(Statement::CreateMaterializedView(CreateMaterializedView {
             name: self.normalize(name)?,
             if_not_exists: *if_not_exists,
-            query: self.plan_materialized_view_query(&query.to_string())?,
+            query: self.plan_materialized_view_query(&query.to_string(), HashMap::new())?,
             settings,
         }))
     }
@@ -539,9 +539,12 @@ impl SQLPlanner<'_> {
     /// Plans a materialized view's query from its stored text, recording what it reads.
     ///
     /// CREATE plans the text it is about to store, so a refresh plans the same thing.
+    /// `held` is the catalog tables the caller already loaded, by alias-qualified name:
+    /// the query reads those instead of loading them again.
     pub(crate) fn plan_materialized_view_query(
         &mut self,
         text: &str,
+        held: HashMap<String, daft_catalog::TableRef>,
     ) -> SQLPlannerResult<MaterializedViewQuery> {
         let mut statements = Self::parse_statements(text)?;
         let query = match (statements.pop(), statements.is_empty()) {
@@ -551,7 +554,7 @@ impl SQLPlanner<'_> {
             },
             _ => invalid_operation_err!("A materialized view's definition must be one query"),
         };
-        self.record_sources();
+        self.record_sources(held);
         let plan = self.plan_select(&query);
         let ResolvedSources {
             tables,

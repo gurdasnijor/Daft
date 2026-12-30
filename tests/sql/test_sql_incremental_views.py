@@ -423,6 +423,27 @@ def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
 
 
+def test_refresh_with_a_new_row_loads_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    CALLS.clear()
+    catalog = type(s.get_catalog("home"))
+    loaded = []
+    get_table = catalog._get_table
+
+    def counted(self, ident):
+        loaded.append(str(ident))
+        return get_table(self, ident)
+
+    monkeypatch.setattr(catalog, "_get_table", counted)
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    # The query is planned over the source the version check already loaded.
+    assert sorted(loaded) == ["a", "src"]
+    assert CALLS == [3]
+    assert definition(s)["sources"] == {"home.src": "2"}
+
+
 def test_held_table_reads_the_version_it_reports(session):
     s = session
     held = s.get_table("src")
