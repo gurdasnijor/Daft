@@ -213,6 +213,79 @@ def test_view_over_a_rebuilt_view_calls_its_function_for_new_keys_only(session):
     assert view_ids(s) == [1, 2, 3]
 
 
+def test_key_computed_in_a_regular_view_below(session):
+    s = session
+    s.sql(
+        "CREATE MATERIALIZED VIEW parts AS SELECT id * 10 + row_number() OVER (PARTITION BY id ORDER BY id) AS id FROM src"
+    )
+    keyed(s, src="parts")
+    assert sorted(CALLS) == [11, 21]
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW parts; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [31]
+    assert view_ids(s) == [11, 21, 31]
+
+
+@daft.func
+def pair(i: int) -> list[int]:
+    CALLS.append(i)
+    return [i, -i]
+
+
+def test_rows_of_one_key_are_added_together_and_once(session):
+    s = session
+    s.attach_function(pair)
+    s.sql("""
+        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+        WITH paired AS (SELECT id, pair(id) AS items FROM src)
+        SELECT id, unnest(items) AS item FROM paired
+    """)
+    CALLS.clear()
+    s.get_table("src")._dataset().delete("id = 1")
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert s.sql("SELECT id, item FROM a ORDER BY id, item").to_pydict() == {
+        "id": [1, 1, 2, 2, 3, 3],
+        "item": [-1, 1, -2, 2, -3, 3],
+    }
+
+
+DOWN: set[int] = set()
+
+
+@daft.func(on_error="ignore")
+def flaky(i: int) -> int:
+    CALLS.append(i)
+    if i in DOWN:
+        raise RuntimeError("model down")
+    return i
+
+
+def test_key_whose_row_the_query_left_out_is_computed_again_when_keys_are_compared(session):
+    s = session
+    s.attach_function(flaky)
+    DOWN.update({2, 3})
+    try:
+        s.sql("""
+            CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+            SELECT id, seen FROM (SELECT id, flaky(id) AS seen FROM src) WHERE seen IS NOT NULL
+        """)
+        assert view_ids(s) == [1]
+        CALLS.clear()
+        # A row that was added before is not new, so the rows added to the source do not bring 2 back.
+        s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+        assert CALLS == [3]
+    finally:
+        DOWN.clear()
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    # Once the source is no longer append-only the refresh compares keys, and calls for the two it lacks.
+    s.get_table("src")._dataset().delete("id = 1")
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert sorted(CALLS) == [2, 3, 3]
+    assert view_ids(s) == [1, 2, 3]
+
+
 def test_view_over_a_table_without_stable_row_ids(session, tmp_path):
     import pyarrow as pa
 

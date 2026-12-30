@@ -79,7 +79,9 @@ REFRESH MATERIALIZED VIEW labelled;
 REFRESH MATERIALIZED VIEW labelled FULL;
 ```
 
-`incremental_key` names a column of the view. It is the view's primary key: Daft declares it as the view table's [Lance primary key](https://lance.org/format/table/#unenforced-primary-key), so it cannot be null. A refresh never adds a row whose key the view already holds. Nothing else enforces that the key is unique, in Lance or in Daft. Creating the view and `REFRESH ... FULL` store every row the query yields, and two rows with the same new key in one refresh are both added. Write the query so that it returns one row per key.
+`incremental_key` names a column of the view. It is the view's primary key: Daft declares it as the view table's [Lance primary key](https://lance.org/format/table/#unenforced-primary-key), so it cannot be null. A refresh never adds a row whose key the view already holds.
+
+The key names a unit of work, which can be more than one row. When the query returns several rows for a key, such as one for each item of a list a function returned, they are stored together when the key is new, and none is added for a key the view holds. Nothing enforces that the key is unique, in Lance or in Daft: a join that matches a key twice stores two rows for it. Creating the view and `REFRESH ... FULL` store every row the query yields.
 
 A refresh only adds rows. A row deleted from a source, or changed there under the same key, stays in the view as it was computed, and so does every row when a function or filter in the query changes. `REFRESH ... FULL` evaluates the whole query again and replaces the rows.
 
@@ -98,6 +100,8 @@ CREATE MATERIALIZED VIEW prompts WITH (incremental_key = 'scene') AS
 ```
 
 The second route needs the key to be a column of a table, selected unchanged: `s.scene`, or `s.scene AS id`. A view whose key is computed, such as `hash(path) AS id`, can only use the first route. Creating one over a join is refused, and when its source is no longer append-only its refresh fails and asks for `REFRESH ... FULL`. Through an outer join, the key must come from the side whose rows the join keeps.
+
+A key whose rows the query leaves out after calling a function has no row in the view. This happens with `WHERE result IS NOT NULL` over a function that returns null when it fails. The second route calls the function for that key again on its next refresh. The first route does not, because the source row is no longer new. On either route a refresh is skipped while no source has changed.
 
 Aggregation, ordering, limits, windows and subqueries in an incremental view are refused, because their values change as rows arrive. Put them in a regular view or table that the incremental view reads.
 
