@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -106,8 +106,8 @@ def _preserves_rows(ds: lance.LanceDataset, version: int, tx: lance.Transaction)
 
 
 def _view_data_transaction(ds: lance.LanceDataset) -> lance.Transaction:
-    # A metadata-only commit on an older view can follow the last data
-    # transaction. That transaction still owns the refresh progress.
+    # ALTER stores settings in the schema. The preceding data transaction
+    # still owns the refresh progress and the checkpoint IDs to reconcile.
     for version in range(ds.version, 0, -1):
         tx = _transaction_at(ds, version)
         if not _preserves_rows(ds, version, tx):
@@ -383,12 +383,14 @@ class LanceTable(Table):
 
     @contextmanager
     def _view_lock(self) -> Iterator[None]:
-        """Serializes incremental refreshes of a local view. Object stores have no such lock."""
+        """Keeps a refresh and a settings change of a local view apart. Object stores have no such lock."""
         if self.catalog._s3_root:
             yield
             return
         import fcntl
 
+        # Lance keeps two refreshes apart by the view's primary key. A settings
+        # change is a metadata commit, which Lance rebases over a refresh.
         directory = os.open(_local_path(self._dataset().uri), os.O_RDONLY | os.O_DIRECTORY)
         try:
             try:
@@ -485,6 +487,21 @@ class LanceTable(Table):
         except CommitConflictError as exc:
             # Lance refuses an overwrite when another has replaced the table since this one read it.
             raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
+
+    def _set_properties(self, properties: dict[str, str], expected_version: str | None) -> None:
+        definition = json.loads(properties.get(MATERIALIZED_VIEW_DEFINITION, "{}"))
+        # A Lance metadata write can rebase over an append. Hold the same lock
+        # as refresh from the version check through the settings commit.
+        lock = self._view_lock() if definition.get("incremental_key") else nullcontext()
+        with lock:
+            dataset = self._latest()
+            if expected_version is not None and str(dataset.version) != expected_version:
+                raise ValueError(
+                    f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
+                    "while its properties were being updated. No settings were written."
+                )
+            dataset.update_schema_metadata(dict(properties), replace=True)
+            self._handle = dataset
 
     def read(self, **options: Any) -> DataFrame:
         if self._handle is not None:

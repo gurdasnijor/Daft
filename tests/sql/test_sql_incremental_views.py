@@ -48,12 +48,6 @@ def create(s, name="a", src="src"):
     )
 
 
-def refresh_unchanged(s, name):
-    version = s.get_table(name).version()
-    s.sql(f"REFRESH MATERIALIZED VIEW {name}")
-    assert s.get_table(name).version() == version
-
-
 def count_lookups(s, monkeypatch):
     """Records each dataset the catalog opens and each namespace lookup it makes, by table name."""
     opened, lookups = [], []
@@ -99,14 +93,6 @@ def test_stacked_views(session):
     s.sql("INSERT INTO src SELECT 4 AS id; REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
     assert CALLS == [3, 3, 4, 4]
     assert s.sql("SELECT id FROM b ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
-
-
-def test_duplicate_refresh_requests_rebuild_once_if_either_is_full(session):
-    create(session)
-    CALLS.clear()
-    session.sql("REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW home.a FULL")
-    assert sorted(CALLS) == [1, 2]
-    assert session.get_table("a").version() == "2"
 
 
 def test_rebuild_starts_fresh_generation(session):
@@ -336,18 +322,18 @@ def test_view_over_a_table_without_stable_row_ids(session, tmp_path):
     assert view_ids(session) == [1, 2, 3]
 
 
-def test_refresh_adds_new_keys_of_a_join(session):
+def test_scheduled_pass_adds_new_keys_of_a_join(session):
     s = session
     s.sql("CREATE TABLE labels AS SELECT 1 AS id, 'a' AS label UNION ALL SELECT 2 AS id, 'b' AS label")
     s.sql("""
-        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id', auto_refresh_enabled = true) AS
         SELECT s.id, track_id(s.id) AS seen, l.label FROM src s JOIN labels l ON s.id = l.id
     """)
     CALLS.clear()
-    refresh_unchanged(s, "a")
+    assert [(r.name, r.status) for r in s.refresh_materialized_views()] == [("home.a", "skipped")]
     s.sql("INSERT INTO src SELECT 3 AS id; INSERT INTO labels SELECT 3 AS id, 'c' AS label")
-    s.sql("REFRESH MATERIALIZED VIEW a")
-    refresh_unchanged(s, "a")
+    assert [(r.name, r.status, r.detail) for r in s.refresh_materialized_views()] == [("home.a", "refreshed", None)]
+    assert [(r.name, r.status) for r in s.refresh_materialized_views()] == [("home.a", "skipped")]
     assert CALLS == [3]
     assert view_ids(s) == [1, 2, 3]
 
@@ -578,55 +564,110 @@ def test_failed_full_refresh_keeps_previous_generation(session):
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2]
 
 
-def test_refresh_legacy_definition(session):
+def test_scheduled_refresh_across_settings_changes(session):
+    s = session
+    first = s.create_materialized_view(
+        "a",
+        "SELECT track_id(id) AS id FROM src",
+        incremental_key="id",
+        auto_refresh_enabled=True,
+        auto_refresh_interval_seconds=0,
+    )
+    s.sql("""
+        CREATE MATERIALIZED VIEW b
+        WITH (auto_refresh_enabled = true, incremental_key = 'id')
+        AS SELECT track_id(id) AS id FROM a
+    """)
+    CALLS.clear()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    result = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in result] == [("home.a", "refreshed"), ("home.b", "refreshed")]
+    assert CALLS == [3, 3]
+    initial = first.definition
+    first.alter(auto_refresh_enabled=False)
+    assert first.definition == {**initial, "auto_refresh_enabled": False}
+    first.alter(auto_refresh_enabled=True)
+    assert first.definition == initial
+    results = s.refresh_materialized_views()
+    assert not any(r.status == "failed" for r in results)
+    assert CALLS == [3, 3]
+    s.sql("INSERT INTO src SELECT 4 AS id")
+    assert [r.status for r in s.refresh_materialized_views()] == ["refreshed", "refreshed"]
+    assert [r.status for r in s.refresh_materialized_views()] == ["skipped", "skipped"]
+    assert CALLS == [3, 3, 4, 4]
+    assert first.definition["generation"] == initial["generation"]
+    assert first.definition["sources"] == {"home.src": "3"}
+    assert s.sql("SELECT id FROM b ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
+    first.refresh(full=True)
+    assert first.definition["generation"] != initial["generation"]
+    assert first.definition["auto_refresh_enabled"] is True
+
+
+def test_alter_excludes_another_incremental_writer(session):
     s = session
     create(s)
-    original = definition(s)
-    settings = {"auto_refresh_enabled": True, "auto_refresh_interval_seconds": 3600}
-    assert settings.keys().isdisjoint(original)
-    # Older releases stored settings in the schema, including on keyed views.
-    ds = s.get_table("a")._dataset()
-    ds.update_schema_metadata({"daft.mv.definition": json.dumps({**original, **settings})})
-    CALLS.clear()
+    table = s.get_table("a")
+    before = table.version()
+    props = table.properties()
+    with table._view_lock(), pytest.raises(Exception, match="Concurrent refresh"):
+        s.sql("ALTER MATERIALIZED VIEW a SET auto_refresh_enabled = true")
+    assert table.version() == before
     s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
-    assert CALLS == [3]
-    assert definition(s)["generation"] == original["generation"]
-    assert view_ids(s) == [1, 2, 3]
-    refresh_unchanged(s, "a")
-    s.sql("REFRESH MATERIALIZED VIEW a FULL")
-    assert settings.keys().isdisjoint(definition(s))
+    with pytest.raises(ValueError, match="changed from version"):
+        table._set_properties(props, before)
+    assert definition(s)["sources"] == {"home.src": "2"}
 
 
-def test_refresh_views_of_one_source_together(session):
+def test_scheduler_detects_recreated_source_at_same_version(session):
+    s = session
+    create(s)
+    create(s, "b", "a")
+    s.sql("ALTER MATERIALIZED VIEW b SET auto_refresh_enabled = true; DROP MATERIALIZED VIEW a")
+    create(s)
+    CALLS.clear()
+    results = {r.name: r for r in s.refresh_materialized_views()}
+    assert results["home.b"].status == "failed"
+    assert "FULL" in results["home.b"].detail
+    assert CALLS == []
+
+
+def test_scheduled_pass_refreshes_views_of_one_source_together(session):
+    # The pass holds one table object for `src`, and the two refreshes read it at the same time.
     s = session
     for name in ("a", "b"):
         create(s, name)
-    refresh = "REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b"
+        s.sql(f"ALTER MATERIALIZED VIEW {name} SET auto_refresh_enabled = true")
     for i in range(3, 11):
         s.sql(f"INSERT INTO src SELECT {i} AS id")
-        s.sql(refresh)
-        versions = [s.get_table(name).version() for name in ("a", "b")]
-        s.sql(refresh)
-        assert [s.get_table(name).version() for name in ("a", "b")] == versions
+        results = sorted((r.name, r.status, r.detail) for r in s.refresh_materialized_views())
+        assert results == [("home.a", "refreshed", None), ("home.b", "refreshed", None)]
+        assert sorted((r.name, r.status) for r in s.refresh_materialized_views()) == [
+            ("home.a", "skipped"),
+            ("home.b", "skipped"),
+        ]
     for name in ("a", "b"):
         assert s.sql(f"SELECT id FROM {name} ORDER BY id").to_pydict()["id"] == list(range(1, 11))
     assert sorted(CALLS) == sorted([*range(1, 11)] * 2)
 
 
-def test_group_rebuilds_regular_view_when_keyed_source_skips(session):
+def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     s = session
     create(s)
-    s.sql("CREATE MATERIALIZED VIEW total AS SELECT count(*) AS n FROM a")
-    before = definition(s, "total")
+    s.sql("""
+        ALTER MATERIALIZED VIEW a SET auto_refresh_enabled = true;
+        CREATE MATERIALIZED VIEW total WITH (auto_refresh_enabled = true) AS SELECT count(*) AS n FROM a
+    """)
     CALLS.clear()
-    refresh = "REFRESH MATERIALIZED VIEW total; REFRESH MATERIALIZED VIEW a"
-    s.sql(refresh)
+    opened, _ = count_lookups(s, monkeypatch)
+    results = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in results] == [("home.a", "skipped"), ("home.total", "skipped")]
     assert CALLS == []
-    assert s.get_table("a").version() == "1"
-    assert definition(s, "total")["generation"] != before["generation"]
+    assert sorted(opened) == ["a", "src", "total"]
 
+    monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id")
-    s.sql(refresh)
+    results = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in results] == [("home.a", "refreshed"), ("home.total", "refreshed")]
     assert CALLS == [3]
     assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
 
@@ -702,8 +743,19 @@ def test_held_table_reads_the_version_it_reports(session):
     assert sorted(held.read().to_pydict()["id"]) == [1, 2, 3, 4]
 
 
+def test_oversized_interval_never_panics(session):
+    session.sql("""
+        CREATE MATERIALIZED VIEW a WITH (
+            auto_refresh_enabled = true, auto_refresh_interval_seconds = 18446744073709551615
+        ) AS SELECT id FROM src
+    """)
+    (result,) = session.refresh_materialized_views()
+    assert result.status == "failed"
+    assert "supported date range" in result.detail
+
+
 @pytest.mark.parametrize("as_uri", [False, True])
-def test_refresh_in_child_namespace(tmp_path, as_uri):
+def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
     import lance_namespace as ln
 
     root = tmp_path / "data % # ü"
@@ -717,15 +769,18 @@ def test_refresh_in_child_namespace(tmp_path, as_uri):
         s.use("store")
         s.sql("""
             CREATE TABLE src AS SELECT 1 AS id;
-            CREATE MATERIALIZED VIEW v WITH (incremental_key='id')
+            CREATE MATERIALIZED VIEW v WITH (incremental_key='id', auto_refresh_enabled=true)
             AS SELECT id FROM store.src WHERE id > 0;
             INSERT INTO store.src SELECT 2 AS id
         """)
-        s.sql("REFRESH MATERIALIZED VIEW v")
-        generation = definition(s, "v")["generation"]
+        (result,) = s.refresh_materialized_views()
+        assert result.status == "refreshed", result.detail
+        view = s.open_materialized_view("v")
+        generation = view.definition["generation"]
+        view.alter(auto_refresh_interval_seconds=0)
         s.sql("INSERT INTO store.src SELECT -1 AS id; REFRESH MATERIALIZED VIEW v")
-        assert definition(s, "v")["generation"] == generation
-        assert definition(s, "v")["sources"] == {"store.src": "3"}
+        assert view.definition["generation"] == generation
+        assert view.definition["sources"] == {"store.src": "3"}
         assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
         assert list(tmp_path.rglob(".daft-checkpoints")) == []
 
@@ -773,7 +828,7 @@ def test_maintenance_between_refreshes_preserves_progress(session, source_is_vie
         s.sql("CREATE MATERIALIZED VIEW events WITH (incremental_key='id') AS SELECT id FROM src")
     source = "events" if source_is_view else "src"
     s.sql(f"""
-        CREATE MATERIALIZED VIEW a WITH (incremental_key='id')
+        CREATE MATERIALIZED VIEW a WITH (incremental_key='id', auto_refresh_enabled=true)
         AS SELECT track_id(id) AS id FROM {source}
     """)
     generation = definition(s)["generation"]
@@ -787,11 +842,12 @@ def test_maintenance_between_refreshes_preserves_progress(session, source_is_vie
         dataset.optimize.compact_files()
     else:
         dataset.create_scalar_index("id", "BTREE")
-    s.sql("REFRESH MATERIALIZED VIEW a")
+    result = {r.name: r for r in s.refresh_materialized_views()}["home.a"]
+    assert result.status == "refreshed", result.detail
     assert CALLS == [3]
     assert definition(s)["generation"] == generation
     assert definition(s)["sources"] == {f"home.{source}": str(dataset.version)}
-    refresh_unchanged(s, "a")
+    assert all(r.status == "skipped" for r in s.refresh_materialized_views())
     s.sql("INSERT INTO src SELECT 4 AS id")
     if source_is_view:
         s.sql("REFRESH MATERIALIZED VIEW events")
