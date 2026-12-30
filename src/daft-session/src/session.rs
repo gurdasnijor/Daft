@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::{CStr, c_int, c_void},
     path::Path,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -428,12 +429,28 @@ impl Session {
         &self,
         name: &Identifier,
     ) -> CatalogResult<(TableRef, Option<TableLocation>)> {
+        self.locate_table_among(name, &HashMap::new())
+    }
+
+    /// As [`Self::locate_table`], for a caller that already holds catalog tables.
+    ///
+    /// `held` is keyed by alias-qualified name. A name that resolves to one of
+    /// them returns it, without asking its catalog whether it exists or
+    /// loading it again.
+    pub fn locate_table_among(
+        &self,
+        name: &Identifier,
+        held: &HashMap<String, TableRef>,
+    ) -> CatalogResult<(TableRef, Option<TableLocation>)> {
         if !name.has_qualifier()
             && let Some(view) = self.state().get_attached_table(name.name())?
         {
             return Ok((view, None));
         }
         for location in self.table_candidates(name)? {
+            if let Some(table) = held.get(&location.qualified_name()) {
+                return Ok((table.clone(), Some(location)));
+            }
             if location.catalog.has_table(&location.ident)? {
                 let table = location.catalog.get_table(&location.ident)?;
                 return Ok((table, Some(location)));

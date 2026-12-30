@@ -375,6 +375,98 @@ def test_scheduler_detects_recreated_source_at_same_version(session):
     assert CALLS == []
 
 
+def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    s.sql("""
+        ALTER MATERIALIZED VIEW a SET auto_refresh_enabled = true;
+        CREATE MATERIALIZED VIEW total WITH (auto_refresh_enabled = true) AS SELECT count(*) AS n FROM a
+    """)
+    CALLS.clear()
+    opened = []
+    dataset = lance.dataset
+
+    def counted(*args, **kwargs):
+        opened.append(kwargs["table_id"][-1])
+        return dataset(*args, **kwargs)
+
+    monkeypatch.setattr(lance, "dataset", counted)
+    results = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in results] == [("home.a", "skipped"), ("home.total", "skipped")]
+    assert CALLS == []
+    assert sorted(opened) == ["a", "src", "total"]
+
+    monkeypatch.undo()
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    results = s.refresh_materialized_views()
+    assert [(r.name, r.status) for r in results] == [("home.a", "refreshed"), ("home.total", "refreshed")]
+    assert CALLS == [3]
+    assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
+
+
+def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    CALLS.clear()
+    opened = []
+    dataset = lance.dataset
+
+    def counted(*args, **kwargs):
+        opened.append(kwargs["table_id"][-1])
+        return dataset(*args, **kwargs)
+
+    monkeypatch.setattr(lance, "dataset", counted)
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+    assert sorted(opened) == ["a", "src"]
+    assert s.get_table("a").version() == "1"
+
+    monkeypatch.undo()
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
+
+
+def test_refresh_with_a_new_row_loads_each_table_once(session, monkeypatch):
+    s = session
+    create(s)
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    CALLS.clear()
+    catalog = type(s.get_catalog("home"))
+    loaded = []
+    get_table = catalog._get_table
+
+    def counted(self, ident):
+        loaded.append(str(ident))
+        return get_table(self, ident)
+
+    monkeypatch.setattr(catalog, "_get_table", counted)
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    # The query is planned over the source the version check already loaded.
+    assert sorted(loaded) == ["a", "src"]
+    assert CALLS == [3]
+    assert definition(s)["sources"] == {"home.src": "2"}
+
+
+def test_held_table_reads_the_version_it_reports(session):
+    s = session
+    held = s.get_table("src")
+    assert held.version() == "1"
+    other = s.get_table("src")._dataset()
+    other.insert(daft.from_pydict({"id": [3]}).to_arrow().cast(other.schema))
+    other.add_columns({"extra": "id + 1"})
+
+    assert held.version() == "1"
+    assert held.schema().column_names() == ["id"]
+    assert held.read().to_pydict() == {"id": [1, 2]}
+    # A statement looks the table up again.
+    assert s.sql("SELECT * FROM src ORDER BY id").to_pydict() == {"id": [1, 2, 3], "extra": [2, 3, 4]}
+    # The object's own write moves it forward.
+    held.append(daft.from_pydict({"id": [4], "extra": [5]}))
+    assert held.version() == "4"
+    assert sorted(held.read().to_pydict()["id"]) == [1, 2, 3, 4]
+
+
 def test_oversized_interval_never_panics(session):
     session.sql("""
         CREATE MATERIALIZED VIEW a WITH (
@@ -415,6 +507,41 @@ def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
         assert view.definition["sources"] == {"store.src": "3"}
         assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
         assert list(tmp_path.rglob(".daft-checkpoints")) == []
+
+
+@pytest.mark.parametrize("compacted", ["view", "source"])
+def test_table_read_between_the_two_commits_of_a_compaction(session, monkeypatch, compacted):
+    """A compaction reserves fragment IDs in one commit and rewrites in the next. A reader can arrive between them."""
+    s = session
+    s.sql("CREATE MATERIALIZED VIEW events WITH (incremental_key='id') AS SELECT id FROM src")
+    create(s, "a", "events")
+    s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW events")
+    if compacted == "view":
+        s.sql("REFRESH MATERIALIZED VIEW a; INSERT INTO src SELECT 4 AS id; REFRESH MATERIALIZED VIEW events")
+    name = "a" if compacted == "view" else "events"
+    table = type(s.get_table(name))
+    dataset = s.get_table(name)._dataset()
+    dataset.optimize.compact_files()
+    rewrite = dataset.latest_version
+    assert isinstance(dataset.read_transaction(rewrite).operation, lance.LanceOperation.Rewrite)
+    assert type(dataset.read_transaction(rewrite - 1).operation) is lance.LanceOperation.BaseOperation
+    opened = table._dataset
+
+    def between_the_commits(self, version=None):
+        asked = rewrite - 1 if self.name == name and version is None else version
+        return opened(self, asked)
+
+    CALLS.clear()
+    with monkeypatch.context() as m:
+        m.setattr(table, "_dataset", between_the_commits)
+        assert s.get_table(name).version() == str(rewrite - 1)
+        definition(s, name)
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == ([4] if compacted == "view" else [3])
+    rows = [1, 2, 3, 4] if compacted == "view" else [1, 2, 3]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == rows
+    s.sql("INSERT INTO src SELECT 5 AS id; REFRESH MATERIALIZED VIEW events; REFRESH MATERIALIZED VIEW a")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [*rows, 5]
 
 
 @pytest.mark.parametrize("source_is_view", [False, True])
