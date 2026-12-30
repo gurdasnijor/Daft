@@ -181,6 +181,19 @@ def test_frames_standalone(sample_video_path):
     assert first["data"].size == (192, 144)
 
 
+def test_frames_come_in_order_and_match_a_plain_decode(sample_video_path):
+    """Decoding on several threads changes neither the order of the frames nor their pixels."""
+    import av
+
+    with av.open(sample_video_path) as container:
+        expected = [frame.to_image().tobytes() for frame in container.decode(container.streams.video[0])]
+
+    frames = list(daft.VideoFile(sample_video_path).frames())
+
+    assert [frame["frame_index"] for frame in frames] == list(range(len(expected)))
+    assert [frame["data"].tobytes() for frame in frames] == expected
+
+
 def test_frames_exits_tracing_span_before_yield(sample_video_path, monkeypatch):
     """Caller work between frames must not inherit the VideoFile::frames span."""
     import daft.file.video as video_module

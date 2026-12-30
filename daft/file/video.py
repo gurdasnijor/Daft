@@ -201,6 +201,11 @@ class VideoFile(File):
 
             if is_key_frame:
                 video.codec_context.skip_frame = "NONKEY"
+            else:
+                # PyAV decodes one frame at a time unless told otherwise. Frames come out
+                # later with frame threading, which costs nothing when reading a file.
+                # Keyframes alone decode no faster with it.
+                video.codec_context.thread_type = "AUTO"
 
             # Seek to start time
             if start_time > 0 and video.time_base:
