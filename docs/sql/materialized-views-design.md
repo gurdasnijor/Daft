@@ -328,16 +328,19 @@ The request count of a refresh still rises by about one per refresh, because
 `merge_insert` reads the key column of one more fragment; compaction bounds
 it.
 
-One run on Cloudflare R2, from one machine, one process at a time, with 1 MB
-blobs and tables of at most eight rows, gave the right rows at every step:
+One run on Cloudflare R2 on build `8dd684b2b`, from one machine, one process
+at a time, with 1 MB blobs and tables of at most eight rows, gave the right
+rows at every step:
 a source LanceDB created, a view with a blob column, a view stacked on it, a
 failing call, the retry, a second process, `ALTER`, the scheduled pass and
 compaction. It was slow. A request took 80 to 100 ms there, and a refresh
-makes its requests one after another. A refresh of one view with nothing new
-makes 53 of them, and two thirds are namespace lookups rather than reads of
-table data:
+makes its requests one after another. On that build a refresh of one view
+with nothing new made 53 of them, and two thirds were namespace lookups
+rather than reads of table data. Later builds open each table once and
+compare versions before planning; their times are under
+[Scheduled refresh as built](#scheduled-refresh-as-built).
 
-| Statement on R2 | Wall time |
+| Statement on R2, build `8dd684b2b` | Wall time |
 | --- | ---: |
 | `CREATE MATERIALIZED VIEW` over an empty source | 7 s |
 | `REFRESH` of one view with nothing new | 5 s, and 10 s right after compaction |
