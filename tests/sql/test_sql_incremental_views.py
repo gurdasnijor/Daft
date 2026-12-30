@@ -7,14 +7,13 @@ import pytest
 import daft
 
 lance = pytest.importorskip("lance")
-pytest.importorskip("daft_lance")
-from daft_lance import lance_data_sink
+daft_lance = pytest.importorskip("daft_lance")
 
 from tests.conftest import get_tests_daft_runner_name
 
 pytestmark = [
     pytest.mark.skipif(get_tests_daft_runner_name() != "native", reason="Native runner only"),
-    pytest.mark.skipif(not hasattr(lance_data_sink, "DAFT_CHECKPOINT_IDS"), reason="Requires transaction progress"),
+    pytest.mark.skipif(not hasattr(daft_lance, "read_lance_changes"), reason="Requires reads of the rows added"),
 ]
 
 CALLS: list[int] = []
@@ -129,19 +128,117 @@ def test_unsafe_queries_do_not_create_view(session, query):
     assert not session.has_table("a")
 
 
-def test_empty_baseline_and_missing_checkpoints(session, tmp_path):
+def test_empty_baseline_keeps_progress_in_the_view(session, tmp_path):
     s = session
     s.sql("CREATE TABLE blank (id BIGINT)")
     create(s, src="blank")
     s.sql("INSERT INTO blank SELECT 12 AS id; REFRESH MATERIALIZED VIEW a")
     assert CALLS == [12]
-    generation = definition(s)["generation"]
-    folder = tmp_path / ".daft-checkpoints" / generation
-    folder.rename(tmp_path / "moved")
-    s.sql("INSERT INTO blank SELECT 13 AS id")
-    with pytest.raises(Exception, match="FULL"):
+    s.sql("INSERT INTO blank SELECT 13 AS id; REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [12, 13]
+    assert definition(s)["sources"] == {"home.blank": "3"}
+    # Progress lives in the view's own Lance commits. Nothing is kept beside the tables.
+    assert not list(tmp_path.rglob(".daft-checkpoints"))
+
+
+def test_tables_are_created_with_stable_row_ids(session):
+    s = session
+    s.sql("CREATE TABLE declared (id BIGINT)")
+    create(s)
+    for name in ("src", "declared", "a"):
+        assert s.get_table(name)._dataset().has_stable_row_ids, name
+
+
+def test_source_without_stable_row_ids_is_refused(session, tmp_path):
+    import pyarrow as pa
+
+    lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path / "plain.lance")
+    with pytest.raises(Exception, match="stable row IDs, and 'plain' does not have them"):
+        create(session, src="plain")
+    assert CALLS == []
+    assert not session.has_table("a")
+
+
+def test_key_must_be_a_column_of_the_view(session):
+    with pytest.raises(Exception, match="incremental_key 'id' must be a column of the materialized view"):
+        session.sql("CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS SELECT id AS other FROM src")
+    assert not session.has_table("a")
+
+
+def test_refresh_does_not_add_a_key_the_view_holds(session):
+    s = session
+    create(s)
+    key = s.get_table("a")._dataset().schema.field("id")
+    assert not key.nullable and key.metadata[b"lance-schema:unenforced-primary-key"] == b"true"
+    s.sql("INSERT INTO src SELECT 2 AS id UNION ALL SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
+    # The key is not enforced: a rebuild stores every row the query yields.
+    s.sql("REFRESH MATERIALIZED VIEW a FULL")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 2, 3]}
+    s.sql("INSERT INTO src SELECT 2 AS id UNION ALL SELECT 4 AS id; REFRESH MATERIALIZED VIEW a")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 2, 3, 4]}
+
+
+def unlocked(monkeypatch, s):
+    """Refresh as on object storage, where no file lock keeps two writers apart."""
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(type(s.get_table("a")), "_view_lock", lambda self: nullcontext())
+
+
+def test_refresh_that_loses_the_commit_race_adds_nothing(session, tmp_path, monkeypatch):
+    s = session
+    create(s)
+    unlocked(monkeypatch, s)
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    commit = lance.LanceDataset.commit
+    raced = []
+
+    def another_refresh_commits_first(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            with daft.Session() as other:
+                other.attach_catalog(daft.Catalog.from_lance("dir", {"root": str(tmp_path)}), alias="home")
+                other.attach_function(track_id)
+                other.sql("REFRESH MATERIALIZED VIEW a")
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(another_refresh_commits_first))
+    CALLS.clear()
+    with pytest.raises(Exception, match="Concurrent refresh"):
         s.sql("REFRESH MATERIALIZED VIEW a")
-    assert CALLS == [12]
+    # Both refreshes evaluated the row. Lance accepted one commit.
+    assert CALLS == [3, 3]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
+    assert definition(s)["sources"] == {"home.src": "2"}
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
+
+
+def test_refresh_interrupted_before_its_commit_is_repeated(session, monkeypatch):
+    s = session
+    create(s)
+    before = definition(s)
+    s.sql("INSERT INTO src SELECT 3 AS id")
+    commit = lance.LanceDataset.commit
+    interrupted = []
+
+    def stop_once(*args, **kwargs):
+        if not interrupted:
+            interrupted.append(True)
+            raise RuntimeError("process stopped before the commit")
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(stop_once))
+    CALLS.clear()
+    with pytest.raises(Exception, match="process stopped before the commit"):
+        s.sql("REFRESH MATERIALIZED VIEW a")
+    # The rows were written but never committed: the view and its progress are unchanged.
+    assert definition(s) == before
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2]}
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3, 3]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 3]}
 
 
 def test_incremental_source_recreated_under_same_name(session):
@@ -156,11 +253,12 @@ def test_incremental_source_recreated_under_same_name(session):
     assert CALLS == []
 
 
-def test_duplicate_key_in_a_later_append_is_not_evaluated(session):
+def test_duplicate_key_in_a_later_append_is_not_added(session):
     create(session)
     CALLS.clear()
     session.sql("INSERT INTO src SELECT 1 AS id; REFRESH MATERIALIZED VIEW a")
-    assert CALLS == []
+    # The new source row is evaluated. The view already holds its key and keeps one row.
+    assert CALLS == [1]
     assert definition(session)["sources"] == {"home.src": "2"}
     assert session.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2]}
 
@@ -355,22 +453,21 @@ def test_scheduled_refresh_in_child_namespace(tmp_path, as_uri):
         assert result.status == "refreshed", result.detail
         view = s.open_materialized_view("v")
         generation = view.definition["generation"]
-        assert (root / ".daft-checkpoints" / generation).is_dir()
         view.alter(auto_refresh_interval_seconds=0)
         s.sql("INSERT INTO store.src SELECT -1 AS id; REFRESH MATERIALIZED VIEW v")
         assert view.definition["generation"] == generation
         assert view.definition["sources"] == {"store.src": "3"}
         assert s.sql("SELECT id FROM store.v ORDER BY id").to_pydict() == {"id": [1, 2]}
-        assert list(tmp_path.rglob(".daft-checkpoints")) == [root / ".daft-checkpoints"]
+        assert list(tmp_path.rglob(".daft-checkpoints")) == []
 
 
-@pytest.mark.parametrize("stable_ids", [False, True])
+@pytest.mark.parametrize("source_is_view", [False, True])
 @pytest.mark.parametrize("operation", ["compact", "index"])
-def test_maintenance_between_refreshes_preserves_processed_keys(session, stable_ids, operation):
+def test_maintenance_between_refreshes_preserves_progress(session, source_is_view, operation):
     s = session
-    if stable_ids:
+    if source_is_view:
         s.sql("CREATE MATERIALIZED VIEW events WITH (incremental_key='id') AS SELECT id FROM src")
-    source = "events" if stable_ids else "src"
+    source = "events" if source_is_view else "src"
     s.sql(f"""
         CREATE MATERIALIZED VIEW a WITH (incremental_key='id', auto_refresh_enabled=true)
         AS SELECT track_id(id) AS id FROM {source}
@@ -378,10 +475,10 @@ def test_maintenance_between_refreshes_preserves_processed_keys(session, stable_
     generation = definition(s)["generation"]
     CALLS.clear()
     s.sql("INSERT INTO src SELECT 3 AS id")
-    if stable_ids:
+    if source_is_view:
         s.sql("REFRESH MATERIALIZED VIEW events")
     dataset = s.get_table(source)._dataset()
-    assert dataset.has_stable_row_ids == stable_ids
+    assert dataset.has_stable_row_ids
     if operation == "compact":
         dataset.optimize.compact_files()
     else:
@@ -393,7 +490,7 @@ def test_maintenance_between_refreshes_preserves_processed_keys(session, stable_
     assert definition(s)["sources"] == {f"home.{source}": str(dataset.version)}
     assert all(r.status == "skipped" for r in s.refresh_materialized_views())
     s.sql("INSERT INTO src SELECT 4 AS id")
-    if stable_ids:
+    if source_is_view:
         s.sql("REFRESH MATERIALIZED VIEW events")
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == [3, 4]

@@ -19,11 +19,9 @@ pytestmark = [
 
 def test_s3_incremental_refresh_in_child_namespace(minio_io_config):
     ln = pytest.importorskip("lance_namespace")
-    pytest.importorskip("daft_lance")
-    from daft_lance import lance_data_sink
-
-    if not hasattr(lance_data_sink, "DAFT_CHECKPOINT_IDS"):
-        pytest.skip("Requires daft-lance with transaction properties")
+    daft_lance = pytest.importorskip("daft_lance")
+    if not hasattr(daft_lance, "read_lance_changes"):
+        pytest.skip("Requires daft-lance with reads of the rows added")
 
     config = minio_io_config.s3
     with minio_create_bucket(minio_io_config) as bucket:
