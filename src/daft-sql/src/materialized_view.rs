@@ -175,13 +175,7 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
     if let Some(key) = statement.settings.incremental_key {
         definition.format = INCREMENTAL_FORMAT;
         definition.incremental_key = Some(key);
-        bind_incremental_source(
-            &catalog,
-            &mut query,
-            &mut definition,
-            None,
-            &Loaded::new(),
-        )?;
+        bind_incremental_source(&catalog, &mut query, &mut definition, None, &Loaded::new())?;
     }
     let properties = IndexMap::from([(
         MATERIALIZED_VIEW_DEFINITION.to_string(),
