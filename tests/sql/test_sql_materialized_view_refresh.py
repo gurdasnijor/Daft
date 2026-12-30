@@ -52,9 +52,20 @@ def slowly(x: int) -> int:
     return x
 
 
+# The values the function below was called with.
+SEEN: list[int] = []
+
+
+@daft.func
+def seen(x: int) -> int:
+    SEEN.append(x)
+    return x
+
+
 @pytest.fixture(autouse=True)
 def reset_udf_state():
     FAIL_ON.clear()
+    SEEN.clear()
     MEETING.update(on=False, timeout=20.0)
     for event in ARRIVED.values():
         event.clear()
@@ -440,7 +451,7 @@ def meeting_views(sess: Session, settings: str = "") -> None:
     MEETING["on"] = True
 
 
-def test_consecutive_refreshes_of_unrelated_views_run_together(sess: Session):
+def test_refreshes_of_unrelated_views_run_together(sess: Session):
     meeting_views(sess)
     counted = sess.sql("""
         INSERT INTO src SELECT 3 AS id, 'c' AS s;
@@ -460,7 +471,7 @@ def test_refreshes_with_a_statement_between_them_run_one_at_a_time(sess: Session
 
 
 @pytest.mark.parametrize("order", [("lower", "upper"), ("upper", "lower")])
-def test_consecutive_refreshes_keep_a_view_after_the_view_it_reads(sess: Session, order):
+def test_refreshes_keep_a_view_after_the_view_it_reads(sess: Session, order):
     sess.attach_function(slowly)
     sess.sql("CREATE MATERIALIZED VIEW lower AS SELECT slowly(id) AS id FROM src")
     sess.sql("CREATE MATERIALIZED VIEW upper AS SELECT id FROM lower")
@@ -469,11 +480,30 @@ def test_consecutive_refreshes_keep_a_view_after_the_view_it_reads(sess: Session
     assert ids(sess, "upper") == [1, 2, 3]
 
 
-def test_the_same_view_twice_in_a_row_refreshes_twice(sess: Session):
-    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
+def test_a_view_named_twice_is_refreshed_once(sess: Session):
+    sess.attach_function(seen)
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT seen(id) AS id FROM src")
     sess.sql("INSERT INTO src SELECT 3 AS id, 'c' AS s")
-    sess.sql("REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW v")
+    SEEN.clear()
+    sess.sql("REFRESH MATERIALIZED VIEW v; REFRESH MATERIALIZED VIEW home.v")
     assert ids(sess) == [1, 2, 3]
+    assert sorted(SEEN) == [1, 2, 3]
+
+
+def test_views_that_read_each_other_in_a_cycle_are_not_refreshed_together(sess: Session):
+    sess.sql("""
+        CREATE MATERIALIZED VIEW a AS SELECT id FROM src;
+        CREATE MATERIALIZED VIEW b AS SELECT id FROM a;
+        DROP MATERIALIZED VIEW a;
+        CREATE MATERIALIZED VIEW a AS SELECT id FROM b;
+    """)
+    before = {name: definition(sess, name) for name in ("a", "b")}
+    with pytest.raises(Exception, match="cycle"):
+        sess.sql("REFRESH MATERIALIZED VIEW a; REFRESH MATERIALIZED VIEW b")
+    assert {name: definition(sess, name) for name in ("a", "b")} == before
+    # Named alone, a view of the cycle reads the other's stored rows.
+    sess.sql("REFRESH MATERIALIZED VIEW a")
+    assert ids(sess, "a") == [1, 2]
 
 
 def test_a_failed_refresh_stops_the_script_after_its_group(sess: Session):
