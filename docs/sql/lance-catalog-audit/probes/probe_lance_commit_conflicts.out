@@ -1,0 +1,15 @@
+pylance 15.0.0
+
+===== no primary key =====
+two Append commits at read_version 1: ['committed', 'committed']  copies of id 100: 2
+two Update(new_fragments) commits at read_version 4: ['committed', 'committed']  copies of id 100: 2
+two merge_insert of id 1 from handles at one version, rows inserted by each: [1, 1]  copies of id 1: 2
+two merge_insert of id 2, both staged, then both committed: ['committed', 'committed']  copies of id 2: 2
+rerun of ids 1, 2 with new id 3 inserted 1 row(s); table ids: [0, 1, 1, 2, 2, 3]
+
+===== id declared as Lance unenforced primary key =====
+two Append commits at read_version 1: ['committed', 'committed']  copies of id 100: 2
+two Update(new_fragments) commits at read_version 4: ['committed', 'committed']  copies of id 100: 2
+two merge_insert of id 1 from handles at one version, rows inserted by each: [1, 0]  copies of id 1: 1
+two merge_insert of id 2, both staged, then both committed: ['committed', 'CommitConflictError: Retryable commit conflict for version 10: This Update transaction was preempted by concurrent transaction Update at version 10. Please retry., /home/runner/work/lance/lan']  copies of id 2: 1
+rerun of ids 1, 2 with new id 3 inserted 1 row(s); table ids: [0, 1, 2, 3]

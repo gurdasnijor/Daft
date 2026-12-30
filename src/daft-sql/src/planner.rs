@@ -145,6 +145,8 @@ pub(crate) struct PlannerContext {
     external: HashSet<String>,
     /// The relations resolved so far, kept only while a materialized view's query is planned.
     sources: Option<ResolvedSources>,
+    /// Catalog tables the caller of that planning already holds, by alias-qualified name.
+    held: HashMap<String, daft_catalog::TableRef>,
 }
 
 impl PlannerContext {
@@ -158,6 +160,7 @@ impl PlannerContext {
         self.bound_ctes.clear();
         self.external.clear();
         self.sources = None;
+        self.held.clear();
     }
 }
 
@@ -212,7 +215,7 @@ pub struct SQLPlanner<'sess> {
     /// Shared context for all planners
     pub(crate) context: Rc<RefCell<PlannerContext>>,
     /// Planner for the outer scope
-    parent: Option<&'sess SQLPlanner<'sess>>,
+    parent: Option<&'sess Self>,
     /// In-scope bindings introduced by the current relation's schema
     pub(crate) current_plan: Option<LogicalPlanBuilder>,
     /// Plan that will be used as the right side of the join, used for planning join predicates
@@ -286,13 +289,17 @@ impl SQLPlanner<'_> {
     }
 
     /// Starts recording the relations this planner resolves.
-    pub(crate) fn record_sources(&self) {
-        self.context_mut().sources = Some(ResolvedSources::default());
+    pub(crate) fn record_sources(&self, held: HashMap<String, daft_catalog::TableRef>) {
+        let mut context = self.context_mut();
+        context.sources = Some(ResolvedSources::default());
+        context.held = held;
     }
 
     /// Returns the relations resolved since [`Self::record_sources`], and stops recording.
     pub(crate) fn take_sources(&self) -> ResolvedSources {
-        self.context_mut().sources.take().unwrap_or_default()
+        let mut context = self.context_mut();
+        context.held.clear();
+        context.sources.take().unwrap_or_default()
     }
 
     /// Set `self.current_plan`. Should only be called once per query.
@@ -341,7 +348,11 @@ impl SQLPlanner<'_> {
         if let Some(plan) = self.bound_cte(&name_str) {
             return Ok(plan.alias(name_str));
         }
-        let (table, location) = self.session().locate_table(name)?;
+        // A refresh that already loaded this table plans over the one it holds.
+        let located = self
+            .session()
+            .locate_table_among(name, &self.context.borrow().held);
+        let (table, location) = located?;
         if self.context.borrow().sources.is_some() {
             // Read the version before the scan is planned. A write that lands in
             // between then shows as a changed source, never as an unchanged one.
@@ -1624,10 +1635,9 @@ impl SQLPlanner<'_> {
                     plan_ref,
                     plan_schema: Some(schema),
                 })))
-            } else if let Some(expr) = bound_columns.get(&first.value) {
-                expr.clone()
             } else {
-                return None;
+                let expr = bound_columns.get(&first.value)?;
+                expr.clone()
             };
 
             let expr_with_struct_gets = rest.iter().fold(root_expr, |acc, i| {
@@ -2050,24 +2060,25 @@ impl SQLPlanner<'_> {
                 expr,
                 substring_from,
                 substring_for,
-                special: true, // We only support SUBSTRING(expr, start, length) syntax
                 shorthand,
+                ..
             } => {
-                let (Some(substring_from), Some(substring_for)) = (substring_from, substring_for)
-                else {
-                    unsupported_sql_err!("SUBSTRING")
-                };
+                if substring_from.is_none() && substring_for.is_none() {
+                    invalid_operation_err!("SUBSTRING requires a start position or a length");
+                }
 
                 let expr = self.plan_expr(expr)?;
-                let start = self.plan_expr(substring_from)?;
-                let length = self.plan_expr(substring_for)?;
-
-                let start = if *shorthand { start } else { start.sub(lit(1)) };
+                let start = match substring_from {
+                    Some(from) if *shorthand => self.plan_expr(from)?,
+                    Some(from) => self.plan_expr(from)?.sub(lit(1)),
+                    None => lit(0),
+                };
+                let length = match substring_for {
+                    Some(for_expr) => self.plan_expr(for_expr)?,
+                    None => null_lit(),
+                };
 
                 Ok(daft_functions_utf8::substr(expr, start, length))
-            }
-            SQLExpr::Substring { special: false, .. } => {
-                unsupported_sql_err!("`SUBSTRING(expr [FROM start] [FOR len])` syntax")
             }
             SQLExpr::Trim { .. } => unsupported_sql_err!("TRIM"),
             SQLExpr::Overlay { .. } => unsupported_sql_err!("OVERLAY"),

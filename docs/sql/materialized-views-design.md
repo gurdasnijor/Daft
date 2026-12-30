@@ -31,7 +31,7 @@ DROP MATERIALIZED VIEW frames_captioned;
 
 ## Out of scope
 
-- Incremental refresh of joins, aggregates, windows, updated rows and deleted
+- Incremental refresh of aggregates, windows, updated rows and deleted
   rows. Those views rebuild in full. See
   [Views that are not map-only](#views-that-are-not-map-only).
 - The Ray runner. The target is the native runner.
@@ -177,8 +177,8 @@ A definition names catalogs by their session alias. A view written under alias
 
 A full rebuild re-runs every UDF over every source row. For a view that
 captions or embeds rows with a model, that cost is the reason to have the view
-at all. An incremental view evaluates only the rows added to its source since
-the last refresh and adds their results to the view.
+at all. An incremental view computes each key once: a refresh evaluates the
+query for the keys the view does not hold and adds their results to the view.
 
 ```sql
 CREATE MATERIALIZED VIEW frames_captioned
@@ -186,9 +186,21 @@ WITH (incremental_key = 'frame_id')
 AS SELECT frame_id, caption(jpeg) AS caption FROM frames WHERE selected;
 ```
 
-The query must be map-only over one table. Aggregates, windows, joins and
-limits are rejected at creation. The source and the view belong to one Lance
-catalog.
+The query maps the rows of its tables, joined or not. Aggregates, windows,
+ordering, limits and subqueries are rejected at creation. The view is in a
+Lance catalog.
+
+A refresh finds the rows to add by one of two routes, chosen each time it
+runs:
+
+| Route | When | Reads |
+| --- | --- | --- |
+| Rows added to one table | The view maps one table of its own catalog, that table has stable row IDs, and only appends have happened to it since the last refresh | The rows Lance reports as added since the version the view last read |
+| Keys the view does not hold | Everything else: a join, a table of another catalog or without stable row IDs, or a source that was rebuilt, updated, deleted from or created again | The sources in full, without the keys the view holds |
+
+The first route costs a read of the new rows only. The second reads every
+source row and the view's key column, and calls functions only for the new
+keys.
 
 ### Where the progress lives
 
@@ -202,22 +214,26 @@ store of its own:
 | Rows and progress change together | Transaction properties | The `merge_insert` commit carries the new definition, with the new source version, as a transaction property. There is no second write. |
 
 Every table the catalog creates has stable row IDs, because Lance enables them
-only when a table is created. A source without them is refused, with an error
-that says how to create one.
+only when a table is created. A source without them is read by the second
+route, which needs none of this from the source: the keys in the view are the
+progress.
 
 ### What a refresh does
 
-1. Pin the source version and read the source's transaction at that version.
-2. Check that the recorded version is still the commit the view read. If it is
-   also the pinned version, stop. Nothing is written.
-3. Check each source commit since the recorded version. An append, or the
-   insert-only commit another incremental view publishes, adds rows. An index,
-   a compaction or a settings change keeps them. Anything else (an update, a
-   delete, a rebuild, or a table created again under the same name) stops the
-   refresh and asks for `FULL`. A net change between two versions can hide a
-   delete or report a rebuild as inserts, so the history is read commit by
-   commit.
-4. Evaluate the query over the added rows.
+1. Compare each source's version with the one the view recorded. If none has
+   moved, stop. Nothing is planned or written.
+2. For a view over one table of its own catalog, pin the source version and
+   read the source's transaction at that version. Check each source commit
+   since the recorded version. An append, or the insert-only commit another
+   incremental view publishes, adds rows. An index, a compaction or a settings
+   change keeps them. Anything else (an update, a delete, a rebuild, or a
+   table created again under the same name) means the table cannot say which
+   rows were added. A net change between two versions can hide a delete or
+   report a rebuild as inserts, so the history is read commit by commit.
+3. Choose the rows. When the table can say which rows were added, the query
+   reads those. Otherwise the query reads its sources in full, with the keys
+   the view holds left out. See [Keys the view does not hold](#keys-the-view-does-not-hold).
+4. Evaluate the query.
 5. Stage the results with `merge_insert` on the key and commit them with the
    new definition. A conflict is reported as "Concurrent refresh changed the
    view" and nothing is added. When the source's version moved without adding
@@ -231,6 +247,32 @@ the view in one overwrite, as a regular view does. Each starts a new
 follows, which is how the catalog tells a refresh's commit from a write made
 by something else.
 
+### Keys the view does not hold
+
+The second route puts an anti-join on the key directly above the scan of the
+table the key is read from, with the view's key column on the other side.
+Everything above the scan, the join and the functions included, then sees only
+rows whose key the view does not hold. Daft's checkpoints skip processed keys
+at the source the same way (`rewrite_checkpoint_source.rs`).
+
+The planner finds that table by following the key column down through the
+query. It passes through a projection that selects or renames the column, a
+filter, an alias and a join. Through a join it follows the side the column
+comes from, and through an outer join that has to be the side whose rows the
+join keeps, since the other side's keys can be null. A materialized view read
+by the query counts as a table, so a key that the view below computes is a
+column of a table for the view above.
+
+A key that is computed, such as `hash(path) AS id`, cannot be followed to a
+scan. A view with one is limited to the first route. Creating it over a join
+is refused, and when its source is no longer append-only its refresh fails
+and asks for `REFRESH ... FULL`.
+
+The optimizer could not be left to place the anti-join. Written at the top of
+the query it stays above the functions: `PushDownAntiSemiJoin` moves an
+anti-join through plain projections, filters and one side of an inner join,
+and stops at a projection that calls a function.
+
 ### Consequences
 
 - **A refresh is all or nothing.** A UDF that raises, or a process that stops
@@ -240,14 +282,24 @@ by something else.
   retry made three calls. LanceDB documents the same behaviour for its views.
   A function whose failures should not cost the others uses Daft's
   `on_error="ignore"`, and its failed rows are stored as nulls.
-- **The key is not enforced everywhere.** A later source row whose key the
-  view holds is evaluated and then left out, so it costs a call. Creation and
-  `FULL` store every row the query yields, and two rows with the same new key
-  in one refresh are both added. Keep the key unique in the source.
-- **A rebuild stops the views above it.** After `FULL` on a view, an
-  incremental view that reads it refuses to refresh until it is rebuilt too.
-- **Views stack.** An incremental view can read another incremental view,
-  because the lower view's refresh commit only adds rows.
+- **A key is a unit of work.** The rows of a new key are added together, and
+  none are added for a key the view holds. A join that matches a new key
+  twice, or a function that returns several rows for it, stores all of them.
+  Creation and `FULL` store every row the query yields. On the first route a
+  later source row whose key the view holds is evaluated and then left out,
+  so it costs a call; on the second it is left out before any call.
+- **The view only adds.** A source row that is deleted or changed stays in
+  the view as it was computed, on either route. `FULL` recomputes everything.
+- **A result the query drops is retried on one route only.** With `WHERE
+  result IS NOT NULL` over a function that returns null when it fails, the
+  key has no row in the view. The second route calls the function for it
+  again at the next refresh after a source changes. The first does not,
+  because the source row is no longer new.
+- **Views stack.** An incremental view can read another incremental view by
+  the first route, because the lower view's refresh commit only adds rows.
+  After `FULL` on the lower view, or over a regular view that rebuilds, the
+  upper view takes the second route and calls its functions for new keys
+  only.
 - **Compaction is the connector's.** A refresh adds a fragment, and
   `merge_insert` reads the view's key column. `daft_lance.compact_files`
   compacts a source or a view, and a refresh carries across it. Measured on
@@ -319,8 +371,8 @@ They rebuild in full. A view has one of two refresh modes:
 
 | Mode | When | Refresh |
 | --- | --- | --- |
-| Incremental | `incremental_key` is set, and the query is map-only over one table | Append results for new source rows |
-| Rebuild | Everything else Daft can plan, including joins, `GROUP BY` and windows | Run the whole query and overwrite |
+| Incremental | `incremental_key` is set, and the query maps the rows of its tables, joined or not | Add results for the keys the view does not hold |
+| Rebuild | Everything else Daft can plan, including `GROUP BY` and windows | Run the whole query and overwrite |
 
 LanceDB's open-source module draws the same line, more tightly. Read at commit
 `6f56438`, `rust/lancedb/src/materialized_view`:
@@ -342,9 +394,9 @@ packages leave off, and cannot call a Daft UDF. What this design takes from it
 is the scope and three behaviours: refuse what cannot be maintained, read the
 source at one version, and stack views in place of combining shapes.
 
-Stacking is how a join or aggregate gets cheap refreshes. Put the model in a
-map-only incremental view. Put the join or aggregate in a second view that
-rebuilds in full. The rebuild is cheap because it calls no model:
+Stacking is how an aggregate gets cheap refreshes. Put the model in an
+incremental view. Put the aggregate in a second view that rebuilds in full.
+The rebuild is cheap because it calls no model:
 
 ```sql
 CREATE MATERIALIZED VIEW frame_captions WITH (incremental_key = 'frame_id')
@@ -354,10 +406,12 @@ CREATE MATERIALIZED VIEW captions_per_video
 AS SELECT video_id, count(*) AS n FROM frame_captions GROUP BY video_id;
 ```
 
-It works in the other order too. When the model needs the joined row, the
-lower view is the join, rebuilt in full, and the upper view is incremental
-over it. `refresh_materialized_views` refreshes a view after the views it
-reads.
+It works in the other order too. When the model needs a row that a window or
+aggregate produced, the lower view computes it, rebuilt in full, and the upper
+view is incremental over it. A rebuild is not an append, so the upper view
+finds its rows by the keys it does not hold. A join needs no lower view: it
+can be written in the incremental view itself. `refresh_materialized_views`
+refreshes a view after the views it reads.
 
 Incremental refresh for the other operators is not planned. If stacking
 proves too costly for a real workload, the local engine makes some of them
@@ -367,7 +421,7 @@ from reading the code, estimated before the first design was replaced:
 
 | Operator | Size on the native runner |
 | --- | --- |
-| Join, new rows against the whole other table | Small: relax one optimizer rule |
+| Join | Built: the keys the view holds are left out at the table the key is read from |
 | `DISTINCT` | Medium |
 | `GROUP BY` with mergeable aggregates | Large: a state table and an overwrite that commits with the progress |
 | Window functions | Very large |
@@ -386,7 +440,8 @@ A view is due when all of these hold:
 - a source's version differs from the recorded one, or a source has no version.
 
 A view over a memory table refreshes every interval. A Lance source at the
-same version can be skipped. Incremental views also check source identity.
+same version can be skipped. An incremental view also compares the source
+transaction it recorded, with one read of the source's history.
 
 Call this from your scheduler to refresh the views that are due.
 
@@ -399,7 +454,10 @@ cron. The call lists the views in the current catalog, applies the rule above
 and refreshes the due ones in dependency order, a view after the views it
 reads. It returns a status for each view. Failed dependencies block their
 descendants, independent views continue and cycles are reported. A skipped
-check writes nothing. The check plans queries and can read transaction history.
+check writes nothing. A view is planned only when a source has moved, so a
+pass validates a view only then: a function missing from the scheduler's
+session, a temporary table shadowing a source or missing checkpoints is
+reported as `failed` at the first pass after new data, and as `skipped` before.
 
 Alternatives considered:
 
@@ -448,7 +506,11 @@ session.drop_materialized_view("frames_captioned")
 materialized views for Lance and memory. [Daft#8](https://github.com/gurdasnijor/Daft/pull/8)
 added native incremental refresh on a checkpoint store.
 [Daft#19](https://github.com/gurdasnijor/Daft/pull/19) replaced the store with
-Lance row changes and a primary key. All three are on the fork’s [main branch](https://github.com/gurdasnijor/Daft/tree/main).
+Lance row changes and a primary key. [Daft#24](https://github.com/gurdasnijor/Daft/pull/24)
+made the scheduled pass refresh views that do not read each other at the
+same time.
+[Daft#30](https://github.com/gurdasnijor/Daft/pull/30) added refresh by the
+keys a view does not hold. All are on the fork’s [main branch](https://github.com/gurdasnijor/Daft/tree/main).
 
 ## Scheduled refresh as built
 
@@ -463,9 +525,13 @@ Implements [Auto refresh](#auto-refresh) with an external scheduler calling
   fragments.
 - `ALTER` edits the stored JSON and changes only the two settings, so fields
   written by a newer build are kept.
-- The due check plans the view's query to read its sources' current versions,
-  instead of resolving the recorded names. It therefore needs the view's
-  functions attached, as a refresh does.
+- A pass loads each table in the catalog once. The due check compares the
+  versions those tables hold with the versions the view recorded, and plans
+  the view's query only when a source has moved, is not in the current
+  catalog, or has no version. Planning needs the view's functions attached,
+  as a refresh does. A Lance table keeps the dataset it opened, as Daft's
+  other catalog tables keep the table they loaded, and moves it forward after
+  its own writes.
 - With no `auto_refresh_interval_seconds`, the interval is zero.
 - Results carry the wall time of each view's check and refresh.
 - `refresh_materialized_views(due_only=False)` refreshes every view.
@@ -480,6 +546,23 @@ Probes on pylance 15.0.0, local disk:
 
 The memory catalog has no versions, so `ALTER` racing a refresh in another
 thread is not detected there.
+
+Wall time of a refresh against a remote object store (Cloudflare R2, one
+machine, native runner, a function that sleeps one second per row; `va` reads a
+table and `vc` reads `va`). The script and its output are in
+[`benchmarking/lance_refresh_requests`](../../benchmarking/lance_refresh_requests/README.md).
+
+| Step | Each method opened the table | One open per table, versions compared before planning |
+| --- | ---: | ---: |
+| `REFRESH va`, nothing new | 5.3 s | 1.7 s |
+| `REFRESH va; REFRESH vc`, nothing new | 10.8 s | 3.5 s |
+| Scheduled pass over both, nothing new | 11.7 s | 2.7 s |
+| `REFRESH va`, three new rows | 12.1 s | 9.0 s |
+| Scheduled pass over both, three new rows each | 24.7 s | 17.6 s |
+
+A refresh that adds rows still spends about six seconds on storage requests
+beyond its function calls. Most of the remaining requests are the Lance
+connector opening the source more than once. That is not addressed here.
 
 ## Verification
 
@@ -500,9 +583,13 @@ that matter most:
 - a second process refreshing the same version range adds nothing;
 - a refresh interrupted before its commit changes nothing, and the next one
   adds the rows;
-- a source without stable row IDs is refused;
+- a view over a source without stable row IDs refreshes by its keys;
 - a view dropped and created again under the same name starts from nothing;
-- a source row updated or deleted since the last refresh fails the refresh.
+- a view over a join, and a view over a rebuilt view, call their function
+  for new keys only, and which route a refresh took is asserted;
+- the rows of one new key are added together and once;
+- a view whose key is computed fails its refresh, asking for `FULL`, after a
+  source row is updated or deleted, and is refused over a join.
 
 These are local component checks. Hosted execution, remote object storage and
 GPU UDFs in a view stay unverified until they are run there.
@@ -522,8 +609,6 @@ required for the combined implementation.
 
 ## Later
 
-- Incremental joins, if stacking proves too costly. See
-  [Views that are not map-only](#views-that-are-not-map-only).
 - Incremental refresh that handles updated and deleted source rows.
 - Iceberg, using table properties and snapshot ids.
 - `WITH NO DATA` and `OR REPLACE`.

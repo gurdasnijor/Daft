@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import os
@@ -87,13 +88,12 @@ def _preserves_rows(ds: lance.LanceDataset, version: int, tx: lance.Transaction)
             and MATERIALIZED_VIEW_DEFINITION in op.schema_metadata_updates.updates
             and not op.field_metadata_updates
         )
-    # PyLance 15 returns BaseOperation for ReserveFragments and other operations.
-    # A concurrent append can land after the rewrite read its input. Verify
-    # that the reservation itself kept the fragments and schema unchanged.
-    if type(op) is not lance.LanceOperation.BaseOperation or version <= 1 or version >= ds.version:
-        return False
-    rewrite = _transaction_at(ds, version + 1)
-    if not isinstance(rewrite.operation, lance.LanceOperation.Rewrite):
+    # A compaction commits twice: it reserves fragment IDs, then rewrites. PyLance 15
+    # returns the reservation as a BaseOperation, as it does other operations it has
+    # no class for. A reader can arrive between the two commits, and so can another
+    # writer's commit, so the rewrite is not always the next version. The commit
+    # preserved the rows if it left the fragments and the schema as they were.
+    if type(op) is not lance.LanceOperation.BaseOperation or version <= 1:
         return False
     before = ds.checkout_version(version - 1)
     reserved = ds.checkout_version(version)
@@ -225,18 +225,42 @@ class LanceTable(Table):
             raise ValueError("Use an unqualified table name within the attached Lance namespace")
         self.catalog = catalog
         self.table_id = [*catalog.namespace, ident[0]]
+        # Opened on first use and kept, as Daft's other catalog tables keep the
+        # table they loaded. Each open costs several storage round trips.
+        self._handle: lance.LanceDataset | None = None
 
     @property
     def name(self) -> str:
         return self.table_id[-1]
 
     def _dataset(self, version: int | None = None) -> lance.LanceDataset:
-        return lance.dataset(
-            namespace_client=self.catalog.client,
-            table_id=self.table_id,
-            storage_options=self.catalog._storage_options,
-            version=version,
-        )
+        """The table as this object first saw it, or as its own last write left it.
+
+        `schema`, `properties`, `version` and `read` all answer from it, so one
+        object never describes two versions. Get the table again to see what
+        others have committed since.
+
+        Each call returns its own handle. PyLance refuses a call on a handle
+        that another thread is in the middle of using, and views refreshed
+        together read one source table from several threads. A copy shares the
+        opened table and its caches, and costs no storage request.
+        """
+        if self._handle is None:
+            self._handle = lance.dataset(
+                namespace_client=self.catalog.client,
+                table_id=self.table_id,
+                storage_options=self.catalog._storage_options,
+            )
+        ds = copy.copy(self._handle)
+        return ds if version is None or version == ds.version else ds.checkout_version(version)
+
+    def _latest(self) -> lance.LanceDataset:
+        """The table as committed now. A write decides from this, never from an earlier look."""
+        if self._handle is not None:
+            ds = copy.copy(self._handle)
+            ds.checkout_latest()
+            self._handle = ds
+        return self._dataset()
 
     def schema(self) -> Schema:
         return Schema.from_pyarrow_schema(self._dataset().schema)
@@ -256,48 +280,65 @@ class LanceTable(Table):
                 progress = json.loads(raw) if raw else {}
                 if progress.get("generation") != header["generation"]:
                     raise ValueError("View changed outside incremental refresh, cannot determine progress")
+                # A view records a source snapshot only while one table reports the rows added to it.
+                header.pop("source_snapshot", None)
                 for field in ("sources", "source_snapshot", "refreshed_at"):
-                    header[field] = progress[field]
+                    if field in progress:
+                        header[field] = progress[field]
                 result[MATERIALIZED_VIEW_DEFINITION] = json.dumps(header)
         return result
 
+    def _snapshot(self, version: str) -> str:
+        """What identifies this table's history at a version. A table created again differs."""
+        return _transaction_at(self._dataset(version=int(version)), int(version)).uuid
+
     def _incremental_scan(
         self, key: str, generation: str, version: str, previous: tuple[str, str] | None
-    ) -> tuple[DataFrame, str]:
-        """The rows a refresh has to evaluate, and what identifies this table at `version`.
+    ) -> tuple[DataFrame | None, str, str | None]:
+        """The rows added since a view last read this table, and what identifies the table at `version`.
 
         `previous` is the version and identity the view last read. Without it
         every row is returned. With it, only the rows Lance reports as added
         since, after checking that nothing else happened to the table.
+
+        The rows are None, followed by the reason, when the table cannot tell
+        which were added. The view then reads the table in full and leaves out
+        the keys it holds.
         """
         end = int(version)
         ds = self._dataset(version=end)
-        if key not in ds.schema.names:
-            raise ValueError(f"Unknown incremental_key {key!r} on {self.name}")
-        if not ds.has_stable_row_ids:
-            raise ValueError(
-                f"Incremental refresh needs a source with Lance stable row IDs, and {self.name!r} does not have "
-                "them. Create the table with enable_stable_row_ids=True, as this catalog does for every table "
-                "it creates, or define the view without incremental_key"
-            )
         current = _transaction_at(ds, end)
+        if not ds.has_stable_row_ids:
+            return (
+                None,
+                current.uuid,
+                f"Lance reports the rows added to a table only if it has stable row IDs, and {self.name!r} does not "
+                "have them. Create the table with enable_stable_row_ids=True, as this catalog does for every table "
+                "it creates",
+            )
         if previous is None:
-            return self.read(version=end), current.uuid
+            return self.read(version=end), current.uuid, None
         start, token = int(previous[0]), previous[1]
-        error = "Source is no longer append-only or its history changed. Use REFRESH MATERIALIZED VIEW ... FULL"
-        if start > end:
-            raise ValueError(error)
-        old = current if start == end else _transaction_at(ds, start)
-        if old.uuid != token:
-            raise ValueError(error)
-        # Net changes can hide a delete or report a rebuild as inserts.
-        for v in range(start + 1, end + 1):
-            tx = current if v == end else _transaction_at(ds, v)
-            if not _only_adds_rows(tx) and not _preserves_rows(ds, v, tx):
-                raise ValueError(error)
-        if start == end:
-            # Nothing was added. The caller compares versions and does not run this.
-            return self.read(version=end), current.uuid
+        changed = "Source is no longer append-only or its history changed"
+        if start >= end:
+            # At the same version nothing was added, and the caller does not ask
+            # unless the table was created again.
+            return None, current.uuid, changed
+        try:
+            if _transaction_at(ds, start).uuid != token:
+                return None, current.uuid, changed
+            # Net changes can hide a delete or report a rebuild as inserts.
+            for v in range(start + 1, end + 1):
+                tx = current if v == end else _transaction_at(ds, v)
+                if not _only_adds_rows(tx) and not _preserves_rows(ds, v, tx):
+                    return None, current.uuid, changed
+        except ValueError as exc:
+            # History that cannot be read cannot show that only rows were added.
+            return (
+                None,
+                current.uuid,
+                f"Cannot read the history of {self.name!r} back to version {start}: {exc.__cause__ or exc}",
+            )
         from daft_lance import read_lance_changes
 
         changes = read_lance_changes(
@@ -308,7 +349,7 @@ class LanceTable(Table):
             begin_version=start,
             end_version=end,
         )
-        return changes.select(*ds.schema.names), current.uuid
+        return changes.select(*ds.schema.names), current.uuid, None
 
     @contextmanager
     def _view_lock(self) -> Iterator[None]:
@@ -341,8 +382,8 @@ class LanceTable(Table):
 
         key = json.loads(next_definition)["incremental_key"]
         with self._view_lock():
-            # One look at the view decides, and the commit below starts from that same version.
-            ds = self._dataset()
+            # One look at the view as committed now decides, and the commit below starts from that same version.
+            ds = self._latest()
             properties = self._properties(ds)
             if json.loads(properties[MATERIALIZED_VIEW_DEFINITION]) != json.loads(previous):
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh")
@@ -379,6 +420,7 @@ class LanceTable(Table):
                 lance.LanceDataset.commit(ds, staged)
             except lance.commit.CommitConflictError as exc:
                 raise ValueError("Concurrent refresh changed the view. Replan the refresh") from exc
+            self._latest()
 
     def version(self) -> str | None:
         return str(self._dataset().version)
@@ -405,6 +447,8 @@ class LanceTable(Table):
             io_config=self.catalog._io_config,
             **options,
         )
+        if self._handle is not None:
+            self._latest()
 
     def _replace(self, df: DataFrame, properties: dict[str, str]) -> None:
         # The overwrite commits once, after the query has produced all its rows.
@@ -416,15 +460,19 @@ class LanceTable(Table):
         # as refresh from the version check through the settings commit.
         lock = self._view_lock() if definition.get("incremental_key") else nullcontext()
         with lock:
-            dataset = self._dataset()
+            dataset = self._latest()
             if expected_version is not None and str(dataset.version) != expected_version:
                 raise ValueError(
                     f"Table {self.name!r} changed from version {expected_version} to {dataset.version} "
                     "while its properties were being updated. No settings were written."
                 )
             dataset.update_schema_metadata(dict(properties), replace=True)
+            self._handle = dataset
 
     def read(self, **options: Any) -> DataFrame:
+        if self._handle is not None:
+            # The version this object reports is the version it reads.
+            options.setdefault("version", self._handle.version)
         return read_lance(
             table_id=self.table_id,
             namespace_impl=self.catalog.impl,
@@ -449,6 +497,7 @@ class LanceTable(Table):
             io_config=options.pop("io_config", self.catalog._io_config),
             **options,
         )
+        self._latest()
 
     def overwrite(self, df: DataFrame, **options: Any) -> None:
         raise NotImplementedError("Overwriting Lance tables is unsupported")

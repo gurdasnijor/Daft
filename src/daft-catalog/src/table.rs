@@ -67,14 +67,26 @@ pub trait Table: Sync + Send + std::fmt::Debug {
         Ok(None)
     }
 
-    /// Plan the pinned source of an incremental view and identify the snapshot.
+    /// What identifies the table's history at a version, for tables that record it.
+    /// A table dropped and created again can reach the same version with another history.
+    fn snapshot(&self, _version: &str) -> CatalogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// The rows added to this table between the version and snapshot in
+    /// `previous` and `version`, and the snapshot at `version`. Without
+    /// `previous`, every row at `version`.
+    ///
+    /// The rows are an `Err` with the reason when the table cannot tell which
+    /// were added, such as when something other than appends happened in
+    /// between. The caller then reads the table at `version` in full.
     fn incremental_scan(
         &self,
         _key: &str,
         _generation: &str,
         _version: &str,
         _previous: Option<(&str, &str)>,
-    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+    ) -> CatalogResult<(Result<LogicalPlanBuilder, String>, String)> {
         Err(CatalogError::unsupported(
             "Table does not support incremental scans",
         ))
@@ -166,14 +178,26 @@ pub trait Table: Sync + Send {
         Ok(None)
     }
 
-    /// Plan the pinned source of an incremental view and identify the snapshot.
+    /// What identifies the table's history at a version, for tables that record it.
+    /// A table dropped and created again can reach the same version with another history.
+    fn snapshot(&self, _version: &str) -> CatalogResult<Option<String>> {
+        Ok(None)
+    }
+
+    /// The rows added to this table between the version and snapshot in
+    /// `previous` and `version`, and the snapshot at `version`. Without
+    /// `previous`, every row at `version`.
+    ///
+    /// The rows are an `Err` with the reason when the table cannot tell which
+    /// were added, such as when something other than appends happened in
+    /// between. The caller then reads the table at `version` in full.
     fn incremental_scan(
         &self,
         _key: &str,
         _generation: &str,
         _version: &str,
         _previous: Option<(&str, &str)>,
-    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+    ) -> CatalogResult<(Result<LogicalPlanBuilder, String>, String)> {
         Err(CatalogError::unsupported(
             "Table does not support incremental scans",
         ))

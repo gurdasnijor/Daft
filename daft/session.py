@@ -19,7 +19,7 @@ from daft.dataframe import DataFrame
 from daft.expressions import Expression
 from daft.logical.builder import LogicalPlanBuilder
 from daft.logical.schema import Schema
-from daft.udf import UDF
+from daft.udf.udf_v2 import Func
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -274,7 +274,9 @@ class Session:
     # attach & detach
     ###
 
-    def attach(self, object: Catalog | Provider | Table | UDF | DataFrame, alias: str | None = None) -> None:
+    def attach(
+        self, object: Catalog | Provider | Table | Func[Any, Any, Any] | DataFrame, alias: str | None = None
+    ) -> None:
         """Attaches a known attachable object like a Catalog, Table, UDF, or DataFrame.
 
         Args:
@@ -289,7 +291,7 @@ class Session:
             self.attach_provider(object, alias)
         elif isinstance(object, Table):
             self.attach_table(object, alias)
-        elif isinstance(object, UDF):
+        elif isinstance(object, Func):
             self.attach_function(object, alias)
         elif isinstance(object, DataFrame):
             if alias is None:
@@ -313,7 +315,7 @@ class Session:
         self._session.attach_catalog(c, a)
         return c
 
-    def attach_function(self, function: UDF, alias: str | None = None) -> None:
+    def attach_function(self, function: Func[Any, Any, Any], alias: str | None = None) -> None:
         """Attaches a Python function as a UDF in the current session."""
         self._session.attach_function(function, alias)
 
@@ -466,9 +468,8 @@ class Session:
             # TODO relax this constraint by joining with the catalog name
             raise ValueError("Cannot create a table without a current catalog")
 
-        if len(identifier) == 1:
-            if ns := self.current_namespace():
-                identifier = ns + identifier
+        if len(identifier) == 1 and (ns := self.current_namespace()):
+            identifier = ns + identifier
 
         return catalog.create_table(identifier, source, properties)
 
@@ -496,9 +497,8 @@ class Session:
             # TODO relax this constraint by joining with the catalog name
             raise ValueError("Cannot create a table without a current catalog")
 
-        if len(identifier) == 1:
-            if ns := self.current_namespace():
-                identifier = ns + identifier
+        if len(identifier) == 1 and (ns := self.current_namespace()):
+            identifier = ns + identifier
 
         return catalog.create_table_if_not_exists(identifier, source, properties)
 
@@ -583,9 +583,8 @@ class Session:
         if not (catalog := self.current_catalog()):
             raise ValueError("Cannot drop a table without a current catalog")
 
-        if len(identifier) == 1:
-            if ns := self.current_namespace():
-                identifier = ns + identifier
+        if len(identifier) == 1 and (ns := self.current_namespace()):
+            identifier = ns + identifier
 
         return catalog.drop_table(identifier)
 
@@ -1034,7 +1033,7 @@ def _session() -> Session:
 ###
 
 
-def attach(object: Catalog | Provider | Table | UDF | DataFrame, alias: str | None = None) -> None:
+def attach(object: Catalog | Provider | Table | Func[Any, Any, Any] | DataFrame, alias: str | None = None) -> None:
     """Attaches a known attachable object like a Catalog or Table."""
     return _session().attach(object, alias)
 
@@ -1044,7 +1043,7 @@ def attach_catalog(catalog: object | Catalog, alias: str | None = None) -> Catal
     return _session().attach_catalog(catalog, alias)
 
 
-def attach_function(function: UDF, alias: str | None = None) -> None:
+def attach_function(function: Func[Any, Any, Any], alias: str | None = None) -> None:
     """Attaches a Python function as a UDF in the current session."""
     _session().attach_function(function, alias)
 

@@ -121,14 +121,31 @@ impl Catalog for PyCatalogWrapper {
     fn create_table(&self, ident: &Identifier, schema: SchemaRef) -> CatalogResult<TableRef> {
         Python::attach(|py| {
             let catalog = self.0.bind(py);
-            let ident = PyIdentifier(ident.clone()).to_pyobj(py)?;
+            let ident_py = PyIdentifier(ident.clone()).to_pyobj(py)?;
             let schema = PySchema { schema };
             let schema_py = py
                 .import(intern!(py, "daft.schema"))?
                 .getattr(intern!(py, "Schema"))?
                 .call_method1(intern!(py, "_from_pyschema"), (schema,))?;
 
-            let table = catalog.call_method1(intern!(py, "_create_table"), (ident, schema_py))?;
+            let table =
+                match catalog.call_method1(intern!(py, "_create_table"), (ident_py, schema_py)) {
+                    Ok(table) => table,
+                    Err(err) => {
+                        // Translate the typed TableAlreadyExistsError back into
+                        // CatalogError::ObjectAlreadyExists so SQL callers can
+                        // match it precisely instead of inspecting messages.
+                        let already_exists_type = py
+                            .import(intern!(py, "daft.catalog"))
+                            .and_then(|m| m.getattr(intern!(py, "TableAlreadyExistsError")));
+                        if let Ok(already_exists_type) = already_exists_type
+                            && err.is_instance(py, &already_exists_type)
+                        {
+                            return Err(CatalogError::obj_already_exists("table", ident));
+                        }
+                        return Err(err.into());
+                    }
+                };
             Ok(Arc::new(PyTableWrapper(table.unbind())) as Arc<dyn Table>)
         })
     }
@@ -320,13 +337,25 @@ impl Table for PyTableWrapper {
         })
     }
 
+    fn snapshot(&self, version: &str) -> CatalogResult<Option<String>> {
+        Python::attach(|py| {
+            let table = self.0.bind(py);
+            if !table.hasattr(intern!(py, "_snapshot"))? {
+                return Ok(None);
+            }
+            Ok(table
+                .call_method1(intern!(py, "_snapshot"), (version,))?
+                .extract()?)
+        })
+    }
+
     fn incremental_scan(
         &self,
         key: &str,
         generation: &str,
         version: &str,
         previous: Option<(&str, &str)>,
-    ) -> CatalogResult<(LogicalPlanBuilder, String)> {
+    ) -> CatalogResult<(Result<LogicalPlanBuilder, String>, String)> {
         Python::attach(|py| {
             let table = self.0.bind(py);
             if !table.hasattr(intern!(py, "_incremental_scan"))? {
@@ -338,12 +367,16 @@ impl Table for PyTableWrapper {
                 intern!(py, "_incremental_scan"),
                 (key, generation, version, previous),
             )?;
-            let (df, snapshot): (Bound<PyAny>, String) = result.extract()?;
+            let (df, snapshot, why): (Option<Bound<PyAny>>, String, Option<String>) =
+                result.extract()?;
+            let Some(df) = df else {
+                return Ok((Err(why.unwrap_or_default()), snapshot));
+            };
             let builder = df
                 .getattr(intern!(py, "_builder"))?
                 .getattr(intern!(py, "_builder"))?;
             let builder: PyRef<PyLogicalPlanBuilder> = builder.extract().map_err(PyErr::from)?;
-            Ok((builder.builder.clone(), snapshot))
+            Ok((Ok(builder.builder.clone()), snapshot))
         })
     }
 

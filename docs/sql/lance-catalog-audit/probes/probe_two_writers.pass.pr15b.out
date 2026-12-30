@@ -1,0 +1,37 @@
+daft 0.7.26+pr (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-pr15/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance/daft_lance
+root: s3://audit/twowriters-ae29aceb26c7
+view: incremental   each writer runs: scheduled pass
+
+trial 1: view has 2 rows, expected 2; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.28}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.22}
+trial 2: view has 3 rows, expected 3; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.22}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.19}
+trial 3: view has 4 rows, expected 4; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.29}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.25}
+trial 4: view has 5 rows, expected 5; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.25}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.23}
+trial 5: view has 6 rows, expected 6; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.24}
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.28}
+trial 6: view has 7 rows, expected 7; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.25}
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.33}
+trial 7: view has 8 rows, expected 8; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.28}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.28}
+trial 8: view has 9 rows, expected 9; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.23}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.21}
+trial 9: view has 10 rows, expected 10; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.29}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.25}
+trial 10: view has 11 rows, expected 11; copies of duplicated ids {}; missing ids []  -> ok
+    writer: {"out": [["v", "failed", "Invalid operation: Python error: ValueError: Concurrent refresh changed the view. Replan the refresh"]], "wall": 0.24}
+    writer: {"out": [["v", "refreshed", ""]], "wall": 0.22}
+
+0 of 10 trials left the view with duplicated or missing rows.
+final view version: 11  rows: 11

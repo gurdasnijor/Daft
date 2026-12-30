@@ -1,0 +1,45 @@
+pylance 15.0.0
+
+===== append =====
+round  requests  GET  LIST  PUT  fragments
+    1         6    1     2    3          2
+    2         6    1     2    3          3
+    5         6    1     2    3          6
+   10         6    1     2    3         11
+   20         6    1     2    3         21
+   30         6    1     2    3         31
+   40         6    1     2    3         41
+round 1: 6 requests. round 40: 6 requests. rows correct: yes
+
+===== merge_insert on the primary key =====
+round  requests  GET  LIST  PUT  fragments
+    1         7    2     2    3          2
+    2         8    3     2    3          3
+    5        11    6     2    3          6
+   10        16   11     2    3         11
+   20        26   21     2    3         21
+   30        36   31     2    3         31
+   40        46   41     2    3         41
+round 1: 7 requests. round 40: 46 requests. rows correct: yes
+
+===== merge_insert on the primary key, compacted every 10 rounds =====
+round  requests  GET  LIST  PUT  fragments
+    1         7    2     2    3          2
+    2         8    3     2    3          3
+    5        11    6     2    3          6
+   10        16   11     2    3          1
+   20        16   11     2    3          1
+   30        16   11     2    3          1
+   40        16   11     2    3          1
+round 1: 7 requests. round 40: 16 requests. rows correct: yes
+
+===== merge_insert on the primary key, compacted and BTREE-indexed every 10 rounds =====
+round  requests  GET  LIST  PUT  fragments
+    1         7    2     2    3          2
+    2         8    3     2    3          3
+    5        11    6     2    3          6
+   10        16   11     2    3          1
+   20        16   11     2    3          2
+   30        16   11     2    3          2
+   40        16   11     2    3          2
+round 1: 7 requests. round 40: 16 requests. rows correct: yes

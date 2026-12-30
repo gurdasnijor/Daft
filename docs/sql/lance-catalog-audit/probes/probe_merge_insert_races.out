@@ -1,0 +1,20 @@
+pylance 15.0.0
+Table starts with ids [1, 2]. Both writers read version 1.
+
+===== max_retries=0 =====
+  A adds [3]  B adds [3]  -> A committed, B CommitConflictError; rows [1, 2, 3]; latest progress tag A
+  A adds [3]  B adds [4]  -> A committed, B committed; rows [1, 2, 3, 4]; latest progress tag B
+  A adds [3]  B adds []   -> A committed, B committed; rows [1, 2, 3]; latest progress tag B
+  A adds []   B adds [3]  -> A committed, B committed; rows [1, 2, 3]; latest progress tag B
+  A adds []   B adds []   -> A committed, B committed; rows [1, 2]; latest progress tag B
+  merge_insert [3] committed, then Overwrite [1, 2, 9] CommitConflictError; rows [1, 2, 3]; latest progress tag merge
+  Overwrite [1, 2, 9] committed, then merge_insert [3] CommitConflictError; rows [1, 2, 9]; latest progress tag full
+
+===== max_retries=20 =====
+  A adds [3]  B adds [3]  -> A committed, B CommitConflictError; rows [1, 2, 3]; latest progress tag A
+  A adds [3]  B adds [4]  -> A committed, B committed; rows [1, 2, 3, 4]; latest progress tag B
+  A adds [3]  B adds []   -> A committed, B committed; rows [1, 2, 3]; latest progress tag B
+  A adds []   B adds [3]  -> A committed, B committed; rows [1, 2, 3]; latest progress tag B
+  A adds []   B adds []   -> A committed, B committed; rows [1, 2]; latest progress tag B
+  merge_insert [3] committed, then Overwrite [1, 2, 9] committed; rows [1, 2, 9]; latest progress tag full
+  Overwrite [1, 2, 9] committed, then merge_insert [3] CommitConflictError; rows [1, 2, 9]; latest progress tag full
