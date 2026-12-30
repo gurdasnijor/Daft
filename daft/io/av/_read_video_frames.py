@@ -147,6 +147,12 @@ class _VideoFramesSourceTask(DataSourceTask):
             if self.is_key_frame:
                 # https://pyav.org/docs/develop/cookbook/basics.html#saving-keyframes
                 stream.codec_context.skip_frame = "NONKEY"
+            else:
+                # https://pyav.org/docs/develop/cookbook/basics.html#threading
+                # PyAV decodes one frame at a time unless told otherwise. Frames come out
+                # later with frame threading, which costs nothing when reading a file.
+                # Keyframes alone decode no faster with it.
+                stream.codec_context.thread_type = "AUTO"
 
             sample_interval = self.sample_interval_seconds
             if sample_interval is not None and sample_interval <= 0:
