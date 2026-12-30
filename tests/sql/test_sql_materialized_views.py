@@ -107,7 +107,8 @@ def test_refresh_rebuilds_over_a_source_created_again_at_the_same_version(sess: 
     if is_lance(sess):
         assert definition(sess)["sources"] == {"home.one": "1", "home.two": "1"}
         assert sorted(definition(sess)["source_snapshots"]) == ["home.one", "home.two"]
-    sess.sql("DROP TABLE two; CREATE TABLE two AS SELECT 1 AS id, 'b' AS s")
+    sess.drop_table("two")
+    sess.sql("CREATE TABLE two AS SELECT 1 AS id, 'b' AS s")
     sess.sql("REFRESH MATERIALIZED VIEW v")
     assert rows(sess) == {"id": [1], "s": ["b"]}
     if is_lance(sess):
