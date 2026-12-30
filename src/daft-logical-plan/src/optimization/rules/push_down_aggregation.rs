@@ -34,7 +34,7 @@ impl OptimizerRule for PushDownAggregation {
             {
                 if groupby.is_empty()
                     && aggregations.len() == 1
-                    && let Some(count_mode) = is_count_expr(&aggregations[0])
+                    && let Some((count, count_mode, name)) = as_count(&aggregations[0])
                 {
                     // Only handle global aggregation with no GROUP BY and a single aggregation expression
                     match input.as_ref() {
@@ -69,9 +69,9 @@ impl OptimizerRule for PushDownAggregation {
                                         // Create new pushdown info with count aggregation
                                         let new_pushdowns = external_info
                                             .pushdowns
-                                            .with_aggregation(Some(aggregations[0].clone()));
+                                            .with_aggregation(Some(count.clone()));
 
-                                        let field = aggregations[0].to_field(&input.schema())?;
+                                        let field = count.to_field(&input.schema())?;
                                         let new_schema = Arc::new(Schema::new(vec![field]));
 
                                         let new_external_info =
@@ -83,11 +83,15 @@ impl OptimizerRule for PushDownAggregation {
                                         let new_source =
                                             LogicalPlan::Source(new_source_node).into();
                                         // Scan operators may produce partial counts over multiple scan tasks (e.g., distributed parquet reads), so we still need to sum them.
+                                        let sum: ExprRef =
+                                            Arc::new(Expr::Agg(AggExpr::Sum(count_expr(count)?)));
+                                        let sum = match name {
+                                            Some(name) => sum.alias(name.clone()),
+                                            None => sum,
+                                        };
                                         let new_aggregate = Aggregate::try_new(
                                             new_source,
-                                            vec![Arc::new(Expr::Agg(AggExpr::Sum(count_expr(
-                                                &aggregations[0],
-                                            )?)))],
+                                            vec![sum],
                                             groupby.clone(),
                                         )?
                                         .into();
@@ -111,10 +115,16 @@ impl OptimizerRule for PushDownAggregation {
     }
 }
 
-// Check if expression is count aggregation
-fn is_count_expr(expr: &ExprRef) -> Option<&CountMode> {
-    match expr.as_ref() {
-        Expr::Agg(AggExpr::Count(_, count_mode)) => Some(count_mode),
+/// The count `expr` computes, its mode, and the name the query gives the result.
+///
+/// SQL names every aggregate, so `SELECT count(*)` plans a count under an alias.
+fn as_count(expr: &ExprRef) -> Option<(&ExprRef, &CountMode, Option<&Arc<str>>)> {
+    let (count, name) = match expr.as_ref() {
+        Expr::Alias(count, name) => (count, Some(name)),
+        _ => (expr, None),
+    };
+    match count.as_ref() {
+        Expr::Agg(AggExpr::Count(_, count_mode)) => Some((count, count_mode, name)),
         _ => None,
     }
 }
@@ -186,6 +196,33 @@ mod tests {
             ))))),
         )
         .aggregate(vec![unresolved_col("a").sum()], vec![])?
+        .build();
+
+        assert_optimized_plan_eq(plan, expected)?;
+        Ok(())
+    }
+
+    #[test]
+    fn agg_count_all_under_a_name() -> DaftResult<()> {
+        // What `SELECT count(*) AS n` plans.
+        let scan_op =
+            dummy_scan_operator_for_aggregation(vec![Field::new("a", DataType::UInt64)], true);
+
+        let plan = dummy_scan_node(scan_op.clone())
+            .aggregate(
+                vec![unresolved_col("a").count(CountMode::All).alias("n")],
+                vec![],
+            )?
+            .build();
+
+        let expected = dummy_scan_node_with_pushdowns(
+            scan_op,
+            Pushdowns::default().with_aggregation(Some(Arc::new(Expr::Agg(AggExpr::Count(
+                resolved_col("a"),
+                CountMode::All,
+            ))))),
+        )
+        .aggregate(vec![unresolved_col("a").sum().alias("n")], vec![])?
         .build();
 
         assert_optimized_plan_eq(plan, expected)?;
