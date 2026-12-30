@@ -431,20 +431,22 @@ Probes on pylance 15.0.0, local disk:
 The memory catalog has no versions, so `ALTER` racing a refresh in another
 thread is not detected there.
 
-Storage requests for one pass over a source, an incremental view, an aggregate
-over that view and a manual view, counted by a local S3-compatible server
-(SeaweedFS 4.59, pylance 15.0.0). This is not a measurement of a remote object
-store. The script and its output are in
+Wall time of a refresh against a remote object store (Cloudflare R2, one
+machine, native runner, a function that sleeps one second per row; `va` reads a
+table and `vc` reads `va`). The script and its output are in
 [`benchmarking/lance_refresh_requests`](../../benchmarking/lance_refresh_requests/README.md).
 
-| Pass | Each method opened the table | One open per table |
+| Step | Each method opened the table | One open per table, versions compared before planning |
 | --- | ---: | ---: |
-| Nothing changed | 100 | 37 |
-| Nothing changed, 15 one-row refreshes later | 148 | 37 |
-| One new source row | 238 | 210 |
+| `REFRESH va`, nothing new | 5.3 s | 1.7 s |
+| `REFRESH va; REFRESH vc`, nothing new | 10.8 s | 3.5 s |
+| Scheduled pass over both, nothing new | 11.7 s | 2.7 s |
+| `REFRESH va`, three new rows | 12.1 s | 9.0 s |
+| Scheduled pass over both, three new rows each | 24.7 s | 17.6 s |
 
-A pass that does refresh a view still costs more after each refresh. That is
-not addressed here.
+A refresh that adds rows still spends about six seconds on storage requests
+beyond its function calls. Most of the remaining requests are the Lance
+connector opening the source more than once. That is not addressed here.
 
 ## Verification
 
