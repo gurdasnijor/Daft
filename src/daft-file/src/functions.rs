@@ -77,7 +77,8 @@ pub struct VideoFile;
 #[derive(FunctionArgs)]
 struct VideoFileArgs<T> {
     input: T,
-    verify: bool,
+    #[arg(optional)]
+    verify: Option<bool>,
     #[arg(optional)]
     io_config: Option<IOConfig>,
 }
@@ -98,6 +99,8 @@ impl ScalarUDF for VideoFile {
             verify,
             io_config,
         } = args.try_into()?;
+        // As in Python, files are not opened to check them unless asked.
+        let verify = verify.unwrap_or(false);
 
         // TODO(universalmind303): can we use an async stream here instead so we're not blocking on each iteration
         fn verify_file(file_ref: FileReference) -> DaftResult<FileReference> {
@@ -171,7 +174,8 @@ pub struct AudioFile;
 #[derive(FunctionArgs)]
 struct AudioFileArgs<T> {
     input: T,
-    verify: bool,
+    #[arg(optional)]
+    verify: Option<bool>,
     #[arg(optional)]
     io_config: Option<IOConfig>,
 }
@@ -192,6 +196,8 @@ impl ScalarUDF for AudioFile {
             verify,
             io_config,
         } = args.try_into()?;
+        // As in Python, files are not opened to check them unless asked.
+        let verify = verify.unwrap_or(false);
 
         // TODO(universalmind303): can we use an async stream here instead so we're not blocking on each iteration
         fn verify_file(file_ref: FileReference) -> DaftResult<FileReference> {
@@ -265,7 +271,8 @@ pub struct ImageFile;
 #[derive(FunctionArgs)]
 struct ImageFileArgs<T> {
     input: T,
-    verify: bool,
+    #[arg(optional)]
+    verify: Option<bool>,
     #[arg(optional)]
     io_config: Option<IOConfig>,
 }
@@ -286,6 +293,8 @@ impl ScalarUDF for ImageFile {
             verify,
             io_config,
         } = args.try_into()?;
+        // As in Python, files are not opened to check them unless asked.
+        let verify = verify.unwrap_or(false);
 
         fn verify_file(file_ref: FileReference) -> DaftResult<FileReference> {
             let mut daft_file =
@@ -357,7 +366,8 @@ pub struct Hdf5File;
 #[derive(FunctionArgs)]
 struct Hdf5FileArgs<T> {
     input: T,
-    verify: bool,
+    #[arg(optional)]
+    verify: Option<bool>,
     #[arg(optional)]
     io_config: Option<IOConfig>,
 }
@@ -378,6 +388,8 @@ impl ScalarUDF for Hdf5File {
             verify,
             io_config,
         } = args.try_into()?;
+        // As in Python, files are not opened to check them unless asked.
+        let verify = verify.unwrap_or(false);
 
         fn verify_file(file_ref: FileReference) -> DaftResult<FileReference> {
             let mut daft_file =
