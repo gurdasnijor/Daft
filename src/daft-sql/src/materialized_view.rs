@@ -39,6 +39,8 @@ pub(crate) struct Definition {
     pub catalog: Option<String>,
     /// The current namespace when the view was created.
     pub namespace: Vec<String>,
+    // Definitions written without scheduling settings remain manual until explicitly enabled.
+    #[serde(default)]
     pub auto_refresh_enabled: bool,
     pub auto_refresh_interval_seconds: Option<u64>,
     /// When the view last advanced, in UTC.
@@ -91,8 +93,12 @@ impl Definition {
         serde_json::to_string(self).expect("a definition holds only strings, numbers and lists")
     }
 
-    /// Reads the definition stored with `table`, if it is a materialized view.
-    pub(crate) fn load(name: &Identifier, table: &TableRef) -> SQLPlannerResult<Option<Self>> {
+    /// Keep the stored JSON for the incremental commit check. Re-serializing would
+    /// add defaults that were absent when the view was written.
+    pub(crate) fn load(
+        name: &Identifier,
+        table: &TableRef,
+    ) -> SQLPlannerResult<Option<(Self, String)>> {
         let Some(json) = table
             .properties()?
             .shift_remove(MATERIALIZED_VIEW_DEFINITION)
@@ -120,7 +126,7 @@ impl Definition {
         {
             return Err(invalid("inconsistent incremental view definition".into()));
         }
-        Ok(Some(definition))
+        Ok(Some((definition, json)))
     }
 }
 
@@ -137,6 +143,7 @@ struct Found {
     table: TableRef,
     location: TableLocation,
     definition: Definition,
+    stored: String,
 }
 
 /// Tables a refresh has already loaded, by alias-qualified name.
@@ -154,10 +161,11 @@ fn find(sess: &Session, name: &Identifier) -> SQLPlannerResult<Found> {
         None => None,
     };
     match (location, definition) {
-        (Some(location), Some(definition)) => Ok(Found {
+        (Some(location), Some((definition, stored))) => Ok(Found {
             table,
             location,
             definition,
+            stored,
         }),
         _ => invalid_operation_err!("{name} is not a materialized view"),
     }
@@ -303,6 +311,7 @@ fn refresh_one(
         table,
         definition,
         location,
+        stored,
     } = found;
     if due_only && let Some(reason) = not_due(name, &definition)? {
         return Ok(RefreshOutcome::Skipped(reason));
@@ -360,7 +369,7 @@ fn refresh_one(
             }
             _ => query.plan,
         };
-        table.publish_incremental(plan.into(), &definition.to_json(), &next.to_json(), full)?;
+        table.publish_incremental(plan.into(), &stored, &next.to_json(), full)?;
         return Ok(RefreshOutcome::Refreshed);
     }
     // Keep whatever else the table stores, and replace the definition with the rows.
@@ -755,15 +764,18 @@ pub(crate) fn refresh_all(sess: &Session, due_only: bool) -> SQLPlannerResult<Ve
             .map_err(PlannerError::from)
             .and_then(|table| {
                 loaded.insert(name.to_string(), table.clone());
-                Ok(Definition::load(&name, &table)?.map(|definition| Found {
-                    table,
-                    definition,
-                    location: TableLocation {
-                        alias: alias.clone(),
-                        catalog: catalog.clone(),
-                        ident,
-                    },
-                }))
+                Ok(
+                    Definition::load(&name, &table)?.map(|(definition, stored)| Found {
+                        table,
+                        stored,
+                        definition,
+                        location: TableLocation {
+                            alias: alias.clone(),
+                            catalog: catalog.clone(),
+                            ident,
+                        },
+                    }),
+                )
             });
         match definition {
             Ok(Some(found)) => {

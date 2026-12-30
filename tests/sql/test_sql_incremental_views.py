@@ -564,6 +564,33 @@ def test_failed_full_refresh_keeps_previous_generation(session):
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2]
 
 
+@pytest.mark.parametrize("key", [None, "id"])
+def test_lance_view_without_refresh_settings(session, key):
+    view = session.create_materialized_view("a", "SELECT id FROM src", incremental_key=key)
+    # The named-refresh release wrote neither scheduling field to Lance.
+    stored = view.definition
+    del stored["auto_refresh_enabled"]
+    del stored["auto_refresh_interval_seconds"]
+    view.table._dataset().update_schema_metadata({"daft.mv.definition": json.dumps(stored)})
+
+    session.sql("INSERT INTO src SELECT 3 AS id")
+    session.sql("CREATE MATERIALIZED VIEW IF NOT EXISTS a WITH (auto_refresh_enabled = true) AS SELECT id FROM src")
+    (result,) = session.refresh_materialized_views()
+    assert result.status == "skipped", result.detail
+    assert view.definition == stored
+    assert session.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2]
+
+    session.sql("REFRESH MATERIALIZED VIEW a")
+    assert session.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
+    session.sql("INSERT INTO src SELECT 4 AS id")
+    (result,) = session.refresh_materialized_views()
+    assert result.status == "skipped", result.detail
+    session.sql("ALTER MATERIALIZED VIEW a SET auto_refresh_enabled = true")
+    (result,) = session.refresh_materialized_views()
+    assert result.status == "refreshed", result.detail
+    assert session.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3, 4]
+
+
 def test_scheduled_refresh_across_settings_changes(session):
     s = session
     first = s.create_materialized_view(

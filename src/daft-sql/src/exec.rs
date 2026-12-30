@@ -239,7 +239,7 @@ fn execute_show_tables(
         let mut rows = vec![];
         for ident in &tables {
             let table = catalog.get_table(ident)?;
-            if let Some(definition) = Definition::load(ident, &table)? {
+            if let Some((definition, _)) = Definition::load(ident, &table)? {
                 rows.push(vec![
                     alias.clone(),
                     ident.qualifier().map(|namespace| namespace.join(".")),

@@ -164,6 +164,8 @@ for result in session.refresh_materialized_views():
     print(result.name, result.status, result.detail, result.seconds)
 ```
 
+A view written without refresh settings defaults to manual refresh. Named `REFRESH MATERIALIZED VIEW` still works. To opt an existing view into scheduled refresh, run `ALTER MATERIALIZED VIEW captions_per_video SET auto_refresh_enabled = true` with the appropriate view name. `CREATE MATERIALIZED VIEW IF NOT EXISTS` leaves existing settings unchanged.
+
 Turn it on per view, at creation or later:
 
 ```sql
