@@ -3,7 +3,7 @@
 # checkout can import local Python sources and deselect integration tests.
 set -euo pipefail
 export DAFT_RUNNER=native
-"$@" install dist/*.whl "daft-lance @ $CONNECTOR" pylance==15.0.0 pyarrow==25.0.1 lance-namespace==0.13.0 pandas pytest cloudpickle av==17.0.1 pillow==12.3.0
+"$@" install dist/*.whl "daft-lance @ $CONNECTOR" pylance==15.0.0 pyarrow==25.0.1 lance-namespace==0.13.0 pandas pytest cloudpickle requests av==17.0.1 pillow==12.3.0
 cp -R tests "$RUNNER_TEMP/"
 cp tests/integration/checkpoint/test_checkpoint_lance.py "$RUNNER_TEMP/"
 (
