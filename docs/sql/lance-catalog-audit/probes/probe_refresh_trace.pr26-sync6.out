@@ -1,0 +1,325 @@
+daft 0.7.26+pr (/workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/venv-pr26/lib/python3.12/site-packages/daft)  pylance 15.0.0  lance-namespace ?  daft_lance from /workspace/worktrees/2g2kki3l/lance-catalog-peer/.agent-files/scratch/daft-lance-sync6/daft_lance
+root: s3://audit/trace-49c60e7ea803
+
+== REFRESH clips, nothing new: 15 S3 requests, 0.19 s wall
+   versions before: src v4, clips v4, tags v4; after: src v4, clips v4, tags v4
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.table_exists        session                                                  1        3    0.02
+   clips  ns.describe_table      _get_table:184                                           1        3    0.02
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   src    ns.describe_table      _get_table:184                                           1        3    0.01
+   src    open                   version:432                                              1        2    0.01
+   src    read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.11
+   by table: clips other x2 = 6 req, 0.04 s; clips open x1 = 2 req, 0.02 s; clips transaction read x1 = 1 req, 0.00 s; src other x1 = 3 req, 0.01 s; src open x1 = 2 req, 0.01 s; src transaction read x1 = 1 req, 0.00 s
+
+== REFRESH tags, nothing new: 15 S3 requests, 0.23 s wall
+   versions before: src v4, clips v4, tags v4; after: src v4, clips v4, tags v4
+   table  call                   made by                                              calls requests  wall_s
+   tags   ns.table_exists        session                                                  1        3    0.02
+   tags   ns.describe_table      _get_table:184                                           1        3    0.02
+   tags   open                   properties:289                                           1        2    0.03
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   version:432                                              1        2    0.02
+   clips  read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.13
+   by table: tags other x2 = 6 req, 0.04 s; tags open x1 = 2 req, 0.03 s; tags transaction read x1 = 1 req, 0.00 s; clips other x1 = 3 req, 0.01 s; clips open x1 = 2 req, 0.02 s; clips transaction read x1 = 1 req, 0.00 s
+
+== ALTER both views SET auto_refresh_enabled = true: 28 S3 requests, 0.36 s wall
+   versions before: src v4, clips v4, tags v4; after: src v4, clips v5, tags v5
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.table_exists        session                                                  1        3    0.01
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   properties:289                                           1        2    0.01
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        2    0.01
+   clips  checkout_latest        _set_properties:469                                      1        1    0.00
+   clips  update_schema_metadata session                                                  1        3    0.01
+   tags   ns.table_exists        session                                                  1        3    0.02
+   tags   ns.describe_table      _get_table:184                                           1        3    0.02
+   tags   open                   properties:289                                           1        2    0.02
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             2        2    0.00
+   tags   checkout_latest        _set_properties:469                                      1        1    0.00
+   tags   update_schema_metadata session                                                  1        3    0.01
+          outside the traced calls                                                                 0    0.23
+   by table: clips other x4 = 10 req, 0.03 s; clips open x1 = 2 req, 0.01 s; clips transaction read x2 = 2 req, 0.01 s; tags other x4 = 10 req, 0.06 s; tags open x1 = 2 req, 0.02 s; tags transaction read x2 = 2 req, 0.00 s
+
+== pass over every view (due_only=False) after the ALTER, nothing new: 62 S3 requests, 0.70 s wall  result=[('clips', 'skipped', 'no source has changed since the last refresh'), ('tags', 'refreshed', '')]
+   versions before: src v4, clips v5, tags v5; after: src v4, clips v5, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   scenes ns.list_tables         session                                                  1        3    0.02
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        4    0.00
+   src    ns.describe_table      _get_table:184                                           1        3    0.01
+   src    open                   properties:289                                           1        2    0.02
+   tags   ns.describe_table      _get_table:184                                           1        3    0.00
+   tags   open                   properties:289                                           1        2    0.01
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             4        8    0.01
+   src    read_transaction       _snapshot:309                                            1        1    0.00
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.04
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.04
+   clips  open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        3    0.02
+   clips  read_transaction       _incremental_scan:330                                    1        1    0.00
+   clips  read_transaction       _incremental_scan:337                                    1        3    0.01
+   clips  open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   tags   checkout_latest        _publish_incremental:392                                 1        1    0.00
+   clips  open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.01
+          merge staged           session                                                  1        5    0.06
+   tags   commit                 session                                                  1        3    0.00
+   tags   checkout_latest        _publish_incremental:429                                 1        1    0.00
+          outside the traced calls                                                                 0    0.39
+   by table: scenes other x1 = 3 req, 0.02 s; clips other x5 = 15 req, 0.10 s; clips open x5 = 7 req, 0.05 s; clips transaction read x4 = 8 req, 0.01 s; src other x1 = 3 req, 0.01 s; src open x1 = 2 req, 0.02 s; tags other x4 = 8 req, 0.01 s; tags open x1 = 2 req, 0.01 s; tags transaction read x4 = 8 req, 0.01 s; src transaction read x1 = 1 req, 0.00 s; - other x1 = 5 req, 0.06 s
+
+== pass over every view (due_only=False) again, nothing new: 25 S3 requests, 0.15 s wall  result=[('clips', 'skipped', 'no source has changed since the last refresh'), ('tags', 'skipped', 'no source has changed since the last refresh')]
+   versions before: src v4, clips v5, tags v6; after: src v4, clips v5, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   scenes ns.list_tables         session                                                  1        3    0.01
+   clips  ns.describe_table      _get_table:184                                           1        3    0.00
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        4    0.00
+   src    ns.describe_table      _get_table:184                                           1        3    0.00
+   src    open                   properties:289                                           1        2    0.02
+   tags   ns.describe_table      _get_table:184                                           1        3    0.00
+   tags   open                   properties:289                                           1        2    0.01
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   src    read_transaction       _snapshot:309                                            1        1    0.00
+   clips  read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.08
+   by table: scenes other x1 = 3 req, 0.01 s; clips other x1 = 3 req, 0.00 s; clips open x1 = 2 req, 0.02 s; clips transaction read x3 = 5 req, 0.01 s; src other x1 = 3 req, 0.00 s; src open x1 = 2 req, 0.02 s; tags other x1 = 3 req, 0.00 s; tags open x1 = 2 req, 0.01 s; tags transaction read x1 = 1 req, 0.00 s; src transaction read x1 = 1 req, 0.00 s
+
+== scheduled pass, due views only (the default), nothing new: 25 S3 requests, 0.24 s wall  result=[('clips', 'skipped', 'no source has changed since the last refresh'), ('tags', 'skipped', 'no source has changed since the last refresh')]
+   versions before: src v4, clips v5, tags v6; after: src v4, clips v5, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   scenes ns.list_tables         session                                                  1        3    0.01
+   clips  ns.describe_table      _get_table:184                                           1        3    0.00
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        4    0.01
+   src    ns.describe_table      _get_table:184                                           1        3    0.00
+   src    open                   properties:289                                           1        2    0.01
+   tags   ns.describe_table      _get_table:184                                           1        3    0.00
+   tags   open                   properties:289                                           1        2    0.02
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   src    read_transaction       _snapshot:309                                            1        1    0.00
+   clips  read_transaction       _snapshot:309                                            1        1    0.01
+          outside the traced calls                                                                 0    0.15
+   by table: scenes other x1 = 3 req, 0.01 s; clips other x1 = 3 req, 0.00 s; clips open x1 = 2 req, 0.02 s; clips transaction read x3 = 5 req, 0.01 s; src other x1 = 3 req, 0.00 s; src open x1 = 2 req, 0.01 s; tags other x1 = 3 req, 0.00 s; tags open x1 = 2 req, 0.02 s; tags transaction read x1 = 1 req, 0.00 s; src transaction read x1 = 1 req, 0.00 s
+
+== REFRESH clips, nothing new, before compaction: 18 S3 requests, 0.19 s wall
+   versions before: src v4, clips v5, tags v6; after: src v4, clips v5, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.table_exists        session                                                  1        3    0.02
+   clips  ns.describe_table      _get_table:184                                           1        3    0.00
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        4    0.00
+   src    ns.describe_table      _get_table:184                                           1        3    0.00
+   src    open                   version:432                                              1        2    0.03
+   src    read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.11
+   by table: clips other x2 = 6 req, 0.02 s; clips open x1 = 2 req, 0.02 s; clips transaction read x2 = 4 req, 0.00 s; src other x1 = 3 req, 0.00 s; src open x1 = 2 req, 0.03 s; src transaction read x1 = 1 req, 0.00 s
+
+== REFRESH tags, nothing new, before compaction: 15 S3 requests, 0.18 s wall
+   versions before: src v4, clips v5, tags v6; after: src v4, clips v5, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   tags   ns.table_exists        session                                                  1        3    0.02
+   tags   ns.describe_table      _get_table:184                                           1        3    0.02
+   tags   open                   properties:289                                           1        2    0.02
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   clips  ns.describe_table      _get_table:184                                           1        3    0.00
+   clips  open                   version:432                                              1        2    0.01
+   clips  read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.10
+   by table: tags other x2 = 6 req, 0.04 s; tags open x1 = 2 req, 0.02 s; tags transaction read x1 = 1 req, 0.00 s; clips other x1 = 3 req, 0.00 s; clips open x1 = 2 req, 0.01 s; clips transaction read x1 = 1 req, 0.00 s
+
+== compact src: 15 S3 requests, 0.21 s wall  result=CompactionMetrics(fragments_removed=4, fragments_added=1, files_removed=4, files
+   versions before: src v4, clips v5, tags v6; after: src v6, clips v5, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     1        3    0.02
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     1        3    0.02
+   src    open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     1        1    0.01
+   src    open                   daft_lance._dataset > daft_lance.open_pinned             1        1    0.00
+          outside the traced calls                                                                 7    0.16
+   by table: src other x2 = 6 req, 0.04 s; src open x2 = 2 req, 0.02 s
+
+== compact clips: 15 S3 requests, 0.13 s wall  result=CompactionMetrics(fragments_removed=4, fragments_added=1, files_removed=4, files
+   versions before: src v6, clips v5, tags v6; after: src v6, clips v7, tags v6
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     1        3    0.01
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     1        3    0.02
+   clips  open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     1        1    0.02
+   clips  open                   daft_lance._dataset > daft_lance.open_pinned             1        1    0.00
+          outside the traced calls                                                                 7    0.08
+   by table: clips other x2 = 6 req, 0.03 s; clips open x2 = 2 req, 0.02 s
+
+== compact tags: 20 S3 requests, 0.26 s wall  result=CompactionMetrics(fragments_removed=4, fragments_added=1, files_removed=4, files
+   versions before: src v6, clips v7, tags v6; after: src v6, clips v7, tags v8
+   table  call                   made by                                              calls requests  wall_s
+   tags   ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     1        3    0.03
+   tags   ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     1        3    0.01
+   tags   open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     1        2    0.02
+   tags   open                   daft_lance._dataset > daft_lance.open_pinned             1        1    0.00
+          outside the traced calls                                                                11    0.19
+   by table: tags other x2 = 6 req, 0.04 s; tags open x2 = 3 req, 0.03 s
+
+== REFRESH clips, nothing new, first after compaction: 70 S3 requests, 0.87 s wall
+   versions before: src v6, clips v7, tags v8; after: src v6, clips v8, tags v8
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.table_exists        session                                                  1        3    0.03
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             8       17    0.05
+   clips  checkout_version       _properties:296 > _view_data_transaction:109             4        6    0.01
+   src    ns.describe_table      _get_table:184                                           1        3    0.00
+   src    open                   version:432                                              1        2    0.01
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.02
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.03
+   src    open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        2    0.01
+   src    read_transaction       _incremental_scan:330                                    1        1    0.00
+   src    read_transaction       _incremental_scan:337                                    1        3    0.00
+   src    read_transaction       _incremental_scan:342                                    1        3    0.01
+   src    checkout_version       _incremental_scan:343                                    2        4    0.01
+   src    open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   clips  checkout_latest        _publish_incremental:392                                 1        1    0.00
+   src    open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.00
+          merge staged           session                                                  1        2    0.04
+   clips  commit                 session                                                  1        3    0.02
+   clips  checkout_latest        _publish_incremental:429                                 1        1    0.00
+          outside the traced calls                                                                 0    0.59
+   by table: clips other x9 = 17 req, 0.07 s; clips open x1 = 2 req, 0.02 s; clips transaction read x8 = 17 req, 0.05 s; src other x7 = 19 req, 0.07 s; src open x5 = 6 req, 0.03 s; src transaction read x3 = 7 req, 0.01 s; - other x1 = 2 req, 0.04 s
+
+== REFRESH tags, nothing new, first after compaction: 68 S3 requests, 1.02 s wall
+   versions before: src v6, clips v8, tags v8; after: src v6, clips v8, tags v9
+   table  call                   made by                                              calls requests  wall_s
+   tags   ns.table_exists        session                                                  1        3    0.03
+   tags   ns.describe_table      _get_table:184                                           1        3    0.02
+   tags   open                   properties:289                                           1        2    0.02
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             6       11    0.03
+   tags   checkout_version       _properties:296 > _view_data_transaction:109             4        6    0.02
+   clips  ns.describe_table      _get_table:184                                           1        3    0.00
+   clips  open                   version:432                                              1        2    0.02
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.03
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.03
+   clips  open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        3    0.04
+   clips  read_transaction       _incremental_scan:330                                    1        1    0.00
+   clips  read_transaction       _incremental_scan:337                                    1        3    0.00
+   clips  read_transaction       _incremental_scan:342                                    2        6    0.02
+   clips  checkout_version       _incremental_scan:343                                    2        4    0.01
+   clips  open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   tags   checkout_latest        _publish_incremental:392                                 1        1    0.00
+   clips  open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.00
+          merge staged           session                                                  1        2    0.10
+   tags   commit                 session                                                  1        3    0.03
+   tags   checkout_latest        _publish_incremental:429                                 1        1    0.01
+          outside the traced calls                                                                 0    0.61
+   by table: tags other x9 = 17 req, 0.10 s; tags open x1 = 2 req, 0.02 s; tags transaction read x6 = 11 req, 0.03 s; clips other x7 = 19 req, 0.07 s; clips open x5 = 7 req, 0.07 s; clips transaction read x4 = 10 req, 0.02 s; - other x1 = 2 req, 0.10 s
+
+== REFRESH clips, nothing new, second after compaction: 15 S3 requests, 0.19 s wall
+   versions before: src v6, clips v8, tags v9; after: src v6, clips v8, tags v9
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.table_exists        session                                                  1        3    0.02
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   src    ns.describe_table      _get_table:184                                           1        3    0.01
+   src    open                   version:432                                              1        2    0.02
+   src    read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.11
+   by table: clips other x2 = 6 req, 0.03 s; clips open x1 = 2 req, 0.02 s; clips transaction read x1 = 1 req, 0.00 s; src other x1 = 3 req, 0.01 s; src open x1 = 2 req, 0.02 s; src transaction read x1 = 1 req, 0.00 s
+
+== REFRESH tags, nothing new, second after compaction: 15 S3 requests, 0.18 s wall
+   versions before: src v6, clips v8, tags v9; after: src v6, clips v8, tags v9
+   table  call                   made by                                              calls requests  wall_s
+   tags   ns.table_exists        session                                                  1        3    0.01
+   tags   ns.describe_table      _get_table:184                                           1        3    0.02
+   tags   open                   properties:289                                           1        2    0.03
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             1        1    0.00
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   version:432                                              1        2    0.01
+   clips  read_transaction       _snapshot:309                                            1        1    0.00
+          outside the traced calls                                                                 0    0.11
+   by table: tags other x2 = 6 req, 0.03 s; tags open x1 = 2 req, 0.03 s; tags transaction read x1 = 1 req, 0.00 s; clips other x1 = 3 req, 0.01 s; clips open x1 = 2 req, 0.01 s; clips transaction read x1 = 1 req, 0.00 s
+
+== REFRESH clips, 1 new row: 45 S3 requests, 0.66 s wall
+   versions before: src v7, clips v8, tags v9; after: src v7, clips v9, tags v9
+   table  call                   made by                                              calls requests  wall_s
+   clips  ns.table_exists        session                                                  1        3    0.02
+   clips  ns.describe_table      _get_table:184                                           1        3    0.02
+   clips  open                   properties:289                                           1        2    0.02
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        2    0.01
+   src    ns.describe_table      _get_table:184                                           1        3    0.01
+   src    open                   version:432                                              1        2    0.02
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.02
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.02
+   src    open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        3    0.02
+   src    read_transaction       _incremental_scan:330                                    1        1    0.00
+   src    read_transaction       _incremental_scan:337                                    1        3    0.01
+   src    open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   clips  checkout_latest        _publish_incremental:392                                 1        1    0.00
+   src    open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.01
+          merge staged           session                                                  1        4    0.09
+   clips  commit                 session                                                  1        3    0.03
+   clips  checkout_latest        _publish_incremental:429                                 1        1    0.00
+          outside the traced calls                                                                 0    0.37
+   by table: clips other x5 = 11 req, 0.07 s; clips open x1 = 2 req, 0.02 s; clips transaction read x2 = 2 req, 0.01 s; src other x5 = 15 req, 0.05 s; src open x5 = 7 req, 0.05 s; src transaction read x2 = 4 req, 0.01 s; - other x1 = 4 req, 0.09 s
+
+== REFRESH tags, 1 new row: 45 S3 requests, 0.73 s wall
+   versions before: src v7, clips v9, tags v9; after: src v7, clips v9, tags v10
+   table  call                   made by                                              calls requests  wall_s
+   tags   ns.table_exists        session                                                  1        3    0.03
+   tags   ns.describe_table      _get_table:184                                           1        3    0.02
+   tags   open                   properties:289                                           1        2    0.02
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             2        2    0.01
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   version:432                                              1        2    0.02
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.02
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.04
+   clips  open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        3    0.02
+   clips  read_transaction       _incremental_scan:330                                    1        1    0.00
+   clips  read_transaction       _incremental_scan:337                                    1        3    0.01
+   clips  open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   tags   checkout_latest        _publish_incremental:392                                 1        1    0.01
+   clips  open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.00
+          merge staged           session                                                  1        4    0.09
+   tags   commit                 session                                                  1        3    0.02
+   tags   checkout_latest        _publish_incremental:429                                 1        1    0.01
+          outside the traced calls                                                                 0    0.40
+   by table: tags other x5 = 11 req, 0.08 s; tags open x1 = 2 req, 0.02 s; tags transaction read x2 = 2 req, 0.01 s; clips other x5 = 15 req, 0.06 s; clips open x5 = 7 req, 0.05 s; clips transaction read x2 = 4 req, 0.01 s; - other x1 = 4 req, 0.09 s
+
+== scheduled pass, due views only (the default), 1 new row: 83 S3 requests, 1.56 s wall  result=[('clips', 'refreshed', ''), ('tags', 'refreshed', '')]
+   versions before: src v8, clips v9, tags v10; after: src v8, clips v10, tags v11
+   table  call                   made by                                              calls requests  wall_s
+   scenes ns.list_tables         session                                                  1        3    0.03
+   clips  ns.describe_table      _get_table:184                                           1        3    0.01
+   clips  open                   properties:289                                           1        2    0.03
+   clips  read_transaction       _properties:296 > _view_data_transaction:108             2        2    0.01
+   src    ns.describe_table      _get_table:184                                           1        3    0.01
+   src    open                   properties:289                                           1        2    0.03
+   tags   ns.describe_table      _get_table:184                                           1        3    0.01
+   tags   open                   properties:289                                           1        2    0.04
+   tags   read_transaction       _properties:296 > _view_data_transaction:108             2        2    0.01
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.03
+   src    ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.05
+   src    open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        3    0.02
+   src    read_transaction       _incremental_scan:330                                    1        1    0.00
+   src    read_transaction       _incremental_scan:337                                    1        3    0.00
+   src    open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   clips  checkout_latest        _publish_incremental:392                                 1        1    0.01
+   src    open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.00
+          merge staged           session                                                  2       10    0.20
+   clips  commit                 session                                                  1        3    0.03
+   clips  checkout_latest        _publish_incremental:429                                 1        1    0.01
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.resolve_namespace_table     2        6    0.05
+   clips  ns.describe_table      daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        6    0.05
+   clips  open                   daft_lance.construct_lance_dataset_handle > daft_lance.open_dataset     2        3    0.03
+   clips  read_transaction       _incremental_scan:330                                    1        1    0.00
+   clips  read_transaction       _incremental_scan:337                                    1        2    0.01
+   clips  open                   daft_lance.read_lance_changes > daft_lance.open_pinned     1        1    0.00
+   tags   checkout_latest        _publish_incremental:392                                 1        1    0.00
+   clips  open                   daft_lance._lance_delta_factory_function > daft_lance.open_pinned     1        1    0.01
+   tags   commit                 session                                                  1        3    0.03
+   tags   checkout_latest        _publish_incremental:429                                 1        1    0.01
+          outside the traced calls                                                                 0    0.86
+   by table: scenes other x1 = 3 req, 0.03 s; clips other x8 = 20 req, 0.15 s; clips open x5 = 7 req, 0.07 s; clips transaction read x4 = 5 req, 0.02 s; src other x5 = 15 req, 0.08 s; src open x5 = 7 req, 0.06 s; tags other x4 = 8 req, 0.05 s; tags open x1 = 2 req, 0.04 s; tags transaction read x2 = 2 req, 0.01 s; src transaction read x2 = 4 req, 0.01 s; - other x2 = 10 req, 0.20 s
+
+rows: {'src': 6, 'clips': 6, 'tags': 6}
