@@ -70,7 +70,7 @@ session.drop_materialized_view("frame_captions")
 
 ## Incremental refresh on Lance tables
 
-Use `incremental_key` to process new keys from one append-only source. Both the source and the view must belong to the same Lance directory catalog. Use a local POSIX directory or an S3-compatible root. This option requires the native runner and a [connector that supports transaction properties](https://github.com/gurdasnijor/daft-lance/pull/2).
+Use `incremental_key` to evaluate only the rows added to one append-only source since the last refresh. Both the source and the view must belong to the same Lance directory catalog. Use a local POSIX directory or an S3-compatible root. This option requires the native runner and a connector with `read_lance_changes`.
 
 ```sql
 CREATE MATERIALIZED VIEW labelled WITH (incremental_key = 'id') AS
@@ -79,17 +79,19 @@ REFRESH MATERIALIZED VIEW labelled;
 REFRESH MATERIALIZED VIEW labelled FULL;
 ```
 
-Choose a stable, unique source key. Every input key counts as processed even when the filter drops its row. A repeated key in a later batch is skipped. Repeated keys within one batch can both be evaluated. Changing the UDF implementation or filter inputs may require an explicit rebuild.
+`incremental_key` names a column of both the source and the view. It is the view's primary key: Daft declares it as the view table's [Lance primary key](https://lance.org/format/table/#unenforced-primary-key), so it cannot be null, and the view keeps one row per key. A source row whose key the view already holds is evaluated and then not added. Two rows with the same new key in one refresh are both added. Changing the UDF implementation or filter inputs may require an explicit rebuild.
 
-Daft pins the source version and records its transaction identity. On tables with stable row IDs it reads only the new version range. Otherwise it scans the pinned snapshot. Both paths filter previously processed keys in memory before evaluating the query. An unchanged source skips the write. When the source advances but the filter yields no rows, Daft commits the new source position with no new data fragments.
+The source must have Lance [stable row IDs](https://lance.org/format/table/row_id_lineage/#enabling-stable-row-ids). Every table this catalog creates has them. A table created elsewhere needs `enable_stable_row_ids=True` when it is created: a later write does not enable them. A table without them is refused as an incremental source. Lance documents a migration for an existing table (`Dataset::migrate_to_stable_row_ids` in its Rust API), which PyLance 15.0.0 does not expose.
 
-The first population and `FULL` collect the result before publication, using a new generation of keys. An incremental append keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest append.
+Daft pins the source version and records its transaction identity. A refresh asks Lance for the rows added between the version the view last read and the pinned one, and evaluates the query on those rows only. An unchanged source skips the write. When the source advances but the filter yields no rows, Daft commits the new source position with no new data fragments.
 
-Refresh dependencies in order. An upstream scheduling change preserves the rows. Between refreshes, index creation and ordinary compaction preserve the processed keys. A rebuild, update or delete stops downstream incremental refresh, even when followed by compaction. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
+A refresh adds its rows and its progress to the view in one Lance commit. The first population and `FULL` collect the result before publication and start a new generation. An incremental refresh keeps the generation and stores the current definition in its Lance transaction. Use `view.definition` or `table.properties()` to read the current progress. The Arrow schema metadata alone may lag behind the latest refresh.
+
+Refresh dependencies in order. An upstream scheduling change preserves the rows. Between refreshes, index creation and ordinary compaction of the source or the view preserve the progress. A rebuild, update or delete stops downstream incremental refresh, even when followed by compaction. Use `FULL` deliberately after checking the source. Joins, aggregation, ordering, limits and windows require a regular view.
 
 ### S3-compatible catalogs
 
-Set Daft's [default IO configuration](https://github.com/Eventual-Inc/Daft/blob/865feff8cc479360afa5deed1645cd1338c07e29/daft/context.py#L161-L196) when constructing the catalog. The catalog keeps that configuration for table access and checkpointing. Daft converts it to Lance storage options. Pass only the root for the directory namespace and keep connection settings out of SQL.
+Set Daft's [default IO configuration](https://github.com/Eventual-Inc/Daft/blob/865feff8cc479360afa5deed1645cd1338c07e29/daft/context.py#L161-L196) when constructing the catalog. The catalog keeps that configuration for table access. Daft converts it to Lance storage options. Pass only the root for the directory namespace and keep connection settings out of SQL.
 
 ```python
 import daft
@@ -108,17 +110,16 @@ with daft.Session() as session:
     results = session.refresh_materialized_views()
 ```
 
-Existing Lance-only `storage.*` options can diverge from Daft's checkpoint configuration. For incremental views, configure storage through the same `IOConfig` each time the catalog is attached.
-
-**Use one writer per view on object storage.** Serialize manual refreshes, scheduled refreshes and settings changes in the caller. S3 has no file lock. Two concurrent appends can both succeed, producing duplicate output or stale progress. The version checks alone cannot exclude a competing writer. A retry after a completed write uses the stored progress. Keep permission to list, read and write the checkpoint prefix under the catalog root.
+**Two refreshes of one view at the same time.** Lance accepts one. The other fails with "Concurrent refresh changed the view" and adds nothing, whether it lost before evaluating its rows or at its commit. Run it again, or leave it to the next scheduled pass. A settings change (`ALTER`) racing a refresh on object storage is not covered by this: serialize those in the caller.
 
 ### Recovery and storage
 
-- Keep `.daft-checkpoints/<generation>` at the catalog root with the table. Losing this state can lose the history of processed keys. Old and abandoned generations currently require manual cleanup once no live view or operation references them.
+- A refresh keeps no state outside the view. A refresh that stops before its commit leaves the view and its progress unchanged, and the next refresh evaluates the same rows again. The data files it had written stay unreferenced until Lance's own cleanup of old versions removes them.
+- A view created by an earlier build has no primary key and kept its progress in `.daft-checkpoints/<generation>` at the catalog root. Its next refresh asks for `REFRESH MATERIALIZED VIEW ... FULL` once. After that the `.daft-checkpoints` directory is unused and can be deleted.
 - Keep every source version from the last recorded source position until the next refresh succeeds. Pruning a required version stops the refresh before any UDF runs. Restore access or deliberately rebuild with `FULL`, which evaluates the whole input.
 - Preserve Lance transaction history between refreshes. Stop and inspect the table if its latest transaction cannot supply progress. External writers, concurrent DDL and table maintenance during a refresh are unsupported.
 - On local POSIX directories an advisory lock also coordinates refresh and ALTER. All writers must respect the lock.
-- A failed UDF can run again on retry. Checkpointing cannot guarantee exactly-once execution of external services.
+- A failed UDF can run again on retry, and so can one whose refresh lost a race. Nothing guarantees exactly-once execution of external services.
 ## Scheduled refresh
 
 You can enable both options together. Here the first run computes labels for all qualifying rows. On later scheduled runs, only new source keys reach the query.

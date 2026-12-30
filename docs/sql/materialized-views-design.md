@@ -175,6 +175,17 @@ A definition names catalogs by their session alias. A view written under alias
 
 ## Incremental refresh
 
+> **Superseded in part.** This section describes the first design, which kept
+> the keys a view had processed in a Daft checkpoint store under
+> `.daft-checkpoints/<generation>`. That store is no longer used. A refresh now
+> reads the rows Lance reports as added since the source version the view last
+> read (the source must have stable row IDs), and adds them to the view with
+> `merge_insert` on the view's Lance primary key, in one commit that also
+> records the new source version. See
+> [the statement reference](statements/materialized_view.md#incremental-refresh-on-lance-tables)
+> for the behaviour and [the audit](https://github.com/gurdasnijor/Daft/pull/18) for the
+> measurements behind the change. The text below is kept for its reasoning.
+
 A full rebuild re-runs every UDF over every source row. For a view that
 captions or embeds rows with a model, that cost is the reason to have the view
 at all. Daft's checkpoint support (`daft.CheckpointStore`, already in this
