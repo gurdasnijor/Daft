@@ -1,4 +1,5 @@
 mod dashboard;
+mod modal;
 mod progress_bar;
 pub mod ray;
 use std::{collections::HashMap, sync::Arc};
@@ -236,6 +237,7 @@ impl_bincode_py_state_serialization!(PyDistributedPhysicalPlan);
 #[pyclass(module = "daft.daft", name = "DistributedPhysicalPlanRunner", frozen)]
 struct PyDistributedPhysicalPlanRunner {
     runner: Arc<PlanRunner<RaySwordfishWorker>>,
+    modal: bool,
 }
 
 #[pymethods]
@@ -254,6 +256,16 @@ impl PyDistributedPhysicalPlanRunner {
         )?);
         Ok(Self {
             runner: Arc::new(PlanRunner::new(worker_manager)),
+            modal: false,
+        })
+    }
+
+    #[staticmethod]
+    fn from_modal(handle: Py<PyAny>, max_concurrency: u32) -> PyResult<Self> {
+        let workers = Arc::new(modal::ModalWorkerManager::new(handle, max_concurrency)?);
+        Ok(Self {
+            runner: Arc::new(PlanRunner::new(workers)),
+            modal: true,
         })
     }
 
@@ -263,6 +275,9 @@ impl PyDistributedPhysicalPlanRunner {
         plan: &PyDistributedPhysicalPlan,
         psets: HashMap<String, Vec<RayPartitionRef>>,
     ) -> PyResult<PythonPartitionRefStream> {
+        if self.modal {
+            modal::validate(plan.plan.logical_plan())?;
+        }
         let psets = psets
             .into_iter()
             .map(|(k, v)| {
