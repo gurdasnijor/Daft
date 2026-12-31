@@ -48,6 +48,38 @@ def test_lance_checkpoint_retry(tmp_path, stop_before_commit):
         assert lance.dataset(target).to_table().to_pydict() == {"id": [1, 2]}
         assert not store.get_checkpointed_files()
 
+    # Emulate retirement of this completed batch. A delayed retry should
+    # find the key on the destination and never run the source pipeline.
+    (tmp_path / "checkpoints").rename(tmp_path / "retired")
+    fresh = daft.CheckpointStore(path)
+    result = read(fresh).write_lance(target, mode="append", checkpoint=daft.IdempotentCommit(fresh, "batch"))
+    assert result.to_pydict()["version"] == [2]
+    assert not fresh.list_checkpoints()
+    assert lance.dataset(target).count_rows() == 2
+
+
+def test_checkpoint_broadcast_preserves_staging(tmp_path):
+    """Inspect both physical plans without starting a cluster."""
+    import json
+
+    import lance
+
+    from daft.context import get_context
+    from daft.daft import DistributedPhysicalPlan
+
+    source = tmp_path / "source.lance"
+    lance.write_dataset(pa.table({"id": [1, 2]}), source)
+    store = daft.CheckpointStore((tmp_path / "checkpoints").as_uri())
+    frame = daft.read_lance(source, checkpoint=daft.CheckpointConfig(store, on="id"))
+    config = get_context().daft_execution_config
+    builder = frame._builder.optimize(config)
+    plan = DistributedPhysicalPlan.from_logical_plan_builder(builder._builder, "checkpoint", config)
+    ray = json.loads(plan.repr_json({}))
+    modal = json.loads(plan.repr_json({}, broadcast_checkpoint_keys=True))
+    assert ray["type"] == modal["type"] == "StageCheckpointKeys"
+    assert ray["children"][0]["type"] == "KeyFilteringJoin"
+    assert modal["children"][0]["type"] == "BroadcastJoin"
+
 
 @pytest.mark.parametrize("filter_first_batch", [False, True])
 def test_lance_checkpoint_new_batch(tmp_path, filter_first_batch):
