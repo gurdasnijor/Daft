@@ -81,6 +81,48 @@ def test_checkpoint_broadcast_preserves_staging(tmp_path):
     assert modal["children"][0]["type"] == "BroadcastJoin"
 
 
+def test_lance_checkpoint_scoped_to_one_version_range(tmp_path):
+    """A later append should need only the source interval and its own store."""
+    import daft_lance
+    import lance
+
+    from daft.io._checkpoint import attach_checkpoint
+
+    if not hasattr(daft_lance, "read_lance_changes"):
+        pytest.skip("Requires the connector's change reader")
+
+    source = tmp_path / "source.lance"
+    target = tmp_path / "target.lance"
+    schema = pa.schema([("id", pa.int64())])
+    lance.write_dataset(schema.empty_table(), source, enable_stable_row_ids=True)
+    lance.write_dataset(schema.empty_table(), target)
+    for version in (2, 3):
+        lance.write_dataset(pa.table({"id": [version]}), source, mode="append")
+
+    def append(version):
+        batch = f"v{version - 1}-v{version}"
+        store = daft.CheckpointStore((tmp_path / batch).as_uri())
+        rows = daft_lance.read_lance_changes(source, begin_version=version - 1, end_version=version)
+        config = daft.CheckpointConfig(store, on="id")
+        added = daft.DataFrame(attach_checkpoint(rows._builder, config)).select("id")
+        added.write_lance(
+            target,
+            mode="append",
+            checkpoint=daft.IdempotentCommit(store, batch),
+            transaction_properties={"source-version": str(version)},
+        )
+        assert not store.get_checkpointed_files()
+
+    append(2)
+    (tmp_path / "v1-v2").rename(tmp_path / "retired")
+    append(3)
+    append(2)  # a delayed retry must not append again or move progress backwards
+    result = lance.dataset(target)
+    assert result.version == 3
+    assert sorted(result.to_table()["id"].to_pylist()) == [2, 3]
+    assert result.read_transaction(3).transaction_properties["source-version"] == "3"
+
+
 @pytest.mark.parametrize("filter_first_batch", [False, True])
 def test_lance_checkpoint_new_batch(tmp_path, filter_first_batch):
     import lance

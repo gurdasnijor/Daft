@@ -16,6 +16,8 @@ sequenceDiagram
     D->>R: Publish a single version after all tasks succeed
 ```
 
+The [checkpointed append](#checkpoint-an-append) adds recovery between attempts while keeping the same publication boundary.
+
 ## Run the append check
 
 [verify.py](verify.py) writes four small Parquet inputs, creates a Lance dataset, fails one append deliberately and retries in the same process. It checks every row in three snapshots and compares the data file paths before and after a nullable column is added. The check requires a new disposable prefix. Remove that prefix afterwards, including any files left by the failed write.
@@ -61,14 +63,82 @@ with app.run(environment_name="dev"):
 
 For the local comparison use another fresh prefix and process. Replace the image and app setup with `daft.set_runner_native(num_threads=2)` and `verify(root, storage, io)`.
 
+## Checkpoint an append
+
+This runner uses [Daft checkpointing](https://docs.daft.ai/en/stable/use-case/checkpointing/#how-checkpointing-works). A completed task records both its input keys and its staged file references. A reader sees the old Lance version until the whole append commits. A replacement driver can recover those files from the store even when the old workers have stopped.
+
+```mermaid
+sequenceDiagram
+    participant D as Driver
+    participant C as Daft checkpoint store
+    participant W as Modal workers
+    participant L as Lance
+    D->>C: Read completed keys for this batch
+    D->>W: Send scan tasks and completed keys
+    W->>W: Filter keys before the UDF
+    W->>L: Write fragments
+    W->>C: Seal task keys and file references
+    Note over D,L: After a crash, repeat the same batch from the top
+    D->>C: Get completed files across attempts
+    D->>L: One append with a stable commit ID
+    D->>C: Mark checkpoints committed
+```
+
+**Keep progress and retries separate.** A batch is a fixed set of inputs, transformation and destination. Choose a fresh store path and commit ID per batch. Keep both unchanged on retry, including after a process restart. Pin the input version. A subsequent batch must read only its own inputs. Reusing a full source snapshot with an empty store reprocesses older rows. Use one writer per destination. A commit ID lets a retry recognize a successful append while its transaction is retained. It does not arbitrate simultaneous writers.
+
+Using the setup above, in a fresh process substitute the following for the last `with app.run` block. The source and empty target must already exist. This example reads a complete first batch of unique integer IDs at version 1. The target has `id: int64` and `score: int64` columns.
+
+```python
+@daft.func(return_dtype=daft.DataType.int64())
+def score(i: int) -> int:
+    return i + 1
+
+with app.run(environment_name="dev"):
+    daft.set_runner_modal(worker, max_concurrency=2)
+    batch = "scores-initial-v1"
+    store = daft.CheckpointStore(f"{root}/checkpoints/{batch}", io_config=io)
+    source = daft.read_lance(
+        f"{root}/input.lance", version=1, io_config=io,
+        checkpoint=daft.CheckpointConfig(store, on="id"),
+    )
+    source.with_column("score", score(source["id"])).write_lance(
+        f"{root}/scores.lance", mode="append", io_config=io,
+        checkpoint=daft.IdempotentCommit(store, batch),
+    )
+```
+
+**Retention is explicit.** Daft marks the records committed and keeps their keys. After the writer has stopped, confirm the matching commit in the destination, reconcile any pending file references and retire only that batch's checkpoint prefix. Preserve the prefix while the outcome is unknown. Cleanup in the experiment was a separate operation. There is no automatic deletion in this runner.
+
+### What the runner changes
+
+[Daft's optimizer](../../src/daft-logical-plan/src/optimization/rules/rewrite_checkpoint_source.rs#L144-L221) already inserts the filter that skips completed keys and the operator that records new keys. On Ray, [actors hold the filter](../../daft/execution/key_filtering_join/bridge.py#L29-L63). For Modal, the [physical planner](../../src/daft-distributed/src/pipeline_node/join/translate_join.rs#L31-L40) uses Daft's broadcast anti join. Each scan task receives the completed keys for this batch alongside its scan inputs. Daft executes the filter, UDF and sink on the worker. [The existing Lance sink](https://github.com/gurdasnijor/daft-lance/blob/7e500f3372ac4bb5fc29090f65ba45c18ffb0820/daft_lance/lance_data_sink.py#L778-L845) recovers staged files and commits the append. [Integration checks](../../tests/integration/checkpoint/test_checkpoint_lance.py) cover retry after retirement and the two physical plans.
+
+The completed key set must fit in driver and worker memory. It travels to every scan task. Use this path for bounded batches. A task interrupted before its checkpoint can repeat its UDF and leave an unreferenced file. There is no automatic replacement driver or guarantee of exactly one invocation.
+
+**SQL boundary.** This is the DataFrame checkpoint API. The experimental SQL per-key writer and custom scan were removed. The SQL catalog keeps its [source-version and keyed merge behavior](../../daft/catalog/__lance.py#L409-L458). The append sink assumes a single writer and accepts duplicate keys across distinct input batches. Wiring it into SQL without addressing those differences would reintroduce the [concurrent refresh failure](../../docs/sql/lance-catalog-audit.md#1-two-refreshers-of-one-incremental-view-on-s3-duplicate-rows-silently). An integration must also resume the same pinned source interval after a crash, handle changes to the view definition, and preserve the current source progress on failed writes. No SQL recovery guarantee follows from this test.
+
+### Checkpoint experiments, 31 December 2026 UTC
+
+**Reference.** Ran the same checkpoint API in the fork on native and Ray 2.59.0. Both used local files, 100 integer IDs in ten fragments and a scalar UDF with a separate marker per call. I ran the writer stage and deliberately discarded the returned metadata before finalizing, following the [Lance recovery test](../../tests/integration/checkpoint/test_checkpoint_lance.py#L15-L55). Both targets remained at v1 with zero rows and ten staged files. Retrying and then repeating the append produced one new version with all 100 expected rows and zero new UDF calls. Native sealed one checkpoint at the end. Ray sealed ten. After recovery, the stores still listed two and twenty records respectively. This check isolates file recovery and bypasses a hard shutdown. Ray ran in a network-isolated two-CPU Modal container (`ap-1mDSXHPLCmYlGIe5p7jzag`). Launch including the build took 61.747 s and the app finished at 87.663 s. It logged local network discovery warnings, a Lance fork warning and a blocking Ray call warning.
+
+**Modal on R2.** Created an empty target and one pinned source v1 on a disposable prefix. The driver on ms01 used two one-CPU workers and the existing Lance checkpointed append. The UDF wrote a uniquely named audit object for every invocation and returned 256 KiB of deterministic pseudorandom bytes. A separate observer watched `CheckpointStore.list_checkpoints()` and sent SIGKILL to the Python driver after observing at least half the tasks checkpointed. The whole app then stopped. I read IDs directly from the checkpointed Lance fragments and verified the destination was still empty. A fresh app and process retried the same append. A third process repeated it. I checked each output byte, every ID, the commit marker and the invocation log. Times below include audit writes and uncontrolled regional placement. The app launches include image builds when required.
+
+- **12 inputs, four tasks.** Apps `ap-2vwf5yVe1eTjro5SUtgQR5` and `ap-xLeIMnmduUyUpYzug9ctwr`. Launches took 2.185 and 2.158 s. Killed at 11.747 s after observing two checkpoints. One more completed during shutdown. Afterward, nine inputs were recoverable and none ran again. Three unfinished calls repeated. The retry took 16.812 s and a further repeat 2.212 s. V2 contained all 12 rows. One unreferenced data file remained.
+- **First 100 inputs, ten tasks.** Apps `ap-kvGYP3Ay88dod70s4vxJYE` and `ap-RMeb0HTNZ5fKgjh71hkqHd`. Launches took 2.102 and 2.120 s. Killed at 47.300 s with 50 inputs checkpointed. The retry took 53.145 s and a further repeat 2.620 s. All 50 checkpointed inputs were skipped. Ten calls from interrupted tasks repeated. All 100 rows matched, ten fragments became visible together at v2 and no unreferenced data files remained. **A cancelled worker logged a fatal `PyGILState_Release` error during Python shutdown.** The adapter subsequently moved native stream finalization into a `finally` block.
+- **Retirement.** After verifying v2, the commit ID, no pending file references and all 15 checkpoint records marked committed, I removed the 42 objects (25,261 bytes) under just that batch's prefix. A new process repeated the append with an empty store and an unstarted Function. The [pre-check](../../daft/dataframe/dataframe.py#L2558-L2578) returned v2 in 1.761 s, with no dispatch, extra UDF calls or new checkpoint records.
+- **Next source version.** Added five IDs and bound the connector's `read_lance_changes` for (v1, v2] to a new store with the fork's internal `attach_checkpoint` helper. Used a fresh commit ID and included the input version as a transaction property. App `ap-QBhIU5Doezn5tyNvMp2Lw6` launched in 1.989 s. The append took 16.497 s and the repeat 2.374 s. Only the five added inputs ran. The result was v3 with 105 rows and source v2 recorded. The [delta reader](https://github.com/gurdasnijor/daft-lance/blob/7e500f3372ac4bb5fc29090f65ba45c18ffb0820/daft_lance/lance_delta.py#L120-L136) emits one task for this whole interval. Checkpoint granularity follows tasks, so larger ranges still need partitioning for partial recovery.
+- **Repeat after the stream cleanup change, 100 inputs.** Apps `ap-sBRWD4BQqTR2KzUiLYdJuA` and `ap-ilUA2gjQ8ZCPUQoI2SlN2r` launched in 32.759 s including the image build and 2.113 s cached. The observer saw six checkpoints and killed the driver at 43.578 s. Seven had completed by shutdown. The retry took 43.556 s and the subsequent no-work attempt 2.462 s. The audit counted 70 calls before shutdown and 30 afterward. All 100 IDs and 26,214,400 output bytes matched. The target went from empty v1 to v2 with ten fragments. The runner logs captured 49,467 reply bytes across the two apps. The destination stored 3,548 metadata bytes and the checkpoint prefix still held 44 objects (25,181 bytes) before cleanup. The client timed out waiting for final app logs. Fetching the saved logs separately showed one cancellation and no recurrence of the fatal Python error. One successful repeat does not establish reliable shutdown.
+
+The first trials used [fc90fd044](https://github.com/gurdasnijor/Daft/commit/fc90fd044e14603344c75fc1c69eead869721c14). The repeat used [62701e988](https://github.com/gurdasnijor/Daft/commit/62701e988f001742bd58cd8fc088dd84769d4453), CI merge `f44e6d1f47d5558caa34591b7373bdf6df0c801d`. Both used the connector and library versions in the setup above. All eight checkpoint apps stopped with zero tasks. Their reported cost was $0.01335457. Cleanup removed 42 checkpoint objects during the test, then all 370 remaining objects. The final listing was empty. These are CPU component tests. They bypass SQL scheduling, the viewer and all GPU work. They do not establish a speedup over the [previous per-key experiment](https://github.com/gurdasnijor/Daft/blob/6d9a14cf7b9770323a917b820ef8753e251284d4/examples/modal/README.md#recovering-a-keyed-sql-refresh), which used one source fragment, different payloads and a different shutdown sequence.
+
 ## Scope
 
 - Only trusted code may call the worker. The plans and results use Python pickle. The runner checks the version string, which can be shared by multiple PR wheels. Verify the exact wheel on both sides.
-- The client owns the app, image, resource limits and credentials. The driver owns scheduling and finalization. Losing it can leave uncommitted files. There is no durable job record, automatic reconciliation, per-key publication or guarantee against duplicate work. Calls already in flight can still finish after another call fails.
+- The client owns the app, image, resource limits and credentials. The driver owns scheduling and finalization. Calls already in flight can still finish after another call fails. Only a checkpointed write tracks completed files across attempts.
 - [The worker manager](../../src/daft-distributed/src/python/modal.rs) describes one pool with a per-query concurrency limit. [The Python adapter](../../daft/runners/modal_runner.py) reuses Daft's existing task and partition wrappers. Their Ray-prefixed names remain. Neither Ray nor an application-specific package is required.
-- Independent CPU scans only. Joins, shuffles, limits, aggregates, actor UDFs, checkpoints and in-memory input plans are outside this spike. File paths must be accessible on the workers. Keep task replies small. The 16 MiB limit per reply leaves the total driver memory unbounded.
+- Independent CPU scans and the optimizer's checkpoint filter only. General joins, shuffles, limits, aggregates, actor UDFs and in-memory input plans are outside this spike. File paths must be accessible on the workers. Keep task replies small. The 16 MiB limit per reply leaves the total driver memory unbounded.
 
-## Measurements on 31 December 2026 UTC
+## Earlier ordinary writes on 31 December 2026 UTC
 
 This was a CPU component test of commit [3a83a4386](https://github.com/gurdasnijor/Daft/commit/3a83a4386c58daf7e08e66af4fa095f465ae80c7). Both sides ran the Linux CI wheel built from merge commit `7a6ced0923852c716ad50c95dd8f8d62b15f4650`, SHA-256 `868bdf1b6abdecaba4c06bc83ab19cdbe3ee9936fc45e699bc94e879b5c16e6b`. Native ran with two threads on ms01. The distributed driver ran on ms01 with two one-CPU, 2,048 MiB Modal containers. We used a new disposable R2 prefix, ephemeral credentials and no Ray installation. We did not run models, a hosted client, a deployment or a driver restart.
 
