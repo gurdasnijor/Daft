@@ -13,6 +13,8 @@ REFRESH MATERIALIZED VIEW <name> [FULL]
 
 ALTER MATERIALIZED VIEW <name> SET <setting> = <value> [, ...]
 
+ALTER MATERIALIZED VIEW <name> AS <query>
+
 DROP MATERIALIZED VIEW [IF EXISTS] <name> [, ...]
 
 SHOW MATERIALIZED VIEWS [ {FROM|IN} <catalog>[.<namespace>] ] [ LIKE <pattern> ]
@@ -213,7 +215,20 @@ Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for
 
 **Names keep their meaning.** The view stores the query text along with the current catalog and namespace at creation. A refresh resolves unqualified names against those, whatever `USE` is in effect. The refreshing session must attach the same catalogs under the same names, and the same functions. Only function names are stored, so a refresh uses whatever function the session has attached under each name.
 
-**The columns are fixed.** If the query would now produce different columns or types, for example because a source table changed, the refresh fails and names the columns. Create a view under a new name to change them.
+**The columns are fixed.** If the query would now produce different columns or types, for example because a source table changed, the refresh fails and names the columns. `ALTER ... AS` refuses such a query too. Create a view under a new name to change them.
+
+**The query can be replaced, and the rows stay.** `ALTER MATERIALIZED VIEW <name> AS <query>` stores a new query and runs nothing: no function is called and no row is read or written. Use it when a change to the query would not change the rows the view already holds, for example a renamed function, a rewritten join or a filter that only affects new rows, and dropping the view would mean paying for every row again.
+
+```sql
+ALTER MATERIALIZED VIEW frame_captions
+AS SELECT frame_id, caption_v2(image) AS caption FROM frames;
+```
+
+- **You declare the stored rows are right.** The view keeps the rows the old query computed, and Daft does not check them against the new one. To compute them again, run `REFRESH MATERIALIZED VIEW <name> FULL` for a view with `incremental_key`, or `REFRESH MATERIALIZED VIEW <name>` for one without.
+- **The columns and the key stay.** The new query must return the view's columns, with the same names, types and order. A view with `incremental_key` keeps its key, and its new query must pass what `CREATE` asks of one. A statement that fails either check changes nothing.
+- **A refresh goes on from where the view was.** A source the view already read keeps its recorded version, so the next refresh handles what was added after it. A source new to the view has no recorded version, so the next refresh reads it in full. A view with `incremental_key` then adds only the keys it does not hold, which needs the key selected from a table unchanged; otherwise that refresh fails and asks for `FULL`.
+- **Names mean what they mean now.** The view stores the current catalog and namespace of the session that ran the `ALTER`, as `CREATE` does.
+- The settings, `generation` and `refreshed_at` are unchanged. In Lance it is one metadata commit that checks the version it read, like a settings change.
 
 **Each rebuild is a new generation.** The definition holds a `generation` id that changes on create and on every rebuild. It also records `refreshed_at` and the version each source table had when it was read, for catalogs that have versions.
 
@@ -225,12 +240,12 @@ Use `refresh_materialized_views(due_only=False)` to ignore schedule settings for
 | Lance (`Catalog.from_lance`) | Yes | Rebuilds store the definition in schema metadata. Incremental appends store it in transaction properties. LanceDB sees a plain table. |
 | Others | No | `CREATE MATERIALIZED VIEW` fails, because the catalog cannot store the definition. |
 
-A catalog adds support by implementing `Table.properties`, `Table._replace`, `Table._set_properties` (for `ALTER`) and the `properties` argument of `Catalog._create_table_as`. Scheduled refresh skips unchanged sources only for tables that implement `Table.version`.
+A catalog adds support by implementing `Table.properties`, `Table._replace`, `Table._set_properties` (for both forms of `ALTER`) and the `properties` argument of `Catalog._create_table_as`. Scheduled refresh skips unchanged sources only for tables that implement `Table.version`.
 
 ## Limitations
 
 - No background scheduler. Something must call `refresh_materialized_views`.
-- `OR REPLACE`, a column list, `WITH NO DATA` and unknown options are rejected. `ALTER MATERIALIZED VIEW` changes scheduling settings only. To change the query or key, create a view under a new name.
+- `OR REPLACE`, a column list, `WITH NO DATA` and unknown options are rejected. `ALTER MATERIALIZED VIEW ... SET` changes scheduling settings only, and `ALTER MATERIALIZED VIEW ... AS` replaces the query without evaluating it. To change the columns or the key, create a view under a new name.
 - A Lance settings update checks the version it read. Keep settings writes separate from refreshes on S3. A memory catalog has no version check.
 - A view that reads another view through a second alias of the same catalog is not recognized as depending on it, so one call may refresh them in either order.
 - The result of `CREATE MATERIALIZED VIEW` is held in memory before it is written, as with `CREATE TABLE AS SELECT`. Regular Lance refreshes stream. A full rebuild of an incremental view collects its result.

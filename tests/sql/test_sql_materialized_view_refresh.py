@@ -209,6 +209,80 @@ def test_alter_errors_change_nothing(sess: Session, statement: str, message: str
     assert sess.get_table("src").properties().get(DEFINITION) is None
 
 
+def test_alter_query_keeps_the_rows_and_later_refreshes_run_it(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id, tag(id) AS s FROM src")
+    before = definition(sess)
+    rows = sess.sql("SELECT * FROM v ORDER BY id").to_pydict()
+
+    assert sess.sql("ALTER MATERIALIZED VIEW v AS SELECT id, upper(tag(id)) AS s FROM src") is None
+    # Only the query changed. The view still records where it read its source.
+    assert definition(sess) == {**before, "query": "SELECT id, upper(tag(id)) AS s FROM src"}
+    # Nothing ran: the rows are the ones the first query returned.
+    assert sess.sql("SELECT * FROM v ORDER BY id").to_pydict() == rows == {"id": [1, 2], "s": ["row-1", "row-2"]}
+
+    sess.sql("REFRESH MATERIALIZED VIEW v")
+    assert sess.sql("SELECT s FROM v ORDER BY id").to_pydict() == {"s": ["ROW-1", "ROW-2"]}
+    assert definition(sess)["query"] == "SELECT id, upper(tag(id)) AS s FROM src"
+
+
+def test_alter_query_in_a_script_keeps_the_settings(sess: Session):
+    result = sess.sql("""
+        CREATE MATERIALIZED VIEW v WITH (auto_refresh_interval_seconds = 60) AS SELECT id FROM src;
+        alter materialized view home.v as SELECT id FROM src WHERE id > 1;
+        SELECT count(*) AS n FROM v;
+    """)
+    assert result.to_pydict() == {"n": [2]}
+    assert definition(sess)["query"] == "SELECT id FROM src WHERE id > 1"
+    assert definition(sess)["auto_refresh_interval_seconds"] == 60
+
+
+def test_alter_query_to_another_source_reads_it_on_the_next_refresh(sess: Session):
+    sess.sql("CREATE TABLE other AS SELECT 7 AS id")
+    sess.sql("CREATE MATERIALIZED VIEW v WITH (auto_refresh_enabled = true) AS SELECT id FROM src")
+
+    sess.sql("ALTER MATERIALIZED VIEW v AS SELECT id FROM other")
+    # The view has read nothing of its new source.
+    assert definition(sess)["sources"] == {"home.other": None}
+    assert ids(sess) == [1, 2]
+
+    (result,) = sess.refresh_materialized_views()
+    assert result.status == "refreshed"
+    assert ids(sess) == [7]
+
+
+def test_alter_query_keeps_fields_it_does_not_know(sess: Session):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
+    table = sess.get_table("v")
+    stored = definition(sess)
+    stored["from_a_later_build"] = {"key": "id", "snapshot": [1, 2]}
+    table._set_properties({**table.properties(), DEFINITION: json.dumps(stored)}, table.version())
+
+    sess.sql("ALTER MATERIALIZED VIEW v AS SELECT id FROM src WHERE id > 0")
+    assert definition(sess) == {**stored, "query": "SELECT id FROM src WHERE id > 0"}
+
+
+@pytest.mark.parametrize(
+    "statement, message",
+    [
+        ("ALTER MATERIALIZED VIEW v AS SELECT id, s FROM src", "s is not in the view"),
+        ("ALTER MATERIALIZED VIEW v AS SELECT s FROM src", "id is missing from the query"),
+        ("ALTER MATERIALIZED VIEW v AS SELECT s AS id FROM src", "id is .* in the view and .* in the query"),
+        ("ALTER MATERIALIZED VIEW v AS SELECT id FROM missing", "missing"),
+        ("ALTER MATERIALIZED VIEW src AS SELECT id FROM src", "src is not a materialized view"),
+        ("ALTER MATERIALIZED VIEW v AS", "."),
+        ("ALTER MATERIALIZED VIEW v AS SELECT id FROM src SET auto_refresh_enabled = true", "."),
+    ],
+)
+def test_alter_query_errors_change_nothing(sess: Session, statement: str, message: str):
+    sess.sql("CREATE MATERIALIZED VIEW v AS SELECT id FROM src")
+    before = definition(sess)
+    with pytest.raises(Exception, match=message):
+        sess.sql(statement)
+    assert definition(sess) == before
+    assert ids(sess) == [1, 2]
+    assert sess.get_table("src").properties().get(DEFINITION) is None
+
+
 def test_alter_on_lance_is_one_commit_that_keeps_the_rows(tmp_path):
     lance = pytest.importorskip("lance")
     pytest.importorskip("daft_lance")

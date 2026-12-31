@@ -192,17 +192,7 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
         }
         definition.format = INCREMENTAL_FORMAT;
         definition.incremental_key = Some(key.clone());
-        let reads =
-            bind_incremental_source(&catalog, &mut query, &mut definition, None, &Loaded::new())?;
-        // Without a table that reports the rows added to it, every refresh has
-        // to leave out the keys the view holds where they enter the query.
-        if let Reads::All { why } = reads
-            && at_key_table(&query.plan, &key, &|table, _| Ok(table.clone()))?.is_none()
-        {
-            invalid_operation_err!(
-                "Incremental MATERIALIZED VIEW cannot tell which rows a refresh has to add. {why}. Select incremental_key '{key}' from a table unchanged, so that a refresh can leave out the keys the view holds"
-            );
-        }
+        bind_keyed(&catalog, &mut query, &mut definition, &key)?;
     }
     let properties = IndexMap::from([(
         MATERIALIZED_VIEW_DEFINITION.to_string(),
@@ -210,6 +200,27 @@ pub(crate) fn create(sess: &Session, statement: CreateMaterializedView) -> SQLPl
     )]);
     // The catalog evaluates the query before it publishes the table.
     catalog.create_table_as(&ident, query.plan.into(), properties)?;
+    Ok(())
+}
+
+/// Binds a keyed view's query to its source as a new view reads it, and
+/// refuses a query that leaves a refresh no way to tell which rows to add.
+fn bind_keyed(
+    catalog: &daft_catalog::CatalogRef,
+    query: &mut MaterializedViewQuery,
+    definition: &mut Definition,
+    key: &str,
+) -> SQLPlannerResult<()> {
+    let reads = bind_incremental_source(catalog, query, definition, None, &Loaded::new())?;
+    // Without a table that reports the rows added to it, every refresh has
+    // to leave out the keys the view holds where they enter the query.
+    if let Reads::All { why } = reads
+        && at_key_table(&query.plan, key, &|table, _| Ok(table.clone()))?.is_none()
+    {
+        invalid_operation_err!(
+            "Incremental MATERIALIZED VIEW cannot tell which rows a refresh has to add. {why}. Select incremental_key '{key}' from a table unchanged, so that a refresh can leave out the keys the view holds"
+        );
+    }
     Ok(())
 }
 
@@ -441,6 +452,88 @@ pub(crate) fn alter(
         MATERIALIZED_VIEW_DEFINITION.to_string(),
         definition.to_string(),
     );
+    table.set_properties(properties, version)?;
+    Ok(())
+}
+
+/// ALTER MATERIALIZED VIEW <name> AS <query>
+///
+/// Stores `query` as the view's query and keeps its rows. Nothing is
+/// evaluated. The caller declares that the rows the view holds are what
+/// `query` returns for what the view has read of its sources, and nothing
+/// checks that. Later refreshes run `query`.
+///
+/// `query` must return the view's columns, and a keyed view's query must pass
+/// what CREATE asks of one. A source the view already read keeps its recorded
+/// version, so a refresh goes on from there. A source new to the view has no
+/// recorded version, so the next refresh reads it.
+pub(crate) fn alter_query(
+    sess: &Session,
+    name: &Identifier,
+    query: MaterializedViewQuery,
+) -> SQLPlannerResult<()> {
+    let Found {
+        table,
+        location,
+        definition,
+        ..
+    } = find(sess, name)?;
+    // Read the version before the properties, as `alter` does.
+    let version = table.version()?;
+    let mut properties = table.properties()?;
+    if let Some(differences) =
+        column_differences(table.schema()?.as_ref(), query.plan.schema().as_ref())
+    {
+        invalid_operation_err!(
+            "Cannot alter materialized view {name}: the query does not produce the view's columns ({differences}). The view keeps its rows and its query. Create a view under a new name to change the columns"
+        );
+    }
+    if let Some(key) = &definition.incremental_key {
+        // On copies: an ALTER reads no rows and records no new place in a source.
+        bind_keyed(
+            &location.catalog,
+            &mut query.clone(),
+            &mut definition.clone(),
+            key,
+        )?;
+    }
+    let unreadable = || {
+        PlannerError::invalid_operation(format!(
+            "Materialized view {name} has an unreadable definition"
+        ))
+    };
+    // Edit the stored JSON itself, so fields this build does not know are kept.
+    let mut stored: serde_json::Value = properties
+        .get(MATERIALIZED_VIEW_DEFINITION)
+        .and_then(|json| serde_json::from_str(json).ok())
+        .ok_or_else(unreadable)?;
+    let fields = stored.as_object_mut().ok_or_else(unreadable)?;
+    let recorded = fields
+        .get("sources")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let sources: serde_json::Map<String, serde_json::Value> = query
+        .sources
+        .keys()
+        .map(|source| {
+            let version = recorded.get(source).cloned();
+            (source.clone(), version.unwrap_or(serde_json::Value::Null))
+        })
+        .collect();
+    // The snapshot identifies the one source the view read, while it reads that source.
+    if sources.len() != recorded.len() || sources.keys().any(|s| !recorded.contains_key(s)) {
+        fields.remove("source_snapshot");
+    }
+    fields.insert("query".to_string(), query.text.into());
+    // Unqualified names in the new query mean what they mean in this session.
+    fields.insert("catalog".to_string(), sess.current_catalog_alias().into());
+    fields.insert(
+        "namespace".to_string(),
+        sess.current_namespace()?.unwrap_or_default().into(),
+    );
+    fields.insert("sources".to_string(), sources.into());
+    properties.insert(MATERIALIZED_VIEW_DEFINITION.to_string(), stored.to_string());
     table.set_properties(properties, version)?;
     Ok(())
 }
@@ -838,6 +931,16 @@ fn not_due(name: &Identifier, definition: &Definition) -> SQLPlannerResult<Optio
 
 /// A refresh must produce the columns the view already has.
 fn check_schema(name: &Identifier, stored: &Schema, planned: &Schema) -> SQLPlannerResult<()> {
+    if let Some(differences) = column_differences(stored, planned) {
+        invalid_operation_err!(
+            "Cannot refresh materialized view {name}: its query no longer produces the view's columns ({differences}). The view keeps its rows. Create a view under a new name to change the columns"
+        );
+    }
+    Ok(())
+}
+
+/// How the columns a query returns differ from the columns a view has. `None` when they are the same.
+fn column_differences(stored: &Schema, planned: &Schema) -> Option<String> {
     let mut differences = vec![];
     for field in stored {
         match planned.get_field(&field.name) {
@@ -857,13 +960,7 @@ fn check_schema(name: &Identifier, stored: &Schema, planned: &Schema) -> SQLPlan
     if differences.is_empty() && stored.field_names().ne(planned.field_names()) {
         differences.push("the columns are in a different order".to_string());
     }
-    if !differences.is_empty() {
-        invalid_operation_err!(
-            "Cannot refresh materialized view {name}: its query no longer produces the view's columns ({}). The view keeps its rows. Create a view under a new name to change the columns",
-            differences.join("; ")
-        );
-    }
-    Ok(())
+    (!differences.is_empty()).then(|| differences.join("; "))
 }
 
 /// DROP MATERIALIZED VIEW [IF EXISTS] <name>, ...
