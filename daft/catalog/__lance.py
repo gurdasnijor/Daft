@@ -375,6 +375,21 @@ class LanceTable(Table):
                 current.uuid,
                 f"Cannot read the history of {self.name!r} back to version {start}: {exc.__cause__ or exc}",
             )
+        from daft.runners import get_or_infer_runner_type
+
+        if get_or_infer_runner_type() == "modal":
+            from daft.catalog._lance_refresh import pending
+
+            if target is None or self.catalog.impl != "dir":
+                raise ValueError("Modal refresh requires a direct source key in a Lance directory catalog")
+            view_name, source_key = target
+            view = LanceTable(self.catalog, Identifier(view_name))
+            destination = view._dataset()
+            if json.loads(view._properties(destination)[MATERIALIZED_VIEW_DEFINITION])["generation"] != generation:
+                raise ValueError("The view changed while planning the refresh")
+            scan = pending(ds, destination, start, source_key, key, self.catalog._storage_options)
+            return scan, current.uuid, None
+
         from daft_lance import read_lance_changes
 
         changes = read_lance_changes(
@@ -433,11 +448,26 @@ class LanceTable(Table):
                     f"Materialized view {self.name!r} was created before incremental views kept a primary key. "
                     "Use REFRESH MATERIALIZED VIEW ... FULL once"
                 )
-            # Lance compares the incoming schema with the table's exactly.
-            rows = (
-                pa.RecordBatch.from_struct_array(batch.to_struct_array().cast(pa.struct(schema)))
-                for batch in df.to_arrow_iter()
-            )
+            from daft.runners import get_or_infer_runner_type
+
+            if get_or_infer_runner_type() == "modal":
+                from daft.catalog._lance_refresh import stage_keys
+
+                # Each complete key is visible immediately. A restart scans
+                # from the old position and subtracts the keys already stored.
+                for tx in stage_keys(df, ds, key, self.catalog._storage_options):
+                    tx = dataclasses.replace(tx, transaction_properties={
+                        **(tx.transaction_properties or {}), MATERIALIZED_VIEW_DEFINITION: previous
+                    })
+                    ds = lance.LanceDataset.commit(ds, tx)
+                # An empty merge advances the position only after the entire
+                # task stream has succeeded, including filtered-out keys.
+                rows = iter(())
+            else:
+                rows = (
+                    pa.RecordBatch.from_struct_array(batch.to_struct_array().cast(pa.struct(schema)))
+                    for batch in df.to_arrow_iter()
+                )
             staged, _ = (
                 ds.merge_insert(key)
                 .when_not_matched_insert_all()
