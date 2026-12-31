@@ -10,6 +10,7 @@ from daft.daft import set_runner_native as _set_runner_native
 from daft.daft import set_runner_ray as _set_runner_ray
 
 if TYPE_CHECKING:
+    from typing import Any
     from daft.runners.runner import Runner
     from daft.runners.partitioning import PartitionT
 
@@ -45,7 +46,7 @@ def get_or_infer_runner_type() -> str:
     3. Try to determine based on `DAFT_RUNNER` env variable.
 
     Returns:
-        str: The runner type ("native" or "ray").
+        str: The runner type ("native", "ray" or "modal").
     """
     return _get_or_infer_runner_type()
 
@@ -62,6 +63,21 @@ def set_runner_native(num_threads: int | None = None) -> Runner[PartitionT]:
         Can also be configured via environment variable: DAFT_RUNNER=native
     """
     return _set_runner_native(num_threads)
+
+
+def set_runner_modal(worker: Any, *, max_concurrency: int = 2) -> Runner[PartitionT]:
+    """Execute independent CPU scan tasks on a bound Modal Function.
+
+    Register daft.runners.modal_runner.execute_task in the caller's Modal App
+    and pass the resulting Function while the App is running. The caller
+    controls the image, credentials and container limits. Experimental.
+    """
+    from daft.daft import _set_runner_modal
+    from daft.runners.modal_runner import ModalRunner
+
+    runner = ModalRunner(worker, max_concurrency)
+    _set_runner_modal(runner)
+    return runner
 
 
 def set_runner_ray(

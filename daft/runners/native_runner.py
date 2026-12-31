@@ -37,6 +37,8 @@ from daft.scarf_telemetry import track_runner_on_scarf
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
 
+    from daft.context import DaftContext
+    from daft.daft import PyExecutionStats
     from daft.logical.builder import LogicalPlanBuilder
 
 HEARTBEAT_INTERVAL_SEC = 10.0
@@ -68,6 +70,7 @@ class NativeRunnerIO(runner_io.RunnerIO):
 
 class NativeRunner(Runner[MicroPartition]):
     name = "native"
+    display_name = "Native (Swordfish)"
 
     def __init__(self, num_threads: int | None = None) -> None:
         super().__init__()
@@ -108,7 +111,7 @@ class NativeRunner(Runner[MicroPartition]):
                 PyQueryMetadata(
                     output_schema._schema,
                     builder.repr_json(),
-                    "Native (Swordfish)",
+                    self.display_name,
                     ray_dashboard_url=None,
                     entrypoint=entrypoint,
                     python_version=python_version,
@@ -145,18 +148,7 @@ class NativeRunner(Runner[MicroPartition]):
         except Exception as e:
             logger.warning("Failed to send optimization end notification: %s", e)
 
-        psets = {
-            k: [v.micropartition()._micropartition for v in v.values()]
-            for k, v in self._part_set_cache.get_all_partition_sets().items()
-        }
-        plan, inputs = LocalPhysicalPlan.from_logical_plan_builder(builder._builder, psets)
-
-        results_gen = self.native_executor.run(
-            plan,
-            inputs,
-            ctx,
-            {"query_id": query_id},
-        )
+        results_gen = self._execute_plan(builder, ctx, query_id)
 
         try:
             while True:
@@ -190,6 +182,22 @@ class NativeRunner(Runner[MicroPartition]):
             query_result = PyQueryResult(QueryEndState.Failed, err_msg)
             ctx._notify_query_end(query_id, query_result)
             raise e
+
+    def _execute_plan(
+        self, builder: LogicalPlanBuilder, ctx: DaftContext, query_id: str
+    ) -> Generator[LocalMaterializedResult, None, tuple[str, PyExecutionStats]]:
+        psets = {
+            k: [v.micropartition()._micropartition for v in v.values()]
+            for k, v in self._part_set_cache.get_all_partition_sets().items()
+        }
+        plan, inputs = LocalPhysicalPlan.from_logical_plan_builder(builder._builder, psets)
+
+        return self.native_executor.run(
+            plan,
+            inputs,
+            ctx,
+            {"query_id": query_id},
+        )
 
     def run_iter_tables(
         self, builder: LogicalPlanBuilder, results_buffer_size: int | None = None

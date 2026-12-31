@@ -161,7 +161,7 @@ from daft.io import (
     read_huggingface,
     read_mcap,
 )
-from daft.runners import get_or_create_runner, get_or_infer_runner_type, set_runner_native, set_runner_ray
+from daft.runners import get_or_create_runner, get_or_infer_runner_type, set_runner_modal, set_runner_native, set_runner_ray
 from daft.sql import sql, sql_expr
 from daft.viz import register_viz_hook
 from daft.window import Window
@@ -311,6 +311,7 @@ __all__ = [
     "set_namespace",
     "set_planning_config",
     "set_provider",
+    "set_runner_modal",
     "set_runner_native",
     "set_runner_ray",
     "set_session",
