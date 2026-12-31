@@ -123,7 +123,13 @@ class _TaskHandle:
     def cancel(self) -> None:
         self.cancelled = True
         if self.call is not None:
-            self.call.cancel()
+            from modal.exception import Error
+
+            try:
+                self.call.cancel()
+            except Error as error:
+                # The app can close while Flotilla is cancelling siblings.
+                logger.warning("Could not cancel Modal call %s: %s", self.call.object_id, error)
 
 
 class _FunctionPool:
@@ -142,7 +148,10 @@ class ModalRunner(NativeRunner):
 
     def __init__(self, worker: Any, max_concurrency: int) -> None:
         super().__init__()
-        self._distributed = DistributedPhysicalPlanRunner.from_modal(_FunctionPool(worker), max_concurrency)
+        if max_concurrency <= 0:
+            raise ValueError("max_concurrency must be positive")
+        self._pool = _FunctionPool(worker)
+        self._max_concurrency = max_concurrency
 
     def _execute_plan(
         self, builder: LogicalPlanBuilder, ctx: DaftContext, query_id: str
@@ -152,7 +161,10 @@ class ModalRunner(NativeRunner):
         loop = get_or_init_event_loop()
 
         async def start() -> Any:
-            return self._distributed.run_plan(plan, {})
+            # An aborted dispatcher may never report all its tasks finished.
+            # Bound outstanding tasks per query, and reuse only the Function.
+            runner = DistributedPhysicalPlanRunner.from_modal(self._pool, self._max_concurrency)
+            return runner.run_plan(plan, {})
 
         async def next_part() -> RayPartitionRef | None:
             return await anext(stream, None)
@@ -162,6 +174,6 @@ class ModalRunner(NativeRunner):
             stream = loop.run(start())
             while (part := loop.run(next_part())) is not None:
                 yield LocalMaterializedResult(part.object_ref)
-            return physical, stream.finish()
+            return physical, stream.finish()  # noqa: B901
         finally:
             ctx._notify_exec_end(query_id)
