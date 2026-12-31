@@ -36,8 +36,9 @@ DROP MATERIALIZED VIEW frames_captioned;
   [Views that are not map-only](#views-that-are-not-map-only).
 - The Ray runner. The target is the native runner.
 - A scheduler process. Daft is a library; see [Auto refresh](#auto-refresh).
-- Changing a definition in place. Create a view under a new name and move
-  readers, as LanceDB advises.
+- Changing a view's columns or key in place. Create a view under a new name
+  and move readers, as LanceDB advises. The query alone can be replaced: see
+  [Replacing a view's query](#replacing-a-views-query).
 - Interoperating with LanceDB's own views. LanceDB views stay readable and
   closed to `INSERT`, as they are today.
 - LanceDB's resource options (`gpu_class`, `total_cpu_millis`). Daft UDFs
@@ -52,9 +53,10 @@ DROP MATERIALIZED VIEW frames_captioned;
 | `SHOW MATERIALIZED VIEWS` | Parses | Plan and execute |
 | `REFRESH MATERIALIZED VIEW name [FULL]` | Does not parse | Recognize in our statement splitter |
 | `ALTER MATERIALIZED VIEW name SET option = value` | Does not parse | Recognize in our statement splitter |
+| `ALTER MATERIALIZED VIEW name AS query` | Does not parse | Recognize in our statement splitter |
 
 `SQLPlanner::parse_statements` already tokenizes a script and splits it before
-calling sqlparser. The two statements sqlparser lacks are matched there, on
+calling sqlparser. The statements sqlparser lacks are matched there, on
 their leading keywords, and never reach it. `OR REPLACE` and `WITH NO DATA`
 are rejected in the first version.
 
@@ -609,6 +611,37 @@ position until its next refresh succeeds.
 The [SQL and UDF fixes](https://github.com/gurdasnijor/Daft/pull/5) and
 [connector fixes](https://github.com/gurdasnijor/daft-lance/pull/2) are
 required for the combined implementation.
+
+## Replacing a view's query
+
+A view's rows can cost a model call each, and the only way to change its query
+was to drop it, which deletes them. `ALTER MATERIALIZED VIEW name AS query`
+stores a new query and keeps the rows.
+
+- It evaluates nothing. The caller declares that the stored rows are what the
+  new query returns for what the view has read, and nothing checks that.
+  LanceDB's `ALTER TABLE ... ALTER COLUMN ... AS` makes the same trade for a
+  computed column: it keeps the stored values and does not run the function.
+- The new query must return the view's columns. A keyed view's query goes
+  through the checks `CREATE` runs, on copies, so the statement reads no rows
+  and records no new place in a source.
+- It writes through `_set_properties` at the version it read, as `ALTER ...
+  SET` does, and edits the stored JSON so unknown fields are kept. It replaces
+  `query`, `catalog` and `namespace`.
+- `sources` becomes the new query's sources. One the view already read keeps
+  its recorded version, so an incremental refresh still asks it for the rows
+  added since. One that is new has no version, which every refresh treats as
+  changed: a keyed view then reads it in full and leaves out the keys it
+  holds, or asks for `FULL` when its key is not selected from a table
+  unchanged. `source_snapshot` is removed when the set of sources changes.
+- A Lance view's last refresh keeps its row position in its own transaction,
+  which this statement does not rewrite. The catalog reads that position only
+  while it names the sources the schema names. After a change of sources the
+  schema's entry stands until the next refresh records the new ones.
+- `generation` and `refreshed_at` stay, because the rows were not replaced.
+
+Not built: changing the columns or the key, and a check that the stored rows
+match the new query.
 
 ## Later
 

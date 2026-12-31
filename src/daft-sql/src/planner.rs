@@ -190,6 +190,11 @@ pub(crate) enum ParsedStatement {
         name: ObjectName,
         options: Vec<ast::SqlOption>,
     },
+    /// `ALTER MATERIALIZED VIEW <name> AS <query>`, which sqlparser does not parse.
+    AlterMaterializedViewQuery {
+        name: ObjectName,
+        query: Box<ast::Query>,
+    },
 }
 
 /// True when the parser is at `<verb> MATERIALIZED VIEW`, with the verb unquoted.
@@ -499,9 +504,14 @@ impl SQLPlanner<'_> {
                     parser.next_token();
                 }
                 let name = parser.parse_object_name(false)?;
-                parser.expect_keyword_is(Keyword::SET)?;
-                let options = parser.parse_comma_separated(Parser::parse_sql_option)?;
-                ParsedStatement::AlterMaterializedView { name, options }
+                if parser.parse_keyword(Keyword::AS) {
+                    let query = parser.parse_query()?;
+                    ParsedStatement::AlterMaterializedViewQuery { name, query }
+                } else {
+                    parser.expect_keyword_is(Keyword::SET)?;
+                    let options = parser.parse_comma_separated(Parser::parse_sql_option)?;
+                    ParsedStatement::AlterMaterializedView { name, options }
+                }
             } else {
                 ParsedStatement::Sql(Box::new(parser.parse_statement()?))
             };
@@ -547,6 +557,12 @@ impl SQLPlanner<'_> {
                 Ok(Statement::AlterMaterializedView {
                     name: self.normalize(name)?,
                     settings,
+                })
+            }
+            ParsedStatement::AlterMaterializedViewQuery { name, query } => {
+                Ok(Statement::AlterMaterializedViewQuery {
+                    name: self.normalize(name)?,
+                    query: self.plan_materialized_view_query(&query.to_string(), HashMap::new())?,
                 })
             }
         }
