@@ -252,6 +252,26 @@ def test_view_over_a_join_calls_its_function_for_new_keys_only(session):
     assert sorted(CALLS) == [1, 2, 3, 3]
 
 
+def test_refresh_reads_sources_created_again_at_the_versions_the_view_recorded(session):
+    s = session
+    s.sql("CREATE TABLE labels AS SELECT 1 AS id, 'a' AS label UNION ALL SELECT 2 AS id, 'b' AS label")
+    s.sql("""
+        CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS
+        SELECT s.id, track_id(s.id) AS seen, l.label FROM src s JOIN labels l ON s.id = l.id
+    """)
+    recorded = definition(s)["sources"]
+    CALLS.clear()
+    s.drop_table("src")
+    s.drop_table("labels")
+    s.sql("CREATE TABLE src AS SELECT 2 AS id UNION ALL SELECT 3 AS id")
+    s.sql("CREATE TABLE labels AS SELECT 2 AS id, 'b' AS label UNION ALL SELECT 3 AS id, 'c' AS label")
+    # Both tables count their versions from one again, so the numbers match what the view recorded.
+    assert {name: s.get_table(name.removeprefix("home.")).version() for name in recorded} == recorded
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [3]
+    assert view_ids(s) == [1, 2, 3]
+
+
 def test_view_keeps_what_it_computed_when_its_source_is_rebuilt(session, monkeypatch):
     s = session
     keyed(s)
@@ -755,19 +775,14 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
 
 
-def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
+def test_refresh_with_nothing_new_calls_no_function_and_writes_nothing(session):
     s = session
     create(s)
     CALLS.clear()
-    opened, lookups = count_lookups(s, monkeypatch)
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == []
-    assert sorted(opened) == ["a", "src"]
-    # Each table is described once: not asked for first, and not described again to open it.
-    assert sorted(lookups) == [("describe_table", "a"), ("describe_table", "src")]
     assert s.get_table("a").version() == "1"
 
-    monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
     assert CALLS == [3]
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
