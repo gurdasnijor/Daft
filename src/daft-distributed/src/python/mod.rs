@@ -292,7 +292,7 @@ impl PyDistributedPhysicalPlanRunner {
 
         // Create subscribers list with progress bar always included
         let mut subscribers: Vec<Box<dyn StatisticsSubscriber>> =
-            vec![Box::new(FlotillaProgressBar::try_new(py)?)];
+            vec![Box::new(FlotillaProgressBar::try_new(py, !self.modal)?)];
 
         // Add the TaskLifecycleEventSubscriber if task emitting enabled
         if task_events_enabled() {
