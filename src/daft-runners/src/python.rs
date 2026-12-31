@@ -101,7 +101,7 @@ pub fn set_runner_ray(
 
 /// The client supplies a bound Function so the runner cannot be inferred from the environment.
 #[pyfunction]
-pub fn _set_runner_modal(runner: Py<PyAny>) -> PyResult<()> {
+pub fn _set_runner_modal(runner: pyo3::Py<pyo3::PyAny>) -> PyResult<()> {
     DAFT_RUNNER
         .set(Arc::new(Runner::Modal(runner)))
         .map_err(|_| DaftError::InternalError("Cannot set runner more than once".to_string()))?;
