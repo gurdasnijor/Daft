@@ -92,10 +92,15 @@ def test_alter_query_keeps_keyed_rows_and_evaluates_only_added_rows(session):
     assert definition(s)["generation"] == before["generation"]
 
 
-def test_alter_query_to_another_source_adds_only_the_keys_the_view_lacks(session):
+@pytest.mark.parametrize("refreshed", [False, True], ids=["as_created", "after_a_refresh"])
+def test_alter_query_to_another_source_adds_only_the_keys_the_view_lacks(session, refreshed):
     s = session
     s.sql("CREATE TABLE other AS SELECT 2 AS id UNION ALL SELECT 5 AS id")
     s.sql("CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS SELECT id, track_id(id) AS t FROM src")
+    if refreshed:
+        # The view's last commit is now a refresh, which records the source it read.
+        s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
+    held = s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"]
     CALLS.clear()
 
     s.sql("ALTER MATERIALIZED VIEW a AS SELECT id, track_id(id) AS t FROM other")
@@ -106,7 +111,7 @@ def test_alter_query_to_another_source_adds_only_the_keys_the_view_lacks(session
 
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == [5]
-    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 5]}
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [*held, 5]}
     # The refresh recorded its new source, so the next one has nothing to do.
     assert definition(s)["sources"] == {"home.other": "1"}
     s.sql("REFRESH MATERIALIZED VIEW a")

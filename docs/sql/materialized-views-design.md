@@ -634,6 +634,10 @@ stores a new query and keeps the rows.
   changed: a keyed view then reads it in full and leaves out the keys it
   holds, or asks for `FULL` when its key is not selected from a table
   unchanged. `source_snapshot` is removed when the set of sources changes.
+- A Lance view's last refresh keeps its row position in its own transaction,
+  which this statement does not rewrite. The catalog reads that position only
+  while it names the sources the schema names. After a change of sources the
+  schema's entry stands until the next refresh records the new ones.
 - `generation` and `refreshed_at` stay, because the rows were not replaced.
 
 Not built: changing the columns or the key, and a check that the stored rows
