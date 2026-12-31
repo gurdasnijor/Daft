@@ -77,9 +77,6 @@ pub trait Table: Sync + Send + std::fmt::Debug {
     /// `previous` and `version`, and the snapshot at `version`. Without
     /// `previous`, every row at `version`.
     ///
-    /// For a directly projected key, target names the destination in this catalog
-    /// and the key column at this source. A scan may skip already published keys.
-    ///
     /// The rows are an `Err` with the reason when the table cannot tell which
     /// were added, such as when something other than appends happened in
     /// between. The caller then reads the table at `version` in full.
@@ -89,7 +86,6 @@ pub trait Table: Sync + Send + std::fmt::Debug {
         _generation: &str,
         _version: &str,
         _previous: Option<(&str, &str)>,
-        _target: Option<(&str, &str)>,
     ) -> CatalogResult<(Result<LogicalPlanBuilder, String>, String)> {
         Err(CatalogError::unsupported(
             "Table does not support incremental scans",
@@ -192,9 +188,6 @@ pub trait Table: Sync + Send {
     /// `previous` and `version`, and the snapshot at `version`. Without
     /// `previous`, every row at `version`.
     ///
-    /// For a directly projected key, target names the destination in this catalog
-    /// and the key column at this source. A scan may skip already published keys.
-    ///
     /// The rows are an `Err` with the reason when the table cannot tell which
     /// were added, such as when something other than appends happened in
     /// between. The caller then reads the table at `version` in full.
@@ -204,7 +197,6 @@ pub trait Table: Sync + Send {
         _generation: &str,
         _version: &str,
         _previous: Option<(&str, &str)>,
-        _target: Option<(&str, &str)>,
     ) -> CatalogResult<(Result<LogicalPlanBuilder, String>, String)> {
         Err(CatalogError::unsupported(
             "Table does not support incremental scans",
