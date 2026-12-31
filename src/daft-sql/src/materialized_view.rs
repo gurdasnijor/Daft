@@ -328,11 +328,12 @@ fn refresh_one(
         return Ok(RefreshOutcome::Skipped(reason));
     }
     // Planning the query alone would find and open the sources one after
-    // another. A refresh that adds nothing when no source has moved compares
-    // their versions first and plans only on a change.
+    // another, so they are found and opened together first.
     let held = hold_sources(sess, loaded, &definition);
-    let skips_unchanged = due_only || (definition.incremental_key.is_some() && !full);
-    if skips_unchanged && sources_unchanged(&held, &definition)? {
+    // Only a scheduled pass waits for a source to change. A refresh asked for
+    // by name plans its query, and the rows its source reports or the keys
+    // the view holds decide what it adds.
+    if due_only && sources_unchanged(&held, &definition)? {
         return Ok(RefreshOutcome::Skipped(
             "no source has changed since the last refresh".into(),
         ));
@@ -360,8 +361,15 @@ fn refresh_one(
             (!full).then_some(&definition),
             &held,
         )?;
-        // A source dropped and created again can be back at the same version.
-        if !full && unchanged && next.source_snapshot == definition.source_snapshot {
+        // The one source is the table the view last read, at the version it
+        // read, so nothing was added. Version numbers do not show that without
+        // the snapshot: a source dropped and created again counts from one. A
+        // view that records no snapshot goes on to compare keys.
+        if !full
+            && unchanged
+            && next.source_snapshot.is_some()
+            && next.source_snapshot == definition.source_snapshot
+        {
             return Ok(RefreshOutcome::Skipped(
                 "no source has changed since the last refresh".into(),
             ));
@@ -791,7 +799,8 @@ fn hold_sources(sess: &Session, loaded: &Loaded, definition: &Definition) -> Loa
 /// False whenever that cannot be told from `loaded`, which leaves the decision
 /// to planning the query. A view that recorded its source's snapshot compares
 /// that too: a source dropped and created again can reach the same version
-/// number.
+/// number. A view that recorded none, over several tables or without a key, is
+/// compared by version number alone, so only a scheduled pass asks this.
 fn sources_unchanged(loaded: &Loaded, definition: &Definition) -> SQLPlannerResult<bool> {
     if definition.sources.is_empty() {
         return Ok(false);
