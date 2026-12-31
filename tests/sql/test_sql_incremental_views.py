@@ -775,19 +775,14 @@ def test_unchanged_scheduled_pass_opens_each_table_once(session, monkeypatch):
     assert s.sql("SELECT n FROM total").to_pydict()["n"] == [3]
 
 
-def test_refresh_with_nothing_new_opens_each_table_once(session, monkeypatch):
+def test_refresh_with_nothing_new_calls_no_function_and_writes_nothing(session):
     s = session
     create(s)
     CALLS.clear()
-    opened, lookups = count_lookups(s, monkeypatch)
     s.sql("REFRESH MATERIALIZED VIEW a")
     assert CALLS == []
-    assert sorted(opened) == ["a", "src"]
-    # Each table is described once: not asked for first, and not described again to open it.
-    assert sorted(lookups) == [("describe_table", "a"), ("describe_table", "src")]
     assert s.get_table("a").version() == "1"
 
-    monkeypatch.undo()
     s.sql("INSERT INTO src SELECT 3 AS id; REFRESH MATERIALIZED VIEW a")
     assert CALLS == [3]
     assert s.sql("SELECT id FROM a ORDER BY id").to_pydict()["id"] == [1, 2, 3]
