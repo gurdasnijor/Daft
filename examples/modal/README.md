@@ -16,6 +16,8 @@ sequenceDiagram
     D->>R: Publish a single version after all tasks succeed
 ```
 
+For incremental SQL, see [recovering a keyed SQL refresh](#recovering-a-keyed-sql-refresh).
+
 ## Run the append check
 
 [verify.py](verify.py) writes four small Parquet inputs, creates a Lance dataset, fails one append deliberately and retries in the same process. It checks every row in three snapshots and compares the data file paths before and after a nullable column is added. The check requires a new disposable prefix. Remove that prefix afterwards, including any files left by the failed write.
@@ -64,13 +66,81 @@ For the local comparison use another fresh prefix and process. Replace the image
 ## Scope
 
 - Only trusted code may call the worker. The plans and results use Python pickle. The runner checks the version string, which can be shared by multiple PR wheels. Verify the exact wheel on both sides.
-- The client owns the app, image, resource limits and credentials. The driver owns scheduling and finalization. Losing it can leave uncommitted files. There is no durable job record, automatic reconciliation, per-key publication or guarantee against duplicate work. Calls already in flight can still finish after another call fails.
+- The client owns the app, image, resource limits and credentials. The driver owns scheduling and finalization. Losing it can leave uncommitted files. There is no durable job record, automatic reconciliation or guarantee against duplicate work. Calls already in flight can still finish after another call fails.
 - [The worker manager](../../src/daft-distributed/src/python/modal.rs) describes one pool with a per-query concurrency limit. [The Python adapter](../../daft/runners/modal_runner.py) reuses Daft's existing task and partition wrappers. Their Ray-prefixed names remain. Neither Ray nor an application-specific package is required.
 - Independent CPU scans only. Joins, shuffles, limits, aggregates, actor UDFs, checkpoints and in-memory input plans are outside this spike. File paths must be accessible on the workers. Keep task replies small. The 16 MiB limit per reply leaves the total driver memory unbounded.
 
+## Recovering a keyed SQL refresh
+
+A separate experiment in this branch extends [`REFRESH MATERIALIZED VIEW`](../../src/daft-sql/src/materialized_view.rs#L313-L385). A reader can see completed keys before the statement finishes. This is a change in visibility for supported incremental refreshes on the Modal runner. Ordinary writes and native refreshes retain their existing publication boundaries.
+
+```mermaid
+sequenceDiagram
+    participant D as SQL driver
+    participant W as Modal CPUs
+    participant L as Lance on R2
+    D->>L: Pin source v2 and target v1
+    D->>L: Read added keys and row IDs, subtract saved keys
+    D->>W: Schedule a task for each missing key
+    W->>L: Read input from v2, execute UDF, stage data
+    W-->>D: Uncommitted Lance transaction
+    D->>L: Commit key, retain source position v1
+    Note over D,L: SIGKILL after 50 keys become visible
+    D->>L: New SQL session reads target v51 and source position v1
+    D->>W: Schedule the 50 missing keys
+    D->>L: Publish each completion, reaching v101
+    D->>L: Empty merge records source position v2 at target v102
+```
+
+1. The SQL planner [traces the view key back to a source column](../../src/daft-sql/src/materialized_view.rs#L656-L678). The catalog checks the existing source history and view generation. [PendingKeys](../../daft/catalog/_lance_refresh.py#L42-L88) reads keys and stable row IDs at the pinned snapshot, filtering by row creation version. It excludes committed keys **before** any UDF runs. In the earlier plan, [one delta scan task](https://github.com/gurdasnijor/daft-lance/blob/7e500f3372ac4bb5fc29090f65ba45c18ffb0820/daft_lance/lance_delta.py#L120-L136) handled the entire change range.
+2. Each worker reads its row from that snapshot and runs the existing Daft operators. [The worker sink](../../daft/catalog/_lance_refresh.py#L89-L126) uses Lance's insert-only `merge_insert(...).execute_uncommitted(...)`. The reply carries the original transaction and task statistics.
+3. [The driver](../../daft/catalog/__lance.py#L429-L488) consumes the write results as they arrive and commits each transaction with the **previous** source position. Only successful exhaustion of the stream permits the final progress commit. An interrupted refresh can therefore show new data and still report the previous source position. The next caller issues the same SQL. The system does not automatically start a replacement driver.
+
+### Reproduce the interruption
+
+Use a fresh prefix and the image, credentials and bound Function from [the append setup](#run-the-append-check). Substitute this for the final `with app.run(...)` block in a fresh driver environment. The parent controls the app and runs setup on native. [refresh.py](refresh.py) starts separate SQL processes with the same installed wheel, kills the first child after the halfway commit, and validates results with an independent reader. It requires temporary AWS credentials in both environments and leaves the disposable prefix for inspection and removal. The audit writes one object per UDF invocation, including calls that never commit.
+
+```python
+from refresh import check
+
+with app.run(environment_name="dev"):
+    check(worker, root, io, count=100)
+```
+
+### Interruption results on 31 December 2026 UTC
+
+Two one-CPU Modal containers, one ms01 SQL driver at a time, Daft [4093d0d82](https://github.com/gurdasnijor/Daft/commit/4093d0d8278e652dc5deb989b76244dfa1843a96) including the [merged view-query change](https://github.com/gurdasnijor/Daft/pull/50), the same connector as above and isolated R2 tables. Both ends used the PR wheel built at `05f4408765266e400609a519156cbcfcd5639266`, SHA-256 `1485d11b8a02d191b43207ebeb18c49a3f7e0474dcbb9f5d26813b2667571ee0`. An empty keyed view started at v1. One append added 100 input IDs in **one fragment**. Each UDF returned 256 KiB of deterministic bytes.
+
+| Observation in app `ap-tzw2uvvNwBDlrdJUlmnyuU` | Result |
+| --- | --- |
+| Cached app launch, separate from driver startup | 2.139 s |
+| First visible result after starting the driver | 8.750 s |
+| 50th result visible / driver killed | 76.437 s / 76.481 s |
+| Fresh reader after SIGKILL | 50 rows, target v51, source position v1 |
+| Second SQL refresh / subsequent no-work refresh | 82.380 s / 1.046 s |
+| First process start through recovery and no-work check | 162.525 s |
+| Final snapshot | 100 distinct IDs, all 26,214,400 bytes verified |
+| Audit markers | 53 first, 50 on retry, zero repeated committed keys |
+| Extra calls | IDs 50, 51 and 52 had run without committing |
+| Worker replies observed by drivers | 101 replies, 3,589,477 bytes including transactions and statistics |
+
+Independent checks of v1, v2, v51, v52 and v101 all found source position v1. V102 was the first to record v2. All 103 Modal calls succeeded, including the work whose caller died. Two workers handled 53 and 50 inputs respectively. Worker concurrency does not bound the number of uncommitted results. A completed call can be waiting for the driver to publish it.
+
+**Cost of visibility.** R2 held 100 referenced fragments, three unreferenced files totaling 789,000 bytes and 7,392,787 bytes of view metadata across 102 versions. An uninterrupted two-thread native refresh on another fresh target took 78.488 s plus 1.026 s with no work. It made 100 calls, produced one fragment and stored 68,302 bytes of metadata. Its single 6,210-byte file compressed the repeated byte patterns far better than the 100 individual files totaling 26,300,000 bytes. These are synthetic payloads. Neither this compression ratio nor a speedup on real media can be inferred. The per-call audit, different commit boundaries and forced restart also affect timing.
+
+The six-key preflight (`ap-SnpURDiWBEdNfVJ6gmFXCO`) launched in 35.702 s including the image build. It reached the first visible row in 9.184 s, was killed at 12.166 s and finished recovery and the no-work check at 26.149 s. All six rows matched, two uncommitted calls repeated and no committed key repeated. The reusable example was separately run with eight inputs (`ap-oiax9yRGAvpkAatesTIaih`). It launched in 2.149 s and finished at 52.683 s including setup. Four keys survived the kill, four uncommitted calls repeated and all eight outputs matched.
+
+### Limits of the experiment
+
+- One active writer, one append-only source in a Lance directory catalog with stable row IDs, a directly projected scalar key and one input row per missing key. Computed keys and duplicate pending keys are rejected. The alternate refresh plan that excludes keys through a join is unsupported. A joined view failed before dispatch in local validation.
+- The planner holds the pending row IDs and saved keys in driver memory. One invocation and one commit per output add cost. Retention-aware cleanup, compaction and limiting how far workers can get ahead of publication need measurement.
+- Only the SQL driver was killed. The app and workers stayed alive. No automatic restart, exclusive admission, stale-writer fencing across rebuilds, recovery of uncommitted transactions, GPU inference or hosted client was tested. Repeated work before commit is observable. A model change under an existing key still needs an explicit invalidation policy.
+
+The three refresh apps stopped with zero tasks. They cost $0.01040040 according to the Modal billing report. All 643 scratch objects were removed and a new listing was empty.
+
 ## Measurements on 31 December 2026 UTC
 
-This was a CPU component test of commit [3a83a4386](https://github.com/gurdasnijor/Daft/commit/3a83a4386c58daf7e08e66af4fa095f465ae80c7). Both sides ran the Linux CI wheel built from merge commit `7a6ced0923852c716ad50c95dd8f8d62b15f4650`, SHA-256 `868bdf1b6abdecaba4c06bc83ab19cdbe3ee9936fc45e699bc94e879b5c16e6b`. Native ran with two threads on ms01. The distributed driver ran on ms01 with two one-CPU, 2,048 MiB Modal containers. We used a new disposable R2 prefix, ephemeral credentials and no Ray installation. We did not run models, a hosted client, a deployment or a driver restart.
+The following earlier tests cover ordinary writes. This was a CPU component test of commit [3a83a4386](https://github.com/gurdasnijor/Daft/commit/3a83a4386c58daf7e08e66af4fa095f465ae80c7). Both sides ran the Linux CI wheel built from merge commit `7a6ced0923852c716ad50c95dd8f8d62b15f4650`, SHA-256 `868bdf1b6abdecaba4c06bc83ab19cdbe3ee9936fc45e699bc94e879b5c16e6b`. Native ran with two threads on ms01. The distributed driver ran on ms01 with two one-CPU, 2,048 MiB Modal containers. We used a new disposable R2 prefix, ephemeral credentials and no Ray installation. We did not run models, a hosted client, a deployment or a driver restart.
 
 ### How much data returned
 
