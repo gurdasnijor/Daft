@@ -80,13 +80,25 @@ async def execute_task(version: str, payload: bytes) -> bytes:
 
 
 class _TaskHandle:
-    def __init__(self, worker: Any, task: RaySwordfishTask) -> None:
-        self.worker = worker
+    def __init__(self, pool: _FunctionPool, task: RaySwordfishTask) -> None:
+        self.pool = pool
         self.task = task
         self.cancelled = False
         self.call: Any = None
 
     async def get_result(self) -> RayTaskResult:
+        # The scheduler may have queued more work by the time it sees
+        # the first failed result. Do not start any more paid calls.
+        if self.pool.failure is not None:
+            raise self.pool.failure
+        try:
+            return await self._run()
+        except Exception as error:
+            if self.pool.failure is None:
+                self.pool.failure = error
+            raise
+
+    async def _run(self) -> RayTaskResult:
         from daft import __version__
 
         if self.cancelled:
@@ -101,7 +113,7 @@ class _TaskHandle:
             parts, stats = await _execute(args[0], inputs, args[2], args[3])
         else:
             payload = pickle.dumps(args)
-            self.call = await self.worker.spawn.aio(__version__, payload)
+            self.call = await self.pool.worker.spawn.aio(__version__, payload)
             if self.cancelled:
                 await self.call.cancel.aio()
                 raise asyncio.CancelledError
@@ -135,9 +147,10 @@ class _TaskHandle:
 class _FunctionPool:
     def __init__(self, worker: Any) -> None:
         self.worker = worker
+        self.failure: Exception | None = None
 
     def submit_task(self, task: RaySwordfishTask) -> _TaskHandle:
-        return _TaskHandle(self.worker, task)
+        return _TaskHandle(self, task)
 
 
 class ModalRunner(NativeRunner):
@@ -150,7 +163,7 @@ class ModalRunner(NativeRunner):
         super().__init__()
         if max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
-        self._pool = _FunctionPool(worker)
+        self._worker = worker
         self._max_concurrency = max_concurrency
 
     def _execute_plan(
@@ -163,7 +176,7 @@ class ModalRunner(NativeRunner):
         async def start() -> Any:
             # An aborted dispatcher may never report all its tasks finished.
             # Bound outstanding tasks per query, and reuse only the Function.
-            runner = DistributedPhysicalPlanRunner.from_modal(self._pool, self._max_concurrency)
+            runner = DistributedPhysicalPlanRunner.from_modal(_FunctionPool(self._worker), self._max_concurrency)
             return runner.run_plan(plan, {})
 
         async def next_part() -> RayPartitionRef | None:
