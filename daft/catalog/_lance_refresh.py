@@ -6,9 +6,9 @@ import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import lance
-import pyarrow as pa
 
 from daft.catalog import Schema
+from daft.dependencies import pa
 from daft.io.sink import DataSink, WriteResult
 from daft.io.source import DataSource, DataSourceTask
 from daft.recordbatch import RecordBatch

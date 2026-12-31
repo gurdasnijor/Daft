@@ -328,7 +328,11 @@ class LanceTable(Table):
         return _transaction_at(self._dataset(version=int(version)), int(version)).uuid
 
     def _incremental_scan(
-        self, key: str, generation: str, version: str, previous: tuple[str, str] | None,
+        self,
+        key: str,
+        generation: str,
+        version: str,
+        previous: tuple[str, str] | None,
         target: tuple[str, str] | None = None,
     ) -> tuple[DataFrame | None, str, str | None]:
         """The rows added since a view last read this table, and what identifies the table at `version`.
@@ -456,9 +460,13 @@ class LanceTable(Table):
                 # Each complete key is visible immediately. A restart scans
                 # from the old position and subtracts the keys already stored.
                 for tx in stage_keys(df, ds, key, self.catalog._storage_options):
-                    tx = dataclasses.replace(tx, transaction_properties={
-                        **(tx.transaction_properties or {}), MATERIALIZED_VIEW_DEFINITION: previous
-                    })
+                    tx = dataclasses.replace(
+                        tx,
+                        transaction_properties={
+                            **(tx.transaction_properties or {}),
+                            MATERIALIZED_VIEW_DEFINITION: previous,
+                        },
+                    )
                     ds = lance.LanceDataset.commit(ds, tx)
                 # An empty merge advances the position only after the entire
                 # task stream has succeeded, including filtered-out keys.
