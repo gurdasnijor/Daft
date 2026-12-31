@@ -55,15 +55,19 @@ async def _execute(
     stream = await executor.run(plan, ctx, int(context["task_id"]), inputs, context, True)
     parts = []
     size = 0
-    async for batch in stream:
-        if batch is None:
-            break
-        part = MicroPartition._from_pymicropartition(batch)
-        size += part.size_bytes() or 0
-        if size > _MAX_OUTPUT_BYTES:
-            raise ValueError("Modal task result exceeds 16 MiB. Write to object storage instead.")
-        parts.append(part)
-    return parts, (await stream.try_finish()).encode()
+    try:
+        async for batch in stream:
+            if batch is None:
+                break
+            part = MicroPartition._from_pymicropartition(batch)
+            size += part.size_bytes() or 0
+            if size > _MAX_OUTPUT_BYTES:
+                raise ValueError("Modal task result exceeds 16 MiB. Write to object storage instead.")
+            parts.append(part)
+    finally:
+        # Release the native receiver even if the app cancels this input.
+        stats = await stream.try_finish()
+    return parts, stats.encode()
 
 
 async def execute_task(version: str, payload: bytes) -> bytes:
