@@ -30,6 +30,12 @@ impl LogicalPlanToPipelineNodeTranslator {
     ) -> JoinStrategy {
         // If join strategy is explicitly specified, use it
         if let Some(strategy) = join_strategy {
+            if self.plan_config.broadcast_checkpoint_keys
+                && strategy == JoinStrategy::KeyFiltering
+                && *join_type == JoinType::Anti
+            {
+                return JoinStrategy::Broadcast;
+            }
             return strategy;
         }
 

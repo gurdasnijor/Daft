@@ -198,13 +198,14 @@ impl PyDistributedPhysicalPlan {
         ))
     }
 
-    #[pyo3(signature = (psets=None))]
-    fn repr_json(&self, psets: Option<HashMap<String, Vec<RayPartitionRef>>>) -> PyResult<String> {
-        let plan_config = PlanConfig::new(
-            self.plan.idx(),
-            self.plan.query_id(),
-            self.plan.execution_config().clone(),
-        );
+    #[pyo3(signature = (psets=None, *, broadcast_checkpoint_keys=false))]
+    fn repr_json(
+        &self,
+        psets: Option<HashMap<String, Vec<RayPartitionRef>>>,
+        broadcast_checkpoint_keys: bool,
+    ) -> PyResult<String> {
+        let mut plan_config = PlanConfig::from(&self.plan);
+        plan_config.broadcast_checkpoint_keys = broadcast_checkpoint_keys;
         let psets = match psets {
             Some(psets) => Arc::new(
                 psets
@@ -314,12 +315,10 @@ impl PyDistributedPhysicalPlanRunner {
 
         let meter = Meter::query_scope(query_id.clone(), "daft.execution.distributed");
 
-        let translation = logical_plan_to_pipeline_node(
-            (&plan.plan).into(),
-            logical_plan,
-            Arc::new(psets),
-            &meter,
-        )?;
+        let mut plan_config = PlanConfig::from(&plan.plan);
+        plan_config.broadcast_checkpoint_keys = self.modal;
+        let translation =
+            logical_plan_to_pipeline_node(plan_config, logical_plan, Arc::new(psets), &meter)?;
 
         surface_hints(py, &translation.hints)?;
 

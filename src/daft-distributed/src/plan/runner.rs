@@ -95,6 +95,9 @@ impl PlanExecutionContext {
 
 #[derive(Clone)]
 pub(crate) struct PlanConfig {
+    // A bounded checkpoint key set can use the standard broadcast anti join
+    // on a backend without Ray actors.
+    pub broadcast_checkpoint_keys: bool,
     pub query_idx: QueryIdx,
     pub query_id: QueryID,
     pub config: Arc<DaftExecutionConfig>,
@@ -103,6 +106,7 @@ pub(crate) struct PlanConfig {
 impl From<&DistributedPhysicalPlan> for PlanConfig {
     fn from(plan: &DistributedPhysicalPlan) -> Self {
         Self {
+            broadcast_checkpoint_keys: false,
             query_idx: plan.idx(),
             query_id: plan.query_id(),
             config: plan.execution_config().clone(),
@@ -113,6 +117,7 @@ impl From<&DistributedPhysicalPlan> for PlanConfig {
 impl PlanConfig {
     pub fn new(query_idx: QueryIdx, query_id: QueryID, config: Arc<DaftExecutionConfig>) -> Self {
         Self {
+            broadcast_checkpoint_keys: false,
             query_idx,
             query_id,
             config,

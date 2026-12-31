@@ -104,13 +104,13 @@ class _TaskHandle:
         if self.cancelled:
             raise asyncio.CancelledError
         task = self.task
-        args = task.plan(), task.inputs(), task.config(), task.context()
-        psets = task.psets()
-        if psets:
-            # The file sink emits a final commit task over file metadata.
-            # All partition references already hold the local results.
-            inputs = {src: [part.object_ref._micropartition for part in refs] for src, refs in psets.items()}
-            parts, stats = await _execute(args[0], inputs, args[2], args[3])
+        scans = task.inputs()
+        # A checkpointed scan also consumes the broadcast set of completed
+        # keys. Only a final file commit has partition inputs and no scan.
+        partitions = {src: [part.object_ref._micropartition for part in refs] for src, refs in task.psets().items()}
+        args = task.plan(), scans | partitions, task.config(), task.context()
+        if partitions and not scans:
+            parts, stats = await _execute(*args)
         else:
             payload = pickle.dumps(args)
             self.call = await self.pool.worker.spawn.aio(__version__, payload)
@@ -170,7 +170,7 @@ class ModalRunner(NativeRunner):
         self, builder: LogicalPlanBuilder, ctx: DaftContext, query_id: str
     ) -> Generator[LocalMaterializedResult, None, tuple[str, PyExecutionStats]]:
         plan = DistributedPhysicalPlan.from_logical_plan_builder(builder._builder, query_id, ctx.daft_execution_config)
-        physical = plan.repr_json({})
+        physical = plan.repr_json({}, broadcast_checkpoint_keys=True)
         loop = get_or_init_event_loop()
 
         async def start() -> Any:

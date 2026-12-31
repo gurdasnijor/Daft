@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use common_error::{DaftError, DaftResult};
-use daft_logical_plan::{LogicalPlan, SourceInfo};
+use daft_logical_plan::{JoinStrategy, JoinType, LogicalPlan, SourceInfo};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use super::ray::{RaySwordfishWorker, RayTaskResultHandle};
@@ -20,6 +20,18 @@ pub(super) fn validate(plan: &LogicalPlan) -> PyResult<()> {
                 && s.checkpoint.is_none() => {}
         LogicalPlan::Project(_) | LogicalPlan::Filter(_) | LogicalPlan::Sink(_) => {}
         LogicalPlan::UDFProject(udf) if !udf.is_actor_pool_udf() => {}
+        // The optimizer already turned CheckpointConfig into a key filter plus
+        // a staging operator. Only this generated join is supported.
+        LogicalPlan::StageCheckpointKeys(stage) => {
+            if let LogicalPlan::Join(join) = stage.input.as_ref()
+                && join.join_type == JoinType::Anti
+                && join.join_strategy == Some(JoinStrategy::KeyFiltering)
+            {
+                validate(&join.left)?;
+                return validate(&join.right);
+            }
+            return Err(PyValueError::new_err("Expected a checkpoint key filter"));
+        }
         _ => {
             return Err(PyValueError::new_err(format!(
                 "Modal CPU runner does not support {} in this plan; use independent file scans, projections and filters",
