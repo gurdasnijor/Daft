@@ -48,6 +48,11 @@ pub enum Statement {
         name: Identifier,
         settings: MaterializedViewSettings,
     },
+    /// ALTER MATERIALIZED VIEW <name> AS <query>
+    AlterMaterializedViewQuery {
+        name: Identifier,
+        query: MaterializedViewQuery,
+    },
 }
 
 /// SELECT ...

@@ -97,6 +97,10 @@ fn execute(sess: &Session, stmt: Statement) -> SQLPlannerResult<Option<DataFrame
             materialized_view::alter(sess, &name, &settings)?;
             Ok(None)
         }
+        Statement::AlterMaterializedViewQuery { name, query } => {
+            materialized_view::alter_query(sess, &name, query)?;
+            Ok(None)
+        }
     }
 }
 

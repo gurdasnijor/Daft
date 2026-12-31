@@ -71,6 +71,57 @@ def count_lookups(s, monkeypatch):
     return opened, lookups
 
 
+def test_alter_query_keeps_keyed_rows_and_evaluates_only_added_rows(session):
+    s = session
+    create(s)
+    assert sorted(CALLS) == [1, 2]
+    before = definition(s)
+    CALLS.clear()
+
+    query = "SELECT track_id(id) AS id FROM src WHERE id <> 3"
+    s.sql(f"ALTER MATERIALIZED VIEW a AS {query}")
+    # The view still records where it read its source, so a refresh goes on from there.
+    assert definition(s) == {**before, "query": query}
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == []
+
+    s.sql("INSERT INTO src SELECT 3 AS id UNION ALL SELECT 4 AS id; REFRESH MATERIALIZED VIEW a")
+    # The new query ran, and only on the rows added to the source.
+    assert CALLS == [4]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 4]}
+    assert definition(s)["generation"] == before["generation"]
+
+
+def test_alter_query_to_another_source_adds_only_the_keys_the_view_lacks(session):
+    s = session
+    s.sql("CREATE TABLE other AS SELECT 2 AS id UNION ALL SELECT 5 AS id")
+    s.sql("CREATE MATERIALIZED VIEW a WITH (incremental_key = 'id') AS SELECT id, track_id(id) AS t FROM src")
+    CALLS.clear()
+
+    s.sql("ALTER MATERIALIZED VIEW a AS SELECT id, track_id(id) AS t FROM other")
+    stored = definition(s)
+    assert stored["sources"] == {"home.other": None}
+    assert "source_snapshot" not in stored
+    assert CALLS == []
+
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [5]
+    assert s.sql("SELECT id FROM a ORDER BY id").to_pydict() == {"id": [1, 2, 5]}
+    # The refresh recorded its new source, so the next one has nothing to do.
+    assert definition(s)["sources"] == {"home.other": "1"}
+    s.sql("REFRESH MATERIALIZED VIEW a")
+    assert CALLS == [5]
+
+
+def test_alter_query_refuses_a_query_a_keyed_view_cannot_refresh(session):
+    s = session
+    create(s)
+    before = definition(s)
+    with pytest.raises(Exception, match="map-only"):
+        s.sql("ALTER MATERIALIZED VIEW a AS SELECT max(id) AS id FROM src")
+    assert definition(s) == before
+
+
 def test_stacked_views(session):
     s = session
     create(s)
