@@ -82,6 +82,7 @@ impl NativeRunner {
 pub enum Runner {
     Ray(RayRunner),
     Native(NativeRunner),
+    Modal(Py<PyAny>),
 }
 
 impl Runner {
@@ -101,6 +102,7 @@ impl Runner {
                     };
                     Ok(Self::Native(native_runner))
                 }
+                "modal" => Ok(Self::Modal(obj)),
                 _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "Unknown runner type: {name}"
                 ))),
@@ -112,6 +114,7 @@ impl Runner {
         match self {
             Self::Ray(RayRunner { pyobj }) => pyobj.as_ref(),
             Self::Native(NativeRunner { pyobj }) => pyobj.as_ref(),
+            Self::Modal(obj) => obj,
         }
     }
     pub fn run_iter_tables<'py>(

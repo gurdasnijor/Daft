@@ -23,6 +23,7 @@ pub fn get_or_infer_runner_type(py: Python) -> PyResult<pyo3::Py<pyo3::PyAny>> {
         Some(runner) => match runner.as_ref() {
             Runner::Ray(_) => RayRunner::NAME,
             Runner::Native(_) => NativeRunner::NAME,
+            Runner::Modal(_) => "modal",
         },
         None => {
             if let (true, _) = runners::detect_ray_state() {
@@ -96,6 +97,15 @@ pub fn set_runner_ray(
             Err(DaftError::InternalError("Cannot set runner more than once".to_string()).into())
         }
     }
+}
+
+/// The client supplies a bound Function so the runner cannot be inferred from the environment.
+#[pyfunction]
+pub fn _set_runner_modal(runner: Py<PyAny>) -> PyResult<()> {
+    DAFT_RUNNER
+        .set(Arc::new(Runner::Modal(runner)))
+        .map_err(|_| DaftError::InternalError("Cannot set runner more than once".to_string()))?;
+    Ok(())
 }
 
 #[pyfunction(signature = (num_threads = None))]
