@@ -357,7 +357,7 @@ fn refresh_one(
             &location.catalog,
             &mut query,
             &mut next,
-            (!full).then_some(&definition),
+            (!full).then_some((&definition, name.name())),
             &held,
         )?;
         // A source dropped and created again can be back at the same version.
@@ -622,7 +622,7 @@ fn bind_incremental_source(
     catalog: &daft_catalog::CatalogRef,
     query: &mut MaterializedViewQuery,
     next: &mut Definition,
-    previous: Option<&Definition>,
+    previous: Option<(&Definition, &str)>,
     loaded: &Loaded,
 ) -> SQLPlannerResult<Reads> {
     next.source_snapshot = None;
@@ -641,7 +641,7 @@ fn bind_incremental_source(
     let Some(version) = query.sources.get(&name).and_then(Option::as_deref) else {
         return all("The source has no versions to compare");
     };
-    let prior = previous.and_then(|old| {
+    let prior = previous.and_then(|(old, _)| {
         let start = old.sources.get(&name)?.as_deref()?;
         Some((start, old.source_snapshot.as_deref()?))
     });
@@ -653,7 +653,19 @@ fn bind_incremental_source(
         Some(table) => table.clone(),
         None => source.catalog.get_table(&source.ident)?,
     };
-    let (added, snapshot) = table.incremental_scan(key, &next.generation, version, prior)?;
+    // Only prefilter committed keys if this key is a direct projection of a
+    // source column. A computed key could exclude the wrong input rows.
+    let source_key = std::cell::Cell::new(None);
+    if prior.is_some() {
+        at_key_table(&query.plan, key, &|source, column| {
+            source_key.set(Some(column.to_string()));
+            Ok(source.clone())
+        })?;
+    }
+    let source_key = source_key.into_inner();
+    let target = previous.and_then(|(_, name)| source_key.as_deref().map(|column| (name, column)));
+    let (added, snapshot) =
+        table.incremental_scan(key, &next.generation, version, prior, target)?;
     next.source_snapshot = Some(snapshot);
     match added {
         // Without a prior read the table returns every row, which is what a

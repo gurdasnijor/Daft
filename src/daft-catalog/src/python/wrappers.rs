@@ -369,6 +369,7 @@ impl Table for PyTableWrapper {
         generation: &str,
         version: &str,
         previous: Option<(&str, &str)>,
+        target: Option<(&str, &str)>,
     ) -> CatalogResult<(Result<LogicalPlanBuilder, String>, String)> {
         Python::attach(|py| {
             let table = self.0.bind(py);
@@ -379,7 +380,7 @@ impl Table for PyTableWrapper {
             }
             let result = table.call_method1(
                 intern!(py, "_incremental_scan"),
-                (key, generation, version, previous),
+                (key, generation, version, previous, target),
             )?;
             let (df, snapshot, why): (Option<Bound<PyAny>>, String, Option<String>) =
                 result.extract()?;

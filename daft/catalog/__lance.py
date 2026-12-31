@@ -328,7 +328,8 @@ class LanceTable(Table):
         return _transaction_at(self._dataset(version=int(version)), int(version)).uuid
 
     def _incremental_scan(
-        self, key: str, generation: str, version: str, previous: tuple[str, str] | None
+        self, key: str, generation: str, version: str, previous: tuple[str, str] | None,
+        target: tuple[str, str] | None = None,
     ) -> tuple[DataFrame | None, str, str | None]:
         """The rows added since a view last read this table, and what identifies the table at `version`.
 
